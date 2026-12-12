@@ -112,9 +112,11 @@ def test_folder_mode_refuses_single_mode_only_flags(tmp_path, capsys):
     shutil.copy(_example("autopsy-03-talk-over"), calls / "a.wav")
     assert cli.main(["scan", str(calls), "--out", "x.json"]) == 2
     assert "--out" in capsys.readouterr().err
-    assert cli.main(["scan", str(calls), "--caller-channel", "1",
-                     "--agent-channel", "0"]) == 2
-    assert "--caller-channel" in capsys.readouterr().err
+    # --caller-channel now applies to the folder report too (it states and
+    # uses the mapping), so it is no longer a single-mode-only flag.
+    capsys.readouterr()
+    assert cli.main(["scan", str(calls), "--caller-channel", "right"]) == 0
+    assert "channels: caller = right (channel 1)" in capsys.readouterr().out
     # a bad --min-gap is one usage mistake, never a per-file refusal row
     assert cli.main(["scan", str(calls), "--min-gap", "0"]) == 2
     assert "--min-gap must be > 0" in capsys.readouterr().err
@@ -125,7 +127,7 @@ def test_cost_config_on_stereo_mode_is_a_usage_error(tmp_path, capsys):
     cfg.write_text(json.dumps({"per_incident": {"dead-air": 1.0}}))
     assert cli.main(["scan", "--stereo", _example("autopsy-03-talk-over"),
                      "--cost-config", str(cfg)]) == 2
-    assert "hotato autopsy" in capsys.readouterr().err
+    assert "hotato check" in capsys.readouterr().err
 
 
 # --- the aggregate mode -------------------------------------------------------
@@ -158,7 +160,10 @@ def test_folder_health_share_arithmetic_and_refused_visibility(
         "SMALL SAMPLE: 4 dual-channel calls, under the 20-call bar")
     assert ("1 of 4 dual-channel calls had no critical incidents (25%)"
             in lines[idx + 2])
-    assert "never a blended quality score" in out
+    # the score line and the note say the same thing: the score IS the share
+    assert ("The score, when one is shown, is this measured share times 100"
+            in out)
+    assert "never a blended quality score" not in out
     # the refused file is visible with its reason, not silently skipped
     assert "broken.wav" in out
     assert "not a readable PCM WAV" in out
@@ -247,10 +252,11 @@ def test_cost_totals_render_only_under_cost_config(
     monkeypatch.chdir(tmp_path)
     assert cli.main(["scan", str(calls), "--cost-config", str(cfg)]) == 0
     out = capsys.readouterr().out
-    # 2 barge-ins (incl. the yielding call's warning) + 1 talk-over at $2
-    assert "est. cost total: $6.00 (3 priced incidents" in out
+    # 1 barge-in + 1 talk-over at $2 (the yielding call's warning is no longer
+    # listed: a barge-in the agent yields to quickly is not a candidate)
+    assert "est. cost total: $4.00 (2 priced incidents" in out
     report = re.search(r"report:\s+(\S+\.html)", out).group(1)
-    assert "est. cost total: $6.00" in open(report, encoding="utf-8").read()
+    assert "est. cost total: $4.00" in open(report, encoding="utf-8").read()
     # the stored envelopes stay cost-free: measured facts only
     envelope = re.search(r"envelope:\s+(\S+\.json)", out).group(1)
     env_text = open(envelope, encoding="utf-8").read()

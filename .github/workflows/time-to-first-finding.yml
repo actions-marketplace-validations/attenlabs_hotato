@@ -1,0 +1,64 @@
+# Time to first finding: a fresh virtualenv on ubuntu-latest, the README's first
+# quickstart block run exactly as written (pip install from this checkout), and
+# the wall-clock seconds until hotato reports its first finding.
+# scripts/time_to_first_finding.py does the measuring; the JSON is uploaded as an
+# artifact. It runs on pull requests too, so a quickstart that no longer reaches a
+# finding is red on the PR (not a required check; the PR author sees it).
+
+name: time to first finding
+
+on:
+  push:
+    branches: [main]
+    # Only what the quickstart measures: the package, its build, the README and the script.
+    paths:
+      - "src/**"
+      - "pyproject.toml"
+      - "README.md"
+      - "README.pypi.md"
+      - "MANIFEST.in"
+      - "LICENSE"
+      - "scripts/time_to_first_finding.py"
+      - ".github/workflows/time-to-first-finding.yml"
+  # Also on pull requests, with the same paths: a README change that breaks the
+  # first run (as #170 did on 7 Dec 2026, unseen for 40 runs) is red before merge.
+  pull_request:
+    paths:
+      - "src/**"
+      - "pyproject.toml"
+      - "README.md"
+      - "README.pypi.md"
+      - "MANIFEST.in"
+      - "LICENSE"
+      - "scripts/time_to_first_finding.py"
+      - ".github/workflows/time-to-first-finding.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build backend for the offline wheel build
+        run: python -m pip install "setuptools>=77"
+      - name: Measure
+        run: python scripts/time_to_first_finding.py --out time-to-first-finding.json
+      - name: Job summary
+        if: always()
+        run: |
+          if [ -f time-to-first-finding.json ]; then
+            python -c "import json; d = json.load(open('time-to-first-finding.json')); print('Time to first finding: %s s (README commands %s s, venv %s s)' % (d['seconds_to_first_finding'], d['readme_commands_seconds'], d['venv_seconds']))" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: time-to-first-finding
+          path: time-to-first-finding.json
+          if-no-files-found: warn

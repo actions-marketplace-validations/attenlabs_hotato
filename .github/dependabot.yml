@@ -1,10 +1,33 @@
-# Keeps the SHA-pinned GitHub Actions current: dependabot proposes the new
-# full-SHA pin plus version comment, matching the repo's pinning policy
-# (docs/RELEASE-CHECKLIST.md). Python has zero runtime dependencies, so the
-# pip ecosystem is not configured.
+# Keeps pinned dependencies current. Each ecosystem below is pinned somewhere
+# and Dependabot proposes the next pin as a pull request:
+#   - github-actions: full-SHA pins plus a version comment (the repo's pinning
+#     policy, docs/RELEASE-CHECKLIST.md).
+#   - pip: the CI tool pins in ci/requirements-ci.txt. The core package has
+#     zero runtime dependencies, so pyproject.toml itself is not tracked here.
+#   - docker: the digest-pinned base image of the MCP server Dockerfile (Glama builds it).
+# Security updates (Settings > Code security > Dependabot security updates) are a
+# repository setting the owner turns on; see docs/SUPPLY-CHAIN.md.
 version: 2
 updates:
   - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # One pull request a week for all action bumps (minor and patch); a major bump stays its own PR.
+    groups:
+      actions:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: pip
+    directory: /ci
+    schedule:
+      interval: weekly
+    groups:
+      ci-tools:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly

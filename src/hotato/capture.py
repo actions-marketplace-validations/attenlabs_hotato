@@ -34,6 +34,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -53,6 +54,7 @@ _HTTP_ERROR_DETAIL_MAX_BYTES = 4 * 1024
 
 __all__ = [
     "STACKS",
+    "SETUP_STACKS",
     "MONO_STACKS",
     "CAPTURE_STACKS",
     "DUAL_PULL_STACKS",
@@ -74,6 +76,7 @@ __all__ = [
     "capture_synthflow",
     "capture_millis",
     "capture_cartesia",
+    "capture_telnyx",
     "fetch_one",
     "list_calls",
     "pull",
@@ -104,11 +107,17 @@ STACKS = ("vapi", "twilio", "livekit", "pipecat", "retell")
 #     docstring says the same; do not "upgrade" this to a verified claim.
 MONO_STACKS = ("bland", "elevenlabs", "synthflow", "millis", "cartesia")
 
+# `hotato connect --setup STACK` prints a recording scaffold for these: the
+# capture stacks plus Telnyx, which records dual-channel WAV on request but
+# is pulled with `hotato scan --from telnyx`, not `hotato capture`.
+SETUP_STACKS = STACKS + ("telnyx",)
+
 # `hotato capture --stack` accepts the original five plus the mono adapters.
 CAPTURE_STACKS = STACKS + MONO_STACKS
 
 # Auto-pull, dual-channel: Hotato fetches a separated (2-channel) recording.
-DUAL_PULL_STACKS = ("vapi", "twilio", "retell")
+# Telnyx recordings made with dual channels are fetched and checked for 2.
+DUAL_PULL_STACKS = ("vapi", "twilio", "retell", "telnyx")
 
 # `connect` / `pull` / `sweep` operate on the vendor-hosted-recording stacks.
 # LiveKit and Pipecat are capture-in-your-infra (no vendor list/fetch), so they
@@ -118,16 +127,15 @@ CONNECT_STACKS = PULL_STACKS
 
 # Channel mode per stack (drives the --allow-mono gate on pull/capture).
 STACK_CHANNELS = {
-    "vapi": "dual", "twilio": "dual", "retell": "dual",
+    "vapi": "dual", "twilio": "dual", "retell": "dual", "telnyx": "dual",
     "bland": "mono", "elevenlabs": "mono", "synthflow": "mono",
     "millis": "mono", "cartesia": "mono",
 }
 
-# Stacks whose list-recent-calls endpoint the spec confirms VERBATIM. Retell is
-# excluded on purpose: the spec marks its list-calls endpoint unconfirmed/none,
-# so Hotato never fabricates one -- pull Retell from an explicit --call-id list.
-LIST_STACKS = ("vapi", "twilio", "bland", "elevenlabs", "synthflow",
-               "millis", "cartesia")
+# Stacks whose list-recent-calls endpoint is documented by the vendor.
+# Retell's is ``POST /v3/list-calls``; ``get-call`` stays on v2.
+LIST_STACKS = ("vapi", "twilio", "retell", "telnyx", "bland", "elevenlabs",
+               "synthflow", "millis", "cartesia")
 
 # Per-stack credential contract for connect/pull/sweep. ``fields`` are required;
 # ``optional`` are only needed for the list endpoint (e.g. Synthflow's model_id,
@@ -143,8 +151,11 @@ CONNECT_SPECS = {
                        "auth_token": "TWILIO_AUTH_TOKEN"}},
     "bland": {"fields": ["api_key"], "optional": [],
               "env": {"api_key": "BLAND_API_KEY"}},
-    "elevenlabs": {"fields": ["api_key"], "optional": [],
-                   "env": {"api_key": "ELEVENLABS_API_KEY"}},
+    "telnyx": {"fields": ["api_key"], "optional": [],
+               "env": {"api_key": "TELNYX_API_KEY"}},
+    "elevenlabs": {"fields": ["api_key"], "optional": ["agent_id"],
+                   "env": {"api_key": "ELEVENLABS_API_KEY",
+                           "agent_id": "ELEVENLABS_AGENT_ID"}},
     "synthflow": {"fields": ["api_key"], "optional": ["model_id"],
                   "env": {"api_key": "SYNTHFLOW_API_KEY",
                           "model_id": "SYNTHFLOW_MODEL_ID"}},
@@ -165,6 +176,84 @@ _DEMO_SCENARIO = {
     "pipecat": "02-backchannel-mhm",    # a HOLD: the agent should keep the floor
     "retell": "08-rapid-turn-taking",   # yield
 }
+
+
+# --- platforms in their own modules (src/hotato/<platform>_pull.py) --------
+# Each module holds list_calls(creds, since, limit), fetch(ident, creds,
+# out_path, allow_mono=) and, where the platform returns a transcript,
+# call_record(ident, creds, audio_path). Modules are imported on first use, so
+# importing capture stays cheap. Field/endpoint basis: each module docstring.
+PLATFORM_MODULES = {
+    "ultravox": "ultravox_pull",
+    "vocode": "vocode_pull",
+    "daily": "daily_pull",
+    "plivo": "plivo_pull",
+    "genesys": "genesys_pull",
+    "amazon-connect": "amazon_connect_pull",
+    "dialogflow-cx": "dialogflow_cx_pull",
+    "kore": "kore_pull",
+}
+# Amazon Connect documents its stereo layout (customer left, agent right), so
+# it joins the trusted two-channel set; the others do not document which party
+# is on which channel and are scored behind --allow-mono.
+_PLATFORM_DUAL = ("amazon-connect",)
+_PLATFORM_RECORDS = ("ultravox", "vocode", "daily", "amazon-connect",
+                     "dialogflow-cx", "kore")
+_PLATFORM_SPECS = {
+    "ultravox": {"fields": ["api_key"], "optional": ["agent_id"],
+                 "env": {"api_key": "ULTRAVOX_API_KEY",
+                         "agent_id": "ULTRAVOX_AGENT_ID"}},
+    "vocode": {"fields": ["api_key"], "optional": [],
+               "env": {"api_key": "VOCODE_API_KEY"}},
+    "daily": {"fields": ["api_key"], "optional": [],
+              "env": {"api_key": "DAILY_API_KEY"}},
+    "plivo": {"fields": ["auth_id", "auth_token"], "optional": [],
+              "env": {"auth_id": "PLIVO_AUTH_ID", "auth_token": "PLIVO_AUTH_TOKEN"}},
+    "genesys": {"fields": ["client_id", "client_secret"], "optional": ["base_url"],
+                "env": {"client_id": "GENESYS_CLIENT_ID",
+                        "client_secret": "GENESYS_CLIENT_SECRET",
+                        "base_url": "GENESYS_API_HOST"}},
+    "amazon-connect": {"fields": ["access_key_id", "secret_access_key", "region",
+                                  "instance_id"],
+                       "optional": ["session_token"],
+                       "env": {"access_key_id": "AWS_ACCESS_KEY_ID",
+                               "secret_access_key": "AWS_SECRET_ACCESS_KEY",
+                               "region": "AWS_REGION",
+                               "instance_id": "AMAZON_CONNECT_INSTANCE_ID",
+                               "session_token": "AWS_SESSION_TOKEN"}},
+    "dialogflow-cx": {"fields": ["access_token", "agent"],
+                      "optional": ["audio_bucket", "audio_prefix"],
+                      "env": {"access_token": "GOOGLE_OAUTH_ACCESS_TOKEN",
+                              "agent": "DIALOGFLOW_AGENT",
+                              "audio_bucket": "DIALOGFLOW_AUDIO_BUCKET",
+                              "audio_prefix": "DIALOGFLOW_AUDIO_PREFIX"}},
+    "kore": {"fields": ["api_key", "project_id"], "optional": ["base_url"],
+             "env": {"api_key": "KORE_API_KEY", "project_id": "KORE_PROJECT_ID",
+                     "base_url": "KORE_BASE_URL"}},
+}
+CAPTURE_STACKS = CAPTURE_STACKS + tuple(PLATFORM_MODULES)
+DUAL_PULL_STACKS = DUAL_PULL_STACKS + _PLATFORM_DUAL
+PULL_STACKS = PULL_STACKS + tuple(PLATFORM_MODULES)
+CONNECT_STACKS = PULL_STACKS
+LIST_STACKS = LIST_STACKS + tuple(PLATFORM_MODULES)
+STACK_CHANNELS.update({s: ("dual" if s in _PLATFORM_DUAL else "mono")
+                       for s in PLATFORM_MODULES})
+CONNECT_SPECS.update(_PLATFORM_SPECS)
+
+# How each stack's own name is written in a sentence (error messages).
+STACK_DISPLAY = {
+    "vapi": "Vapi", "retell": "Retell", "twilio": "Twilio", "telnyx": "Telnyx",
+    "elevenlabs": "ElevenLabs", "cartesia": "Cartesia", "bland": "Bland",
+    "synthflow": "Synthflow", "millis": "Millis", "livekit": "LiveKit",
+    "pipecat": "Pipecat", "plivo": "Plivo",
+}
+
+
+def _platform(stack: str):
+    """The module implementing ``stack`` (imported on first use)."""
+    import importlib
+
+    return importlib.import_module(f".{PLATFORM_MODULES[stack]}", __package__)
 
 
 # --- bundled resources ----------------------------------------------------
@@ -352,12 +441,22 @@ class _CredentialSafeRedirectHandler:
 
         class _Handler(base):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
+                # A caller can pin where a request may be redirected (the
+                # rubric judge does). It runs first, before any lookup of the
+                # new host, and raises to refuse the redirect.
+                guard = getattr(req, "hotato_redirect_guard", None)
+                if guard is not None:
+                    guard(newurl)
                 new = super().redirect_request(req, fp, code, msg, headers, newurl)
                 if new is not None and not _same_origin(req.full_url, new.full_url):
                     for collection in (new.headers, new.unredirected_hdrs):
                         for h in list(collection):
                             if h.lower() in (
                                 "authorization", "proxy-authorization", "cookie",
+                                # key headers (Ultravox, Kore.ai, ElevenLabs)
+                                "x-api-key", "xi-api-key",
+                                # AWS session token (Amazon Connect S3 GetObject)
+                                "x-amz-security-token",
                             ):
                                 del collection[h]
                 # A 3xx can point the request at an internal / metadata IP just as
@@ -910,6 +1009,56 @@ def _env_allow_mono() -> bool:
 
 # --- Vapi (flagship): GET /call/{id} -> artifact.recording.stereoUrl -------
 
+def _vapi_party_urls(artifact: dict, recording: dict):
+    """``(customer_url, assistant_url)`` when the call has both separate-party
+    recordings, else None. Documented fields first (``recording.mono``), the
+    presigned fields on the artifact as fallback."""
+    mono = recording.get("mono")
+    mono = mono if isinstance(mono, dict) else {}
+    pairs = (
+        (mono.get("customerUrl"), mono.get("assistantUrl")),
+        (artifact.get("presignedCustomerUrl"), artifact.get("presignedAssistantUrl")),
+    )
+    for cust, asst in pairs:
+        if isinstance(cust, str) and cust and isinstance(asst, str) and asst:
+            return cust, asst
+    return None
+
+
+def _vapi_build_stereo(pair, dest: str, *, timeout: int) -> bool:
+    """Download the customer and assistant recordings and write them as one
+    stereo WAV (customer = channel 0, assistant = channel 1). False when the
+    pair cannot be merged (a URL is refused, the files are not one-channel PCM
+    at one sample rate), so the caller falls back to the vendor's stereo file;
+    the fallback and its reason go to stderr as one line (query strings, which
+    carry the presigned credentials, are left out)."""
+    import shutil
+
+    from . import audioin as _audioin
+
+    tmpdir = tempfile.mkdtemp(prefix="hotato-vapi-")
+    try:
+        paths = []
+        for i, url in enumerate(pair):
+            url = _require_url_str(url, "Vapi separate-party recording URL")
+            p = os.path.join(tmpdir, f"party{i}.wav")
+            _download(url, p, timeout=max(timeout, 120))
+            paths.append(p)
+        _audioin.interleave_mono_pair(paths[0], paths[1], dest)
+        _require_two_channels(dest, "Vapi (customer + assistant recordings)")
+        return True
+    except (ValueError, OSError) as exc:
+        why = " ".join(str(exc).split()) or type(exc).__name__
+        why = re.sub(r"\?[^\s'\"]*", "?...", why)
+        print("hotato: could not build stereo from Vapi's separate customer "
+              f"and assistant recordings ({why}); using Vapi's stereo file "
+              "instead, whose channel order is not documented",
+              file=sys.stderr)
+        return False
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def capture_vapi(
     *,
     call_id: str,
@@ -920,14 +1069,20 @@ def capture_vapi(
 ) -> str:
     """Download a Vapi call's TWO-CHANNEL recording and return the local WAV path.
 
-    API basis (verified against docs.vapi.ai, 2026-07-06):
+    API basis (docs.vapi.ai):
       ``GET {base_url}/call/{id}`` with ``Authorization: Bearer <private key>``
-      -> the Call object. Since the 2025-04-29 API update, recordings live on
-      ``artifact.recording``; the stereo (2-channel) file is
-      ``artifact.recording.stereoUrl`` (customer on channel 0, assistant on
-      channel 1). The older ``artifact.stereoRecordingUrl`` and top-level
-      ``call.stereoRecordingUrl`` are deprecated; we still fall back to them so
-      captures keep working against older payloads. No SDK required; the only
+      -> the Call object. Vapi documents the stereo file only as "customer +
+      assistant on separate channels"; the order is NOT documented. So when the
+      call carries the two parties as SEPARATE recordings
+      (``artifact.recording.mono.customerUrl`` and ``assistantUrl``, else
+      ``artifact.presignedCustomerUrl`` and ``presignedAssistantUrl``), hotato
+      downloads both and builds the stereo file itself with the customer
+      (caller) on channel 0 and the assistant (agent) on channel 1, so the
+      order is known, not guessed. Only when a call has no separate recordings
+      does it use the vendor's stereo file (``artifact.recording.stereoUrl``,
+      else ``artifact.presignedStereoUrl``, then the deprecated
+      ``artifact.stereoRecordingUrl`` / ``call.stereoRecordingUrl``), whose
+      order the report's swap check then watches. No SDK required; the only
       egress is Vapi -> your machine.
 
     Live-verification is on your side: recording must be enabled and the call must
@@ -957,6 +1112,11 @@ def capture_vapi(
         artifact.get("recording") or {},
         f"artifact.recording on Vapi call {call_id!r}",
     )
+    pair = _vapi_party_urls(artifact, recording)
+    if pair is not None:
+        dest = _out_wav(out_path, "hotato-vapi-")
+        if _vapi_build_stereo(pair, dest, timeout=timeout):
+            return dest
     # Defensive: some payload variants nest a {"url": ...} dict under
     # recording.stereo; read it only when it is actually a dict.
     stereo_obj = recording.get("stereo")
@@ -967,13 +1127,16 @@ def capture_vapi(
         recording.get("stereoUrl")
         or recording.get("stereoRecordingUrl")
         or stereo_obj_url
+        or artifact.get("presignedStereoUrl")
         or artifact.get("stereoRecordingUrl")
         or call.get("stereoRecordingUrl")
     )
     if not url:
         raise ValueError(
-            "no stereo recording on this call: looked for "
-            "artifact.recording.stereoUrl (current), then the deprecated "
+            "no stereo recording on this call: looked for the separate "
+            "customer and assistant recordings, then "
+            "artifact.recording.stereoUrl (current), artifact.presignedStereoUrl, "
+            "then the deprecated "
             "artifact.stereoRecordingUrl and call.stereoRecordingUrl. Ensure "
             "recording is enabled and the call has ended; a stereo (2-channel) "
             f"artifact is what Hotato needs ({_MONO_WHY})."
@@ -1100,11 +1263,12 @@ def capture_twilio(
       your explicit ``allow_mono=True``. We validate the download has exactly
       2 channels.
 
-    Channel order (per Twilio's dual-channel recording docs): for a two-party
-    call the first (left) channel is the customer/caller and the second (right)
-    channel is the agent -- Hotato's default of caller on channel 0, agent on
-    channel 1 matches. Conference recordings differ (first channel = the first
-    participant to join, second channel = everyone else); if caller and agent
+    Channel order: Twilio's recording page (twilio.com/docs/voice/api/recording)
+    says a two-party dual-channel file holds each call leg in a separate
+    channel; it states the order only for conferences (first channel = the
+    first participant to join with recording enabled, second = everyone else).
+    Hotato assumes caller on channel 0, agent on channel 1 for two-party calls,
+    which Twilio does not document: check one call, and if caller and agent
     look swapped, pass different --caller-channel/--agent-channel.
 
     Two-party recordings are stored dual-channel by default; the create-time
@@ -1185,115 +1349,99 @@ def capture(stack: str, **kwargs) -> str:
 # --- setup scaffolds (copy-paste recording config per runtime) ------------
 
 _LIVEKIT_EGRESS_TEMPLATE = '''\
-LiveKit -- capture each participant's audio on its OWN track via Egress, then
-score the two tracks. RoomComposite mixes both parties into one channel and
-cannot attribute overlap, so use TWO audio-only Track egresses (one per party).
+LiveKit Agents -- two lines in your agent's entrypoint, nothing to export or
+convert. hotato reads LiveKit's own two-channel session recording (the caller
+on channel 0, the agent's played audio on channel 1) and writes the
+turn-taking report when the session ends.
 
-    # Python (livekit-api): one audio-only Track egress per participant.
-    from livekit import api
+    pip install 'hotato[livekit]'
 
-    lkapi = api.LiveKitAPI(LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET)
+    from hotato.integrations.livekit import RECORD_AUDIO_ONLY
+    from hotato.integrations.livekit_reporter import HotatoReporter
 
-    async def egress_track(track_sid, out_name):
-        req = api.TrackEgressRequest(
-            room_name="my-room",
-            track_id=track_sid,                       # the participant's AUDIO track sid
-            file=api.DirectFileOutput(
-                filepath=out_name,                    # + your s3=/gcp=/azure= storage
-            ),
-        )
-        return await lkapi.egress.start_track_egress(req)
+    async def entrypoint(ctx: JobContext):
+        session = AgentSession(stt=..., llm=..., tts=..., vad=...)
+        HotatoReporter(out_dir="hotato-output").attach(session, ctx)   # added
+        await session.start(agent=MyAgent(), room=ctx.room,
+                            record=RECORD_AUDIO_ONLY)                  # added
 
-    await egress_track(CALLER_AUDIO_TRACK_SID, "caller.ogg")   # the human/customer
-    await egress_track(AGENT_AUDIO_TRACK_SID,  "agent.ogg")    # your agent
+In a pytest of your agent, one line at the end of the audio test instead:
 
-    # Convert to PCM WAV (the scorer reads WAV) and score the two mono tracks:
-    #   ffmpeg -i caller.ogg caller.wav ; ffmpeg -i agent.ogg agent.wav
-    #   hotato capture --stack livekit --caller caller.wav --agent agent.wav --onset 42.18 --expect yield
+    from hotato.integrations.livekit import RECORD_AUDIO_ONLY, assert_turn_taking
+    await session.start(agent=MyAgent(), room=room, record=RECORD_AUDIO_ONLY)
+    ...                                              # the conversation
+    await assert_turn_taking(session, max_dead_air_sec=4.0)
 
-What you are testing (current Agents API, verified docs.livekit.io/agents/logic/
-turns/, 2026-07-06): turn taking is configured on
-AgentSession(turn_handling=TurnHandlingOptions(...)) --
-    turn_detection   = inference.TurnDetector() | "realtime_llm" | "vad" | "stt" | "manual"
-    endpointing      = {"min_delay": ..., "max_delay": ...}
-    interruption     = {"enabled": True, "mode": "adaptive" | "vad",
-                        "min_duration": ..., "min_words": ...,
-                        "false_interruption_timeout": ...,
-                        "resume_false_interruption": ...}
-(The older flat AgentSession kwargs allow_interruptions / min_interruption_duration /
-min_interruption_words / min_endpointing_delay / max_endpointing_delay are not in
-the current docs; use the turn_handling options above.)
+Then open the recording and turn a bad moment into a test:
 
-Notes: this is real infra on your side (needs LIVEKIT_URL + API key/secret). The
-Egress API evolves -- verify TrackEgressRequest / DirectFileOutput against your
-LiveKit server version. audio_only keeps the files small. You can also enable
-automatic egress at room creation. adapters/livekit_capture.py has an inline
-AgentSession live-capture template with the three ADJUST points.
+    hotato check hotato-output/livekit-*/livekit-*.wav
+    hotato pin <id printed by check>
+    hotato prove --contracts contracts
+
+To replay the pinned caller against the agent itself (so a fix turns the gate
+green), add --replay-agent 'livekit:ws://127.0.0.1:7880' (a running LiveKit
+Agents worker) or 'cmd:<a command that speaks hotato.replay.v1>' (docs/REPLAY.md).
+If your agent cannot be reached that way, the frozen re-score is all prove can do.
+
+Guides: docs/livekit-reporter.md, docs/integrations-pipecat-livekit.md.
 '''
 
 _PIPECAT_PROCESSOR_TEMPLATE = '''\
-Pipecat -- record caller + agent as a 2-channel WAV in-pipeline with a
-2-channel AudioBufferProcessor, then score it. Channel 0 = user/caller (input),
-channel 1 = bot/agent (output).
+Pipecat -- one observer on your pipeline task, no audio tap to wire
+and no WAV to write. hotato records the user on channel 0 and the bot on
+channel 1 on one timeline and writes the turn-taking report when the call ends.
 
-    from pipecat.processors.audio.audio_buffer_processor import AudioBufferProcessor
-    from hotato._engine.audio import write_wav   # stdlib WAV writer the scorer reads
+    pip install 'hotato[pipecat]'
 
-    # num_channels=2 keeps the two parties on SEPARATE channels (do not mix down).
-    audiobuffer = AudioBufferProcessor(sample_rate=16000, num_channels=2)
+    from hotato.integrations.pipecat_observer import HotatoObserver
 
-    pipeline = Pipeline([
-        transport.input(),
-        stt, llm, tts,          # <- your turn-taking config UNDER TEST
-        transport.output(),
-        audiobuffer,            # <- taps both directions
-    ])
+    worker = PipelineWorker(pipeline,
+                            observers=[HotatoObserver(out_dir="hotato-output")])
+    await runner.run(worker)
 
-    # The knobs under test live on PipelineTask's user-turn strategies
-    # (current API, verified docs.pipecat.ai, 2026-07-06). Start strategies:
-    # VADUserTurnStartStrategy, TranscriptionUserTurnStartStrategy,
-    # MinWordsUserTurnStartStrategy(min_words=...),
-    # KrispVivaIPUserTurnStartStrategy(...)  # model-based, backchannel-aware
-    # Stop strategies: SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=...),
-    # TurnAnalyzerUserTurnStopStrategy(turn_analyzer=...).
-    # (MinWordsInterruptionStrategy is deprecated since pipecat 0.0.99; use
-    # MinWordsUserTurnStartStrategy via turn_start_strategies instead.)
+(Before Pipecat 1.3 the worker is called PipelineTask; the observers argument
+is the same.) In a Pipecat Evals test, one line around the run instead:
 
-    caller_ch, agent_ch = [], []
+    from hotato.integrations.pipecat import turn_taking
+    with turn_taking(max_dead_air_sec=4.0):          # the added line
+        ...                                          # run the eval
 
-    @audiobuffer.event_handler("on_audio_data")
-    async def _on_audio(buf, pcm, sample_rate, num_channels):
-        # pcm is interleaved int16 [caller, agent]; split into two float channels.
-        import array
-        frames = array.array("h"); frames.frombytes(pcm)
-        caller_ch.extend(frames[0::2][i] / 32768.0 for i in range(len(frames) // 2))
-        agent_ch.extend(frames[1::2][i] / 32768.0 for i in range(len(frames) // 2))
+Then open the recording and turn a bad moment into a test:
 
-    # When the session ends, write the 2-channel WAV and score it:
-    #   write_wav("captured.wav", 16000, [caller_ch, agent_ch])
-    #   hotato capture --stack pipecat --stereo captured.wav --expect yield
+    hotato check hotato-output/pipecat-*/session.wav
+    hotato pin <id printed by check>
+    hotato prove --contracts contracts
 
-A ready-to-copy version lives in adapters/pipecat_capture.py. Pipecat's frame /
-transport APIs move -- verify AudioBufferProcessor against your installed version.
+To replay the pinned caller against the bot itself (so a fix turns the gate
+green), add --replay-agent 'pipecat:ws://127.0.0.1:8765' (a bot on a WebSocket
+transport with ProtobufFrameSerializer) or 'cmd:<a command that speaks
+hotato.replay.v1>' (docs/REPLAY.md). If your bot cannot be reached that way,
+the frozen re-score is all prove can do.
+
+Guides: docs/pipecat-observer.md, docs/integrations-pipecat-livekit.md.
 '''
 
 _VAPI_SETUP_TEMPLATE = '''\
 Vapi -- a stereo (2-channel) recording is produced for recorded calls; you only
 need the call id + your private API key. Near-zero friction: no SDK, no export step.
 
-    1. Enable recording on your assistant/call (the stereo artifact separates
-       customer on channel 0 and assistant on channel 1).
+    1. Enable recording on your assistant/call (the stereo artifact puts the
+       customer and the assistant on separate channels; Vapi does not document
+       which is which, so hotato builds the file from the two separate
+       recordings when the call has them, and reports the mapping it used).
     2. After the call ENDS, grab its call id (dashboard, or the end-of-call webhook).
     3. Score it:
          export VAPI_API_KEY=YOUR_API_KEY
-         hotato capture --stack vapi --call-id CALL_ID --expect yield
+         hotato scan --from vapi --call-id CALL_ID
 
-Under the hood: GET https://api.vapi.ai/call/<id> -> artifact.recording.stereoUrl
-(a 2-channel WAV; the current field since Vapi's 2025-04-29 API update, with
-fallback to the deprecated artifact.stereoRecordingUrl / call.stereoRecordingUrl)
+Under the hood: GET https://api.vapi.ai/call/<id> -> the separate customer and
+assistant recordings (artifact.recording.mono, else the presigned fields), merged
+here with the customer on channel 0; else artifact.recording.stereoUrl (a
+2-channel WAV whose order Vapi does not document), artifact.presignedStereoUrl,
+or the deprecated artifact.stereoRecordingUrl / call.stereoRecordingUrl
 -> scored offline. The only network egress is the direct download from Vapi to
 your machine; your audio is never sent anywhere else.
-API basis verified against docs.vapi.ai, 2026-07-06.
+API basis: docs.vapi.ai.
 '''
 
 _TWILIO_SETUP_TEMPLATE = '''\
@@ -1306,7 +1454,7 @@ Twilio -- record DUAL-CHANNEL so caller and agent land on separate channels.
     2. After the recording completes, grab its Recording SID (RE...).
     3. Score it:
          export TWILIO_ACCOUNT_SID=AC...  TWILIO_AUTH_TOKEN=...
-         hotato capture --stack twilio --recording-sid RE... --expect yield
+         hotato scan --from twilio
 
 Under the hood: GET .../Accounts/<sid>/Recordings/<RE...>.wav?RequestedChannels=2
 (HTTP Basic auth; appending ?RequestedChannels=2 is the documented way to request
@@ -1315,10 +1463,12 @@ dual-channel format is not available Twilio returns 400 Bad Request; Hotato then
 stops with a clear message (the recording is mono and cannot attribute talk-over)
 unless you opt into the degraded mono path with --allow-mono / HOTATO_ALLOW_MONO=1.
 
-Channel order (two-party calls): first/left channel = customer/caller, second/
-right channel = agent -- Hotato's default caller=ch0, agent=ch1 matches. In
-CONFERENCE recordings the first channel is the first participant to join; if
-caller/agent look swapped, add --caller-channel / --agent-channel.
+Channel order: Twilio documents that a two-party dual-channel file keeps each
+call leg on its own channel, but states the order only for CONFERENCE recordings
+(first channel = the first participant to join with recording enabled, second =
+everyone else; twilio.com/docs/voice/api/recording). For two-party calls Hotato
+assumes caller=ch0, agent=ch1, which Twilio does not document. Check one call;
+if caller/agent look swapped, add --caller-channel / --agent-channel.
 API basis verified against twilio.com/docs/voice/api/recording, 2026-07-06.
 '''
 
@@ -1331,7 +1481,7 @@ plus your API key. No SDK, no export step.
     2. Grab the call id (dashboard, or the call webhook payload).
     3. Score it:
          export RETELL_API_KEY=YOUR_API_KEY
-         hotato capture --stack retell --call-id CALL_ID --expect yield
+         hotato scan --from retell --call-id CALL_ID
 
 Under the hood: GET https://api.retellai.com/v2/get-call/<call-id> (Bearer auth)
 -> scrubbed_recording_multi_channel_url (PII scrubbed, preferred) or
@@ -1345,12 +1495,39 @@ indicative only) pass --allow-mono (adapter) or set HOTATO_ALLOW_MONO=1.
 API basis verified against docs.retellai.com/api-references/get-call, 2026-07-06.
 '''
 
+_TELNYX_SETUP_TEMPLATE = '''\
+Telnyx -- record DUAL-CHANNEL WAV so caller and agent land on separate channels.
+
+    1. Turn on dual-channel WAV recording (TeXML <Record> defaults to mp3):
+         POST /v2/calls/<call_control_id>/actions/record_start
+           {"format": "wav", "channels": "dual"}             (Call Control)
+         <Record channels="dual" format="wav"/>               (TeXML)
+    2. After the recording completes, it is listed by GET /v2/recordings.
+    3. Score it:
+         export TELNYX_API_KEY=YOUR_API_KEY
+         hotato scan --from telnyx
+
+Under the hood: GET https://api.telnyx.com/v2/recordings/<id> (Bearer auth)
+-> download_urls.wav -> a 2-channel WAV, validated and scored offline. A
+recording whose channels field says single, or a WAV without two channels,
+is refused unless you opt into the degraded mono path with --allow-mono /
+HOTATO_ALLOW_MONO=1. The only network egress is the direct download from
+Telnyx to your machine.
+
+Channel order: Telnyx documents the first call leg on channel A and the
+other legs on channel B. Hotato reads channel 0 as the caller. Check one call;
+if caller/agent look swapped, add --caller-channel / --agent-channel.
+API basis: developers.telnyx.com/api/call-control/start-call-record and
+developers.telnyx.com/docs/voice/programmable-voice/texml-verbs/record.
+'''
+
 _SETUP = {
     "vapi": _VAPI_SETUP_TEMPLATE,
     "twilio": _TWILIO_SETUP_TEMPLATE,
     "livekit": _LIVEKIT_EGRESS_TEMPLATE,
     "pipecat": _PIPECAT_PROCESSOR_TEMPLATE,
     "retell": _RETELL_SETUP_TEMPLATE,
+    "telnyx": _TELNYX_SETUP_TEMPLATE,
 }
 
 
@@ -1358,7 +1535,8 @@ def setup_text(stack: str) -> str:
     """Return the copy-paste recording scaffold for ``stack``."""
     stack = stack.strip().lower()
     if stack not in _SETUP:
-        raise ValueError(f"unknown stack {stack!r}; choose one of {', '.join(STACKS)}")
+        raise ValueError(
+            f"unknown stack {stack!r}; choose one of {', '.join(SETUP_STACKS)}")
     return _SETUP[stack]
 
 
@@ -1524,18 +1702,42 @@ def run_capture(
         )
         return report(env, fmt)
 
+    if stack in PLATFORM_MODULES:
+        ident = call_id or recording_sid
+        if not ident:
+            raise ValueError(
+                f"{stack} capture needs --call-id (an id from `hotato pull --stack "
+                f"{stack}` or your {stack} console) and credentials "
+                f"({', '.join(CONNECT_SPECS[stack]['env'][f] for f in CONNECT_SPECS[stack]['fields'])}"
+                f") or `hotato connect {stack}`.")
+        creds = resolve_creds(stack, _overrides_from(api_key, account_sid, auth_token))
+        dual = STACK_CHANNELS.get(stack) == "dual"
+        if not dual and not allow_mono:
+            raise ValueError(
+                f"{stack} does not document which party is on which channel, so "
+                f"its recording is treated as mono/mixed; {_MONO_WHY}. To score it "
+                "anyway (degraded, indicative only) pass --allow-mono or set "
+                "HOTATO_ALLOW_MONO=1.")
+        path = fetch_one(stack, ident, creds, out, allow_mono=allow_mono)
+        sys.stderr.write(f"[{stack}] downloaded recording -> {path}\n")
+        env = _score_capture(
+            stack, path, onset=onset, expect=expect,
+            caller_channel=caller_channel, agent_channel=agent_channel,
+        )
+        return report(env, fmt)
+
     # livekit / pipecat: no direct fetch -- point at setup + the file path.
     hint = {
         "livekit": (
-            "LiveKit capture runs in YOUR deployment via egress. Run "
-            "`hotato setup --stack livekit` for the two-track egress scaffold, then "
-            "score the tracks:\n"
-            "  hotato capture --stack livekit --caller caller.wav --agent agent.wav"
+            "LiveKit capture runs in YOUR agent: `hotato setup --stack livekit` "
+            "prints the two lines (HotatoReporter) that record each session. "
+            "To score a recording you already have:\n"
+            "  hotato capture --stack livekit --stereo session.wav"
         ),
         "pipecat": (
-            "Pipecat capture runs INSIDE your pipeline via a 2-channel "
-            "AudioBufferProcessor. Run `hotato setup --stack pipecat` for the "
-            "drop-in processor, then score the WAV it writes:\n"
+            "Pipecat capture runs INSIDE your pipeline: `hotato setup --stack "
+            "pipecat` prints the one observer (HotatoObserver) that records "
+            "each call. To score a recording you already have:\n"
             "  hotato capture --stack pipecat --stereo captured.wav"
         ),
     }[stack]
@@ -1591,8 +1793,8 @@ _demo = demo
 # connect -> pull -> sweep: list recent calls, bulk-fetch, then analyze.
 #
 # Every list/fetch endpoint below is used EXACTLY as verified verbatim in
-# hotato-launch/INTEGRATION-SPEC-2026-07-07.md. Where the spec marks a
-# list-calls endpoint unconfirmed/none (Retell) or a platform as
+# hotato-launch/INTEGRATION-SPEC-2026-07-07.md (Retell's list step uses its
+# later-documented POST /v3/list-calls). Where a platform is
 # capture-in-your-infra (LiveKit, Pipecat) or webhook-push-only (Regal), no
 # endpoint is fabricated -- the honest fallback + limitation is documented in
 # docs/ADAPTER-STATUS.md and surfaced as a clean error here.
@@ -1637,6 +1839,20 @@ def since_epoch(spec: Optional[str]) -> Optional[float]:
     return time.time() - n * mult
 
 
+_ISO_FRACTION = re.compile(r"(T\d{2}:\d{2}:\d{2})\.(\d+)")
+
+
+def _iso_for_fromisoformat(s: str) -> str:
+    """Normalise an ISO8601 string to the subset ``datetime.fromisoformat``
+    reads on every supported Python. Before 3.11 it rejects a trailing ``Z``
+    and any fraction that is not exactly 3 or 6 digits (``10:00:03.5``), so
+    map ``Z`` to ``+00:00`` and pad/truncate the fraction to microseconds."""
+    if s[-1:] in ("Z", "z"):
+        s = s[:-1] + "+00:00"
+    return _ISO_FRACTION.sub(
+        lambda m: f"{m.group(1)}.{m.group(2)[:6].ljust(6, '0')}", s, count=1)
+
+
 def _as_epoch(value) -> Optional[float]:
     """Best-effort parse of a vendor timestamp (unix seconds, unix millis, or an
     ISO8601 string) into epoch seconds; ``None`` when it cannot be read. Used
@@ -1660,9 +1876,7 @@ def _as_epoch(value) -> Optional[float]:
         try:
             import datetime
 
-            return datetime.datetime.fromisoformat(
-                s.replace("Z", "+00:00")
-            ).timestamp()
+            return datetime.datetime.fromisoformat(_iso_for_fromisoformat(s)).timestamp()
         except ValueError:
             return None
     return None
@@ -1702,7 +1916,50 @@ def _list_vapi(creds, since, limit):
     out = []
     for c in arr:
         if isinstance(c, dict) and c.get("id"):
-            out.append({"id": str(c["id"]), "created": _as_epoch(c.get("createdAt"))})
+            item = {"id": str(c["id"]), "created": _as_epoch(c.get("createdAt"))}
+            if c.get("assistantId"):
+                item["agent_id"] = str(c["assistantId"])
+            out.append(item)
+    return out
+
+
+def _list_retell(creds, since, limit):
+    # POST https://api.retellai.com/v3/list-calls (Bearer). Body: limit (max
+    # 1000), pagination_key, sort_order, and filter_criteria.start_timestamp as
+    # a number filter {"type": "number", "op": "ge", "value": <epoch ms>}.
+    # Response: {"items": [{call_id, start_timestamp, ...}], has_more,
+    # pagination_key}. (docs.retellai.com/api-references/list-calls)
+    headers = {"Authorization": f"Bearer {creds['api_key']}",
+               "Accept": "application/json"}
+    out = []
+    cursor = None
+    for _ in range(100):  # hard bound on pages
+        body = {"limit": max(1, min(int(limit) - len(out), 1000)),
+                "sort_order": "descending"}
+        if since is not None:
+            body["filter_criteria"] = {"start_timestamp": {
+                "type": "number", "op": "ge", "value": int(since * 1000)}}
+        if cursor:
+            body["pagination_key"] = cursor
+        data = _http_post_json("https://api.retellai.com/v3/list-calls", body,
+                               headers=headers)
+        items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            raise _bad_payload("retell", "items[] array")
+        for c in items:
+            if isinstance(c, dict) and c.get("call_id"):
+                ts = c.get("start_timestamp")
+                item = {
+                    "id": str(c["call_id"]),
+                    "created": (float(ts) / 1000.0
+                                if isinstance(ts, (int, float)) else None),
+                }
+                if c.get("agent_id"):
+                    item["agent_id"] = str(c["agent_id"])
+                out.append(item)
+        cursor = data.get("pagination_key")
+        if len(out) >= limit or not data.get("has_more") or not cursor:
+            break
     return out
 
 
@@ -1760,27 +2017,102 @@ def _list_bland(creds, since, limit):
 
 def _list_elevenlabs(creds, since, limit):
     # GET https://api.elevenlabs.io/v1/convai/conversations
-    # (page_size, call_start_after_unix) -> {"conversations": [{conversation_id,
-    # start_time_unix_secs}], has_more, next_cursor}. (spec: ElevenLabs list)
+    # (agent_id, page_size <= 100, cursor, call_start_after_unix) ->
+    # {"conversations": [{conversation_id, agent_id, start_time_unix_secs,
+    # status}], has_more, next_cursor}. (spec: ElevenLabs list) The optional
+    # agent_id narrows the list to one agent; without it every agent the key
+    # can see is listed. Pages follow next_cursor while has_more is true.
     from urllib.parse import urlencode
 
-    params = {"page_size": str(min(limit, 100))}
-    if since is not None:
-        params["call_start_after_unix"] = str(int(since))
-    data = _http_get_json(
-        f"https://api.elevenlabs.io/v1/convai/conversations?{urlencode(params)}",
-        headers={"xi-api-key": creds["api_key"]},
-    )
-    convs = data.get("conversations") if isinstance(data, dict) else None
-    if not isinstance(convs, list):
-        raise _bad_payload("elevenlabs", "conversations[] array")
+    headers = {"xi-api-key": creds["api_key"], "Accept": "application/json"}
     out = []
-    for c in convs:
-        if isinstance(c, dict) and c.get("conversation_id"):
-            out.append({
-                "id": str(c["conversation_id"]),
-                "created": _as_epoch(c.get("start_time_unix_secs")),
-            })
+    cursor = None
+    for _ in range(100):  # hard bound on pages
+        params = {"page_size": str(max(1, min(int(limit) - len(out), 100)))}
+        if creds.get("agent_id"):
+            params["agent_id"] = str(creds["agent_id"])
+        if since is not None:
+            params["call_start_after_unix"] = str(int(since))
+        if cursor:
+            params["cursor"] = cursor
+        data = _http_get_json(
+            "https://api.elevenlabs.io/v1/convai/conversations?"
+            + urlencode(params),
+            headers=headers,
+        )
+        convs = data.get("conversations") if isinstance(data, dict) else None
+        if not isinstance(convs, list):
+            raise _bad_payload("elevenlabs", "conversations[] array")
+        for c in convs:
+            if isinstance(c, dict) and c.get("conversation_id"):
+                item = {
+                    "id": str(c["conversation_id"]),
+                    "created": _as_epoch(c.get("start_time_unix_secs")),
+                }
+                if c.get("agent_id"):
+                    item["agent_id"] = str(c["agent_id"])
+                out.append(item)
+        nxt = data.get("next_cursor")
+        cursor = nxt if isinstance(nxt, str) and nxt else None
+        if len(out) >= limit or not data.get("has_more") or not cursor:
+            break
+    return out
+
+
+def _telnyx_data(doc, what: str):
+    """Telnyx v2 wraps every response body in ``{"data": ...}``. Unwrap it,
+    tolerating an already-bare object (a proxy or an older response)."""
+    if isinstance(doc, dict) and "data" in doc:
+        return doc["data"]
+    if isinstance(doc, dict):
+        return doc
+    raise _bad_payload("telnyx", what)
+
+
+def _list_telnyx(creds, since, limit):
+    # GET https://api.telnyx.com/v2/recordings (Bearer TELNYX_API_KEY).
+    # Params: page[number], page[size], filter[created_at][gte] (ISO 8601).
+    # Response: {"data": [{id, created_at, recording_started_at, channels,
+    # call_session_id, download_urls: {wav, mp3}}], "meta": {page_number,
+    # total_pages}}. Field names are from Telnyx's public API reference; the
+    # parser reads them defensively and the since cutoff is re-applied
+    # client-side by list_calls.
+    from urllib.parse import urlencode
+
+    headers = {"Authorization": f"Bearer {creds['api_key']}",
+               "Accept": "application/json"}
+    out = []
+    page = 1
+    for _ in range(100):  # hard bound on pages
+        size = max(1, min(int(limit) - len(out), 250))
+        params = {"page[number]": str(page), "page[size]": str(size)}
+        if since is not None:
+            params["filter[created_at][gte]"] = _iso(since)
+        data = _http_get_json(
+            f"https://api.telnyx.com/v2/recordings?{urlencode(params)}",
+            headers=headers,
+        )
+        rows = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            raise _bad_payload("telnyx", "data[] array of recordings")
+        for r in rows:
+            if isinstance(r, dict) and r.get("id"):
+                item = {
+                    "id": str(r["id"]),
+                    "created": _as_epoch(r.get("recording_started_at")
+                                         or r.get("created_at")),
+                }
+                out.append(item)
+        meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+        total = meta.get("total_pages")
+        if len(out) >= limit or not rows:
+            break
+        if isinstance(total, int) and not isinstance(total, bool):
+            if page >= total:
+                break
+        elif len(rows) < size:
+            break
+        page += 1
     return out
 
 
@@ -1869,16 +2201,20 @@ def _list_cartesia(creds, since, limit):
     rows = data.get("data") if isinstance(data, dict) else None
     if not isinstance(rows, list):
         raise _bad_payload("cartesia", "data[] array")
+    # the endpoint is scoped to agent_id, so every row is that agent's call
     out = []
     for r in rows:
         if isinstance(r, dict) and r.get("id"):
-            out.append({"id": str(r["id"]), "created": _as_epoch(r.get("start_time"))})
+            out.append({"id": str(r["id"]), "created": _as_epoch(r.get("start_time")),
+                        "agent_id": str(agent_id)})
     return out
 
 
 _LIST_FUNCS = {
     "vapi": _list_vapi,
     "twilio": _list_twilio,
+    "retell": _list_retell,
+    "telnyx": _list_telnyx,
     "bland": _list_bland,
     "elevenlabs": _list_elevenlabs,
     "synthflow": _list_synthflow,
@@ -1886,26 +2222,24 @@ _LIST_FUNCS = {
     "cartesia": _list_cartesia,
 }
 
+_LIST_FUNCS.update({
+    s: (lambda creds, since, limit, _s=s: _platform(_s).list_calls(creds, since, limit))
+    for s in PLATFORM_MODULES
+})
+
 
 def list_calls(stack, creds, *, since=None, limit=50):
     """List up to ``limit`` recent recordings for ``stack`` using ONLY the
-    spec-verified list endpoint. ``since`` is an epoch-seconds cutoff (see
+    documented list endpoint. ``since`` is an epoch-seconds cutoff (see
     :func:`since_epoch`). Returns ``[{"id": str, "created": float|None}, ...]``
     most-recent first.
 
     Raises a clean ValueError for stacks the spec gives no list endpoint for
-    (Retell) or that are capture-in-your-infra (LiveKit, Pipecat) -- those must
+    or that are capture-in-your-infra (LiveKit, Pipecat) -- those must
     be pulled from an explicit id list, never a fabricated endpoint."""
     stack = (stack or "").strip().lower()
     fn = _LIST_FUNCS.get(stack)
     if fn is None:
-        if stack == "retell":
-            raise ValueError(
-                "Retell has no verified list-calls endpoint (the integration "
-                "spec marks it unconfirmed), so Hotato will not guess one. Pull "
-                "explicit ids instead: hotato pull --stack retell --call-id CALL_ID "
-                "(repeat --call-id for more)."
-            )
         if stack in ("livekit", "pipecat"):
             raise ValueError(
                 f"{stack} is capture-in-your-infra: there is no vendor recording "
@@ -1956,12 +2290,50 @@ def capture_elevenlabs(*, conversation_id, api_key, out_path=None,
                        base_url="https://api.elevenlabs.io", timeout=60):
     """Download an ElevenLabs conversation's MONO audio. (spec: GET
     /v1/convai/conversations/{id}/audio returns the combined full-conversation
-    audio with no separate caller/agent channels -> --allow-mono only.)"""
+    audio with no separate caller/agent channels -> --allow-mono only.)
+
+    The documented body is an MP3. When the downloaded bytes are MP3 rather
+    than WAV, the file is renamed to ``.mp3`` (and that path returned), so
+    autopsy, scan and monitor read it through their ffmpeg path instead of
+    failing to parse MP3 bytes as a WAV."""
+    from urllib.parse import quote
+
     dest = _out_wav(out_path, "hotato-elevenlabs-")
-    return _download(
-        f"{base_url.rstrip('/')}/v1/convai/conversations/{conversation_id}/audio",
+    path = _download(
+        f"{base_url.rstrip('/')}/v1/convai/conversations/"
+        f"{quote(str(conversation_id), safe='')}/audio",
         dest, headers={"xi-api-key": api_key}, timeout=max(timeout, 120),
     )
+    return _name_by_content(path)
+
+
+def _looks_like_mp3(head: bytes) -> bool:
+    """An ID3 tag, or an MPEG audio frame sync (11 set bits)."""
+    if head.startswith(b"ID3"):
+        return True
+    return len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0
+
+
+def _name_by_content(path: str) -> str:
+    """Give a downloaded recording the extension its bytes call for: a file
+    saved as ``.wav`` that holds MP3 bytes is renamed to ``.mp3``. Returns the
+    (possibly new) path. A WAV, or anything unrecognised, keeps its name."""
+    try:
+        # open-ok: tool-controlled path (the regular file _download just wrote)
+        with open(path, "rb") as fh:
+            head = fh.read(4)
+    except OSError:
+        return path
+    if head.startswith(b"RIFF") or not _looks_like_mp3(head):
+        return path
+    root, ext = os.path.splitext(path)
+    if ext.lower() == ".mp3":
+        return path
+    if root.endswith(".captured"):  # the temp-file suffix from _out_wav
+        root = root[: -len(".captured")]
+    new_path = root + ".mp3"
+    os.replace(path, new_path)
+    return new_path
 
 
 def capture_synthflow(*, call_id, api_key, out_path=None,
@@ -2028,6 +2400,63 @@ def capture_cartesia(*, call_id, api_key, out_path=None,
     )
 
 
+def capture_telnyx(*, recording_id, api_key, out_path=None,
+                   base_url="https://api.telnyx.com", timeout=60,
+                   allow_mono=False):
+    """Download a Telnyx call recording as WAV and return the local path.
+
+    API basis (Telnyx public API reference, read for this build):
+    ``GET {base}/v2/recordings/{id}`` with ``Authorization: Bearer
+    <TELNYX_API_KEY>`` returns ``{"data": {id, channels, download_urls:
+    {wav, mp3}, ...}}``. ``channels`` is ``"dual"`` when the call was recorded
+    with dual channels (``RecordingChannels=dual`` on a TeXML call,
+    ``record_channels=dual`` on Call Control). The WAV is fetched and must
+    have exactly 2 channels; a single-channel recording is refused unless
+    ``allow_mono`` is set. The download URL is pre-signed, so the API key is
+    attached only when it points at the Telnyx API origin itself.
+
+    Channel order: Telnyx does not document which party lands on which channel
+    for every call shape. For a TeXML call hotato places, the first channel
+    carries the leg hotato's scripted caller speaks on; if the parties look
+    swapped, pass ``--caller-channel 1 --agent-channel 0``."""
+    from urllib.parse import quote
+
+    auth = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
+    doc = _http_get_json(
+        f"{base_url.rstrip('/')}/v2/recordings/{quote(str(recording_id), safe='')}",
+        headers=auth, timeout=timeout,
+    )
+    rec = _require_json_object(_telnyx_data(doc, "recording object"),
+                               f"Telnyx recording {recording_id!r}")
+    urls = rec.get("download_urls")
+    url = urls.get("wav") if isinstance(urls, dict) else None
+    if not url:
+        raise ValueError(
+            f"Telnyx recording {recording_id!r} has no download_urls.wav; "
+            "hotato scores the WAV file (an MP3 cannot be checked for two "
+            "channels). Record the call with WAV format."
+        )
+    channels = str(rec.get("channels") or "").strip().lower()
+    if channels in ("single", "mono", "1") and not allow_mono:
+        raise ValueError(
+            f"Telnyx recording {recording_id!r} is single-channel; {_MONO_WHY}. "
+            "Record with RecordingChannels=dual (TeXML) or record_channels=dual "
+            "(Call Control), or pass --allow-mono to score the mix (degraded, "
+            "indicative only)."
+        )
+    url = _require_url_str(url, "Telnyx download_urls.wav")
+    dest = _out_wav(out_path, "hotato-telnyx-")
+    return _download(
+        url, dest,
+        headers=_auth_headers_for(url, base_url,
+                                  {"Authorization": f"Bearer {api_key}"}),
+        timeout=max(timeout, 120),
+        validate=None if allow_mono else (
+            lambda tmp: _require_two_channels(tmp, "Telnyx (download_urls.wav)")
+        ),
+    )
+
+
 def fetch_one(stack, ident, creds, out_path=None, *, allow_mono=False):
     """Fetch ONE recording for ``stack`` by id/sid into ``out_path`` (or a temp
     file) and return the local WAV path. Reuses the existing single-call
@@ -2043,6 +2472,9 @@ def fetch_one(stack, ident, creds, out_path=None, *, allow_mono=False):
         return capture_twilio(recording_sid=ident, account_sid=creds["account_sid"],
                              auth_token=creds["auth_token"], out_path=out_path,
                              allow_mono=allow_mono)
+    if stack == "telnyx":
+        return capture_telnyx(recording_id=ident, api_key=creds["api_key"],
+                              out_path=out_path, allow_mono=allow_mono)
     if stack == "bland":
         return capture_bland(call_id=ident, api_key=creds["api_key"], out_path=out_path)
     if stack == "elevenlabs":
@@ -2056,6 +2488,8 @@ def fetch_one(stack, ident, creds, out_path=None, *, allow_mono=False):
                              base_url=creds.get("base_url") or "https://api-west.millis.ai")
     if stack == "cartesia":
         return capture_cartesia(call_id=ident, api_key=creds["api_key"], out_path=out_path)
+    if stack in PLATFORM_MODULES:
+        return _platform(stack).fetch(ident, creds, out_path, allow_mono=allow_mono)
     raise ValueError(f"{stack!r} has no direct fetch adapter.")
 
 
@@ -2081,6 +2515,10 @@ def resolve_stack(stack: Optional[str]) -> str:
         f"several stacks are connected ({', '.join(conn)}); pass --stack to pick "
         "one."
     )
+
+
+_CLI_CRED_FLAGS = ("api_key", "account_sid", "auth_token", "model_id", "agent_id",
+                   "base_url")
 
 
 def resolve_creds(stack: str, overrides: Optional[dict] = None) -> dict:
@@ -2109,8 +2547,11 @@ def resolve_creds(stack: str, overrides: Optional[dict] = None) -> dict:
             creds[field] = val
     missing = [f for f in spec["fields"] if not creds.get(f)]
     if missing:
+        # A flag is named only where the CLI has one; other fields come from
+        # their environment variable or the connection store.
         hints = ", ".join(
-            f"--{f.replace('_', '-')} / {spec['env'].get(f, '')}" for f in missing
+            (f"--{f.replace('_', '-')} / " if f in _CLI_CRED_FLAGS else "")
+            + spec['env'].get(f, '') for f in missing
         )
         raise ValueError(
             f"{stack} is missing credentials ({', '.join(missing)}). Provide "
@@ -2122,8 +2563,7 @@ def resolve_creds(stack: str, overrides: Optional[dict] = None) -> dict:
 def auth_check(stack: str, creds: dict) -> None:
     """A lightweight credential probe: list one recent call. Raises the vendor's
     HTTP error (an _HTTPStatusError carrying .code) on an auth failure, or a
-    ValueError when the stack has no cheap probe (e.g. Retell has no list
-    endpoint; Synthflow/Cartesia need model_id/agent_id to list)."""
+    ValueError when the stack has no cheap probe (Synthflow/Cartesia need model_id/agent_id to list)."""
     stack = stack.strip().lower()
     if stack not in _LIST_FUNCS:
         raise ValueError(
@@ -2185,9 +2625,11 @@ def pull(stack, creds, *, out_dir, ids=None, since=None, limit=50,
         preexisting = os.path.exists(dest)
         try:
             path = fetch_one(stack, ident, creds, dest, allow_mono=allow_mono)
-            pulled.append({"id": ident, "path": path})
+            entry = {"id": ident, "path": path}
+            pulled.append(entry)
             if log:
                 log(f"[{stack}] pulled {ident} -> {path}")
+            _write_pulled_record(stack, ident, creds, path, entry, log)
         except Exception as exc:
             # Backstop for validate-before-publish (the adapters delete rejected
             # downloads before they reach dest): if a skipped call nonetheless
@@ -2217,6 +2659,49 @@ def pull(stack, creds, *, out_dir, ids=None, since=None, limit=50,
         "pulled": pulled,
         "skipped": skipped,
     }
+
+
+def _elevenlabs_record(ident, creds, audio_path):
+    from .integrations import elevenlabs as _el
+
+    doc = _el.fetch_conversation(ident, creds["api_key"])
+    return _el.conversation_to_call_record(doc, audio_path=audio_path)
+
+
+# Stacks whose provider API returns a transcript and metadata per call. pull
+# writes them as a ``hotato.call-record.v1`` file next to the audio.
+_RECORD_FUNCS = {
+    "elevenlabs": _elevenlabs_record,
+}
+
+_RECORD_FUNCS.update({
+    s: (lambda ident, creds, audio_path, _s=s:
+        _platform(_s).call_record(ident, creds, audio_path))
+    for s in _PLATFORM_RECORDS
+})
+
+
+def _write_pulled_record(stack, ident, creds, audio_path, entry, log) -> None:
+    """Write ``<audio>.call.json`` for a stack in :data:`_RECORD_FUNCS`. The
+    audio is already pulled, so a record that cannot be fetched is noted on the
+    entry (``record_error``) and the pull continues."""
+    fn = _RECORD_FUNCS.get(stack)
+    if fn is None:
+        return
+    from .integrations import call_record as _cr
+
+    try:
+        record = fn(ident, creds, audio_path)
+        rpath = _cr.record_path_for(audio_path)
+        _cr.write_call_record(rpath, record)
+        entry["record"] = rpath
+        if log:
+            log(f"[{stack}] call record {ident} -> {rpath}")
+    except Exception as exc:  # noqa: BLE001 - the audio is pulled; keep going
+        reason = _errors.sanitize_urls_in_text(str(exc)) or type(exc).__name__
+        entry["record_error"] = reason
+        if log:
+            log(f"[{stack}] call record for {ident} not written: {reason}")
 
 
 # --- CLI orchestration: connect / pull / sweep ------------------------------
@@ -2421,7 +2906,7 @@ def run_pull(stack=None, *, ids=None, since=None, limit=50, out=None,
                   "event; exit 2 (never a pass)")
         if res["pulled"]:
             print(f"  next: hotato analyze {res['out_dir']}  "
-                  f"(or use `hotato sweep --stack {stack}` to pull + analyze in one)")
+                  f"(or use `hotato scan --from {stack}` to pull + analyze in one)")
     if res["listed"] and not res["pulled"]:
         # Every listed call failed to fetch: an outage, not a completed pull.
         # The per-call reasons are in the skip lines / JSON above; the exit
@@ -2519,7 +3004,7 @@ def run_sweep(stack=None, *, ids=None, since=None, limit=50, dir=None, out=None,
             "skipped": [],
         }
         sys.stderr.write(
-            f"[sweep] demo: {len(wavs)} bundled real calls, analyzed in "
+            f"[scan] demo: {len(wavs)} bundled real calls, analyzed in "
             "place; no credentials, no network\n"
         )
     else:
@@ -2529,7 +3014,7 @@ def run_sweep(stack=None, *, ids=None, since=None, limit=50, dir=None, out=None,
                    limit=limit, allow_mono=allow_mono,
                    log=lambda m: sys.stderr.write(m + "\n"))
         sys.stderr.write(
-            f"[sweep] {stack}: pulled {len(res['pulled'])} of {res['listed']} "
+            f"[scan] {stack}: pulled {len(res['pulled'])} of {res['listed']} "
             f"listed ({len(res['skipped'])} skipped) into {res['out_dir']}\n"
         )
         if res["listed"] and not res["pulled"]:
@@ -2580,7 +3065,7 @@ def run_sweep(stack=None, *, ids=None, since=None, limit=50, dir=None, out=None,
     _atomic_write_text(out_file, html_str)
     size = os.path.getsize(out_file)
     print(
-        f"hotato sweep: {stack} -> {out_file}  "
+        f"hotato scan: {stack} -> {out_file}  "
         f"[pulled {len(res['pulled'])}, {aggregate['calls_scanned']} scanned, "
         f"{aggregate['calls_skipped']} skipped, "
         f"{aggregate['total_candidates']} candidate moments, {size / 1048576.0:.1f} MB]",

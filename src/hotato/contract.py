@@ -59,9 +59,11 @@ from . import attest as _attest
 from . import card as _card
 from . import fixture as _fixture
 from . import labelrecord as _labelrecord
+from . import replay as _replay
 from . import report as _report
 from . import trust as _trust
 from ._engine.score import ScoreConfig
+from .attribution import footer_html as _attribution_footer
 from .core import dump_frames_for_input, run_single
 from .errors import open_regular as _open_regular
 from .errors import require_regular_file as _require_regular_file
@@ -162,9 +164,23 @@ _NOT_PROVED = (
 # every render of this report says the opposite outright. See
 # docs/RECAPTURE.md for the fresh-capture lane this report is NOT.
 _STORED_EVIDENCE_CAVEAT = (
-    "This result re-measures stored evidence. It does not test the current "
-    "agent."
+    "FROZEN CLIP: this result re-scored the stored clip. It did not test "
+    "the current agent (add replay-agent / --replay-agent to replay the "
+    "pinned caller against it)."
 )
+
+# The replay lane (``contract verify --replay --agent TARGET``) is the
+# opposite claim: the pinned caller audio was replayed against the agent
+# under test and the NEW recording was scored. See docs/REPLAY.md.
+_REPLAY_CAVEAT = (
+    "This result replayed each contract's pinned caller audio against the "
+    "agent under test and scored the new recording."
+)
+
+
+def lane_caveat(v: dict) -> str:
+    """The one-line claim every verify render carries, by lane."""
+    return _REPLAY_CAVEAT if v.get("lane") == "replay" else _STORED_EVIDENCE_CAVEAT
 
 
 def _now_iso() -> str:
@@ -303,8 +319,8 @@ def create_contract(
     ``--caller``+``--agent`` paths only): the accountable human reviewer's name
     to bind into the signed label-record :func:`hotato.fixture.create_fixture`
     mints for this event. R-09: an EXPLICIT reviewer is required to mint a
-    signed record -- when omitted, the ``HOTATO_REVIEWER``/``USER``/``USERNAME``
-    env fallback still populates the DISPLAY ``identity.reviewer`` name, but the
+    signed record -- when omitted, the ``HOTATO_REVIEWER``
+    env var (else ``"unsigned"``; never the OS login) still populates the DISPLAY ``identity.reviewer`` name, but the
     signing path is NOT auto-filled from it, so the label honestly degrades to
     ``"asserted"`` rather than a falsely-signed ``"human"``/``"human-shared"``.
 
@@ -410,7 +426,7 @@ def create_contract(
         "dir": _display_path(bundle_dir),
         "contract": contract,
         "paths": paths,
-        "next": f"hotato contract verify {shlex.quote(out_dir)}",
+        "next": f"hotato prove --contracts {shlex.quote(out_dir)}",
     }
 
 
@@ -556,7 +572,7 @@ def _after_report_placeholder(contract_id: str) -> str:
         "reports/initial.html-equivalent-run.json --after after-run.json</code> "
         "or <code>hotato contract verify</code> once the recording is "
         "replaced, and overwrite this file with the result.</p>"
-        f"<p>{_NOT_PROVED}</p></body></html>\n"
+        f"<p>{_NOT_PROVED}</p>{_attribution_footer()}</body></html>\n"
     )
 
 
@@ -672,7 +688,7 @@ def _render_timeline_html(model: dict, *, contract_id: str, expect: str) -> str:
         f'<div class="tl">{svg}</div>'
         f'<div class="stats">{stat_html}</div>'
         f'<p class="note">{esc(_NOT_PROVED)}</p>'
-        "</div></body></html>\n"
+        f"</div>{_attribution_footer()}</body></html>\n"
     )
 
 
@@ -695,7 +711,7 @@ def _render_mono_timeline_placeholder(contract_id: str, trust_rep: dict) -> str:
         f"tier this contract was scored at (<b>{esc(tier)}</b>) instead of a "
         "fabricated timeline."
         f"</p><p class=\"note\">{esc(_NOT_PROVED)}</p>"
-        "</div></body></html>\n"
+        f"</div>{_attribution_footer()}</body></html>\n"
     )
 
 
@@ -815,8 +831,11 @@ def _create_from_fixture_path(
     # satisfy the mint, so a non-interactive `hotato contract create` (no
     # --reviewer) can never launder a machine-chosen --expect as human /
     # human-shared authority; it degrades honestly to "asserted".
+    # A committed contract must not carry the OS login: without an explicit
+    # reviewer (or HOTATO_REVIEWER) the display name is "unsigned".
     resolved_reviewer = (reviewer_principal
-                         or _fixture._default_reviewer_principal())
+                         or os.environ.get("HOTATO_REVIEWER")
+                         or "unsigned")
 
     with tempfile.TemporaryDirectory(prefix="hotato-contract-fx-") as fx_root:
         fx_result = _fixture.create_fixture(
@@ -974,8 +993,11 @@ def _create_from_fixture_path(
         "policy": policy,
         "fix": event.get("fix"),
         "replay": {
+            # the PUBLIC check form, scoring the in-clip onset, run from the
+            # bundle folder
             "command": (
-                f"hotato run --stereo {_REL['audio']} --expect {expect}"
+                f"hotato check {_REL['audio']} "
+                f"--onset {scenario['caller_onset_sec']} --expect {expect}"
                 + (f" --stack {stack}" if stack else "")
             ),
             "ci_command": "hotato contract verify . --junit junit.xml",
@@ -1093,11 +1115,9 @@ def _create_diarized_mono(
         "policy": policy,
         "fix": event.get("fix"),
         "replay": {
-            "command": (
-                f"hotato run --mono {_REL['audio']} --diarize "
-                f"--diarizer {diarizer} --expect {expect}"
-                + (f" --stack {stack}" if stack else "")
-            ),
+            # no public check spelling scores a mono file with diarization,
+            # so the replay is the public re-score of this bundle
+            "command": "hotato contract verify .",
             "ci_command": "hotato contract verify . --junit junit.xml",
         },
         "bundle": {"paths": _bundle_paths_rel()},
@@ -1166,8 +1186,8 @@ def _finish_bundle(tmp_dir, contract, *, want_yield, expect, stack, category,
     os.makedirs(os.path.join(tmp_dir, _REL["traces_dir"]), exist_ok=True)
     _write_text(
         os.path.join(tmp_dir, _REL["traces_dir"], ".gitkeep"),
-        "# populated by `hotato trace attach` (see docs/TRACE.md). Empty "
-        "until a voice trace is attached.\n",
+        "# holds a hotato.voice_trace.v1 file when a voice trace is "
+        "attached; empty otherwise.\n",
     )
 
     _write_text(os.path.join(tmp_dir, _REL["reports"]["after"]),
@@ -1365,7 +1385,15 @@ def _run_embedded_assertions(contract: dict, bundle_dir: str, *,
     return _assert_mod.run_assertions(doc, ctx)
 
 
-def _verify_one(bundle_dir: str, *, transcript_path: Optional[str] = None) -> dict:
+def _replay_out_name(contract: dict, bundle_dir: str) -> str:
+    raw = str(contract.get("id") or os.path.basename(os.path.normpath(bundle_dir)))
+    if raw.endswith(BUNDLE_SUFFIX):
+        raw = raw[:-len(BUNDLE_SUFFIX)]
+    return re.sub(r"[^A-Za-z0-9._-]", "_", raw).lstrip(".") or "contract"
+
+
+def _verify_one(bundle_dir: str, *, transcript_path: Optional[str] = None,
+                replay: Optional[dict] = None) -> dict:
     contract = _load_contract(bundle_dir)
     cpath = os.path.join(bundle_dir, "contract.json")
     _require_shape(
@@ -1414,6 +1442,58 @@ def _verify_one(bundle_dir: str, *, transcript_path: Optional[str] = None) -> di
     stack = contract["source"].get("stack")
     onset_sec = contract["event"].get("onset_sec")
 
+    # REPLAY lane: run the pinned caller channel against the agent under test
+    # and score the NEW two-channel recording instead of the frozen one. The
+    # bundle audio stays the stimulus (and is still media-bound below), so a
+    # swapped caller channel cannot pass either.
+    score_path = audio_path
+    replay_receipt = None
+    if replay is not None:
+        replay_error = None
+        if rec_type == "diarized-mono":
+            replay_error = ("replay needs a two-channel contract; a "
+                            "diarized-mono recording has no separate caller "
+                            "channel to replay")
+        else:
+            out_wav = os.path.join(replay["out_dir"],
+                                   _replay_out_name(contract, bundle_dir) + ".wav")
+            try:
+                replay_receipt = _replay.replay_call(
+                    audio_path, replay["target"], out_wav=out_wav,
+                    contract_id=str(contract.get("id") or os.path.basename(bundle_dir)),
+                    expect=expect, onset_sec=onset_sec, seed=replay.get("seed"),
+                    frame_ms=replay.get("frame_ms", _replay.DEFAULT_FRAME_MS),
+                    pace=replay.get("pace", "lockstep"),
+                    timeout=replay.get("timeout", _replay.DEFAULT_TIMEOUT_SEC),
+                    ws_connector=replay.get("ws_connector"),
+                )
+                replay_receipt["recording"] = _display_path(out_wav)
+                score_path = out_wav
+            except _replay.ReplayError as exc:
+                replay_error = str(exc)
+        if replay_error is not None:
+            # A call that could not be completed is never a pass: report it
+            # as not scorable (exit 1), with the reason, and move on.
+            auth = _attest.assess_contract(contract, bundle_dir=bundle_dir)
+            return {
+                "id": contract.get("id") or os.path.basename(bundle_dir),
+                "dir": _display_path(bundle_dir),
+                "expect": expect,
+                "passed": False,
+                "scorable": False,
+                "verdict_eligible": True,
+                "verdict_ineligible_reason": None,
+                "not_scorable_reason": f"replay failed: {replay_error}",
+                "measurement": {"did_yield": None, "seconds_to_yield": None,
+                                "talk_over_sec": None},
+                "authenticity": auth["authenticity"],
+                "authenticated": auth["authenticated"],
+                "authenticity_reason": auth["reason"],
+                "assertions": None,
+                "replay": {"target": replay["target"]["display"],
+                           "error": replay_error},
+            }
+
     if rec_type == "diarized-mono":
         dz = contract["measurement"].get("diarization") or {}
         speaker_map = dz.get("speaker_map") or {}
@@ -1436,7 +1516,7 @@ def _verify_one(bundle_dir: str, *, transcript_path: Optional[str] = None) -> di
         # both stereo-derived and caller+agent-derived contracts re-score
         # the same bundle file the same way here.
         env = run_single(
-            stereo=audio_path, onset_sec=onset_sec, expect=expect, stack=stack,
+            stereo=score_path, onset_sec=onset_sec, expect=expect, stack=stack,
             max_talk_over_sec=pol.get("max_talk_over_sec"),
             max_time_to_yield_sec=pol.get("max_time_to_yield_sec"),
         )
@@ -1447,8 +1527,12 @@ def _verify_one(bundle_dir: str, *, transcript_path: Optional[str] = None) -> di
         # bundle created before this field existed is treated as unconfirmed
         # (the honest default; never silently auto-confirmed).
         confirmed = bool((contract.get("trust") or {}).get("channel_mapping_confirmed"))
+        if replay_receipt is not None:
+            # Replay wrote channel 0 (the pinned caller) and channel 1 (the
+            # agent under test) itself: the mapping is known by construction.
+            confirmed = True
         verdict_trust_rep = _trust.trust_report(
-            audio_path, caller_channel=0, agent_channel=1,
+            score_path, caller_channel=0, agent_channel=1,
             mode=_trust.VERDICT_MODE_CONTRACT, channel_map_confirmed=confirmed,
         )
         verdict_eligible, verdict_ineligible_reason = _channel_verdict_eligible(
@@ -1512,6 +1596,7 @@ def _verify_one(bundle_dir: str, *, transcript_path: Optional[str] = None) -> di
             "authenticated": False,
             "authenticity_reason": media_reason,
             "assertions": assertions_env,
+            **({"replay": replay_receipt} if replay_receipt is not None else {}),
         }
     return {
         "id": contract.get("id") or os.path.basename(bundle_dir),
@@ -1534,10 +1619,12 @@ def _verify_one(bundle_dir: str, *, transcript_path: Optional[str] = None) -> di
         "authenticated": auth["authenticated"],
         "authenticity_reason": auth["reason"],
         "assertions": assertions_env,
+        **({"replay": replay_receipt} if replay_receipt is not None else {}),
     }
 
 
-def verify_contracts(path: str, *, transcript_path: Optional[str] = None) -> dict:
+def verify_contracts(path: str, *, transcript_path: Optional[str] = None,
+                     replay: Optional[dict] = None) -> dict:
     """Re-score every contract's bundled audio against its recorded policy
     and return the batch proof dict. ``path`` is a single bundle dir or a
     parent directory of ``*.hotato`` bundles. ``transcript_path``, if given,
@@ -1548,14 +1635,24 @@ def verify_contracts(path: str, *, transcript_path: Optional[str] = None) -> dic
     2) for a missing/corrupt contract, a directory with no contracts, an
     unreadable ``--transcript`` file, or a malformed embedded ``assertions``
     block; otherwise always returns (a regression, or an assertion FAIL, is a
-    per-contract result field, never an exception)."""
+    per-contract result field, never an exception).
+
+    ``replay``, if given, switches to the REPLAY lane (docs/REPLAY.md): a
+    dict with ``target`` (from :func:`hotato.replay.parse_target`),
+    ``out_dir`` (where each new recording is written) and optional
+    ``seed`` / ``frame_ms`` / ``pace`` / ``timeout``. Each contract's caller
+    channel is replayed against that agent and the NEW recording is scored
+    with the same onset, label and policy; a call that cannot be completed is
+    a non-passing, not-scorable contract. Without it nothing changes: the
+    frozen bundle audio is re-scored."""
     bundle_dirs = discover_bundles(path)
     if not bundle_dirs:
         raise ValueError(
             f"{path!r} has no hotato contracts (looked for contract.json "
             "directly, or *.hotato/contract.json inside it)"
         )
-    results = [_verify_one(bd, transcript_path=transcript_path) for bd in bundle_dirs]
+    results = [_verify_one(bd, transcript_path=transcript_path, replay=replay)
+               for bd in bundle_dirs]
     # A regressed score OR a tampered contract (edited after creation) fails the
     # batch. The per-result "passed" (the re-scoring axis) is left untouched;
     # tampering is an additional reason to fail, never a rewrite of the score.
@@ -1583,7 +1680,19 @@ def verify_contracts(path: str, *, transcript_path: Optional[str] = None) -> dic
         "tool": "hotato",
         "kind": "contract-verify",
         "schema_version": "1",
-        "offline": True,
+        "offline": not (replay and replay["target"].get("allow_remote")),
+        # Replay-lane keys only: the default frozen-lane JSON stays
+        # byte-identical to earlier releases (records are content-addressed
+        # over it).
+        **({"lane": "replay", "replay": {
+            "target": replay["target"]["display"],
+            "target_kind": replay["target"]["kind"],
+            # LiveKit and Pipecat agents run on a wall clock: always real time.
+            "pace": ("realtime" if replay["target"]["kind"] in ("livekit", "pipecat")
+                     else replay.get("pace", "lockstep")),
+            "frame_ms": replay.get("frame_ms", _replay.DEFAULT_FRAME_MS),
+            "seed": replay.get("seed"),
+        }} if replay is not None else {}),
         "dir": path,
         "count": len(results),
         "results": results,
@@ -1695,6 +1804,23 @@ def render_verify_text(v: dict) -> str:
     # snapshot test. Every machine-parseable line above (the per-contract
     # verdicts and the `N/M contracts pass; exit_code=` summary) is left
     # byte-identical; this framing is added strictly after it.
+    if v.get("lane") == "replay":
+        rp = v.get("replay") or {}
+        lines.append(
+            f"  Replayed against {rp.get('target')} ({rp.get('pace')}, "
+            f"{rp.get('frame_ms')} ms frames); new recordings: "
+            + (", ".join(str((r.get("replay") or {}).get("recording"))
+                         for r in v["results"]
+                         if (r.get("replay") or {}).get("recording"))
+               or "none"))
+        if v["exit_code"] != 0:
+            lines.append(
+                "  A replayed call did not pass: the agent under test still "
+                "fails the pinned moment (or the call could not be completed). "
+                "Fix the agent; this gate turns green when the replayed call "
+                "passes.")
+        lines.append(f"  {_REPLAY_CAVEAT}")
+        return "\n".join(lines)
     if v["exit_code"] != 0:
         lines.append(
             "  These contracts pin known failures. Each stays red until you "
@@ -1706,9 +1832,10 @@ def render_verify_text(v: dict) -> str:
             "live agent, so a real regression cannot slip through as routine."
         )
         lines.append(
-            "  Path to green: fix the agent, then recapture with `hotato "
-            "drive <bundle>` (vapi/twilio), or the manual path in "
-            "docs/RECAPTURE.md."
+            "  Path to green: fix the agent, then replay the pinned caller "
+            "against it with `hotato contract verify --replay --agent TARGET` "
+            "(docs/REPLAY.md), or recapture the call (docs/RECAPTURE.md) "
+            "and pin it again with `hotato pin`."
         )
     else:
         lines.append(f"  {_STORED_EVIDENCE_CAVEAT}")
@@ -1781,7 +1908,7 @@ def render_verify_step_summary(v: dict, *, top: int = 5) -> str:
                 f"| {did} | {_md_cell(_report._s(m.get('seconds_to_yield')))} "
                 f"| {_md_cell(_report._s(m.get('talk_over_sec')))} "
                 f"| {_md_cell(note)} |")
-    lines += ["", _STORED_EVIDENCE_CAVEAT]
+    lines += ["", lane_caveat(v)]
     return "\n".join(lines) + "\n"
 
 
@@ -1953,7 +2080,7 @@ def render_verify_pr_comment(v: dict) -> str:
     if axes:
         lines += ["", "Separate axes, never blended into the count above: "
                   + "; ".join(axes) + "."]
-    lines += ["", _STORED_EVIDENCE_CAVEAT]
+    lines += ["", lane_caveat(v)]
     return "\n".join(lines) + "\n"
 
 
@@ -2073,14 +2200,14 @@ def render_verify_html(v: dict) -> str:
         f'{verdict}</span></h1>'
         f'<p>{esc(v["dir"])}: {s["passed"]}/{v["count"]} contracts pass.</p>'
         f'<p style="color:{_C["attention"]};font-weight:600">'
-        f'{esc(_STORED_EVIDENCE_CAVEAT)}</p>'
+        f'{esc(lane_caveat(v))}</p>'
         '<table><thead><tr><th>id</th><th>expect</th><th>result</th>'
         '<th>measured</th><th>integrity</th><th>assertions</th></tr></thead><tbody>'
         + "".join(rows)
         + "</tbody></table>"
         f'<p style="color:{_C["muted"]};font-size:12.5px;margin-top:18px">'
         f"{esc(_NOT_PROVED)} Hotato reports coincidence, not causation."
-        "</p></div></body></html>\n"
+        f"</p></div>{_attribution_footer()}</body></html>\n"
     )
 
 
@@ -2094,6 +2221,27 @@ def inspect_contract(path: str) -> dict:
     else:
         bundle_dir = os.path.dirname(os.path.abspath(path)) or "."
     return _load_contract(bundle_dir)
+
+
+def live_replay_command(contract: dict) -> Optional[str]:
+    """The live equivalent of a stored ``replay.command`` that starts with a
+    removed spelling (``hotato run ...``), computed at display time; None when
+    the stored command still runs. The stored bytes are never touched."""
+    from . import retire as _retire
+
+    try:
+        toks = shlex.split(contract["replay"]["command"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if toks[:1] != ["hotato"] or _retire.removed_row(toks[1:]) is None:
+        return None
+    if "--stereo" in toks:
+        cmd = (f"hotato check {_REL['audio']} --onset "
+               f"{contract['event']['onset_sec']} --expect "
+               f"{contract['label']['expected_behavior']}")
+        stack = toks[toks.index("--stack") + 1] if "--stack" in toks[:-1] else None
+        return cmd + (f" --stack {stack}" if stack else "")
+    return "hotato contract verify ."
 
 
 def render_inspect_text(contract: dict) -> str:
@@ -2118,6 +2266,9 @@ def render_inspect_text(contract: dict) -> str:
     else:
         lines.append(f"  measured:  NOT SCORABLE ({m['not_scorable_reason']})")
     lines.append(f"  replay:    {contract['replay']['command']}")
+    live = live_replay_command(contract)
+    if live:
+        lines.append(f"  now:       {live} (that spelling was removed)")
     lines.append(f"  ci:        {contract['replay']['ci_command']}")
     return "\n".join(lines)
 

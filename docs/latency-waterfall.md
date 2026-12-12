@@ -9,38 +9,24 @@ instead of a hunch.
 
 ## From a trace to the waterfall
 
-Two commands. First normalize a trace into `hotato.voice_trace.v1`; the input
-is a standard OTel JSON export or hotato's documented bridge JSONL (both
-shapes: [`docs/OTEL.md`](OTEL.md)), and the repo ships a worked example at
-`tests/data/otel/demo-trace.otel.jsonl`:
+Two steps: turn the trace into a `hotato.voice_trace.v1` file, then score the
+recording with it alongside. The trace can be a standard OTel JSON export or
+hotato's documented bridge JSONL; the repo ships a worked example at
+`tests/data/otel/demo-trace.otel.jsonl`, and the two-channel example recording
+ships in the package:
 
 ```console
-$ hotato trace ingest --otel tests/data/otel/demo-trace.otel.jsonl --out voice_trace.jsonl
-ingested voice trace: voice_trace.jsonl
-  format:  otel-jsonl-bridge
-  spans:   6
-  stack:   vapi
-  types:   agent_audio_active, asr_partial, caller_audio_active, tool_call, tts_audio_stopped, tts_cancel_requested
+$ python3 -c "from hotato.trace import ingest_otel; ingest_otel('tests/data/otel/demo-trace.otel.jsonl', out_path='voice_trace.jsonl')"
+$ hotato check src/hotato/data/audio/01-hard-interruption.example.wav \
+    --trace voice_trace.jsonl --out report.html
+wrote self-contained HTML report (1 events) to report.html
 ```
-
-Then render the report for the recording with the trace alongside (the
-two-channel example recording here ships in the package):
-
-```console
-$ hotato report --stereo src/hotato/data/audio/01-hard-interruption.example.wav \
-    --trace voice_trace.jsonl --format md --out report.md --no-fail
-wrote markdown report (1 events) to report.md
-```
-
-`--format md` writes Markdown; the default self-contained HTML report carries
-the same block.
 
 ## Read the waterfall
 
 The report's forensic section is derived entirely from evidence already in the
 report: the timing verdict, the attached voice trace's span timestamps, and
-the evaluated assertions. This is the block the commands above produce,
-verbatim:
+the evaluated assertions. This is the table the command above produces:
 
 ```markdown
 ### Per-hop latency waterfall
@@ -65,16 +51,4 @@ spans are rendered alongside the timing measurement, and `did_yield`,
 talk-over, time to yield, and the PASS/FAIL verdict are unaffected by
 anything in the trace.
 
-## Pin it to a failure
-
-The same trace file attaches to a pinned failure so the waterfall's source
-spans travel with the evidence:
-
-```bash
-hotato trace attach contracts/demo-missed-interruption.hotato --trace voice_trace.jsonl
-```
-
-That writes the trace into the contract bundle and re-renders its evidence
-timeline with an aligned trace row. The full trace path (ingest, attach,
-export, redaction defaults) is [`docs/TRACE.md`](TRACE.md); the report
-surfaces in depth are [`docs/REPORTS.md`](REPORTS.md).
+The report surfaces in depth are [`docs/REPORTS.md`](REPORTS.md).

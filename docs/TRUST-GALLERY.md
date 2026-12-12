@@ -1,7 +1,7 @@
 # Trust gallery: eight recordings, eight verdicts
 
 Eight named input conditions, each with the `hotato` output it produces.
-Every block below is verbatim CLI output from hotato 1.20.0, offline. The rows
+Every block below is verbatim CLI output from hotato 2.3.0, offline. The rows
 correspond to the [trust matrix](TRUST-MATRIX.md).
 
 The clean and echo cases use the bundled examples
@@ -19,8 +19,8 @@ from the shipped builders.
 Clean two-channel export, caller on ch0, agent on ch1. `trust` clears it.
 
 ```text
-$ hotato trust --stereo 01-hard-interruption.example.wav
-hotato trust: 01-hard-interruption.example.wav
+$ hotato check 01-hard-interruption.example.wav --trust-only
+hotato check --trust-only: 01-hard-interruption.example.wav
   recording: 6.0s, 16000 Hz, 2 channels
   caller (ch0): 2.46s speech, first at 2.39s, peak -4.4 dBFS
   agent  (ch1): 2.71s speech, first at 0.19s, peak -4.4 dBFS
@@ -40,8 +40,8 @@ where a full turn-taking verdict is trustworthy without a caveat.
 The caller channel carries no speech (a dead leg, a wrong export, a muted line).
 
 ```text
-$ hotato trust --stereo silent-caller.wav
-hotato trust: silent-caller.wav
+$ hotato check silent-caller.wav --trust-only
+hotato check --trust-only: silent-caller.wav
   recording: 6.0s, 16000 Hz, 2 channels
   caller (ch0): 0.00s speech, -, peak -120.0 dBFS
   agent  (ch1): 5.76s speech, first at 0.19s, peak -9.1 dBFS
@@ -63,8 +63,8 @@ of printing a hollow pass.
 The agent channel is empty. There is no floor for the caller to barge into.
 
 ```text
-$ hotato trust --stereo silent-agent.wav
-hotato trust: silent-agent.wav
+$ hotato check silent-agent.wav --trust-only
+hotato check --trust-only: silent-agent.wav
   recording: 6.0s, 16000 Hz, 2 channels
   caller (ch0): 2.16s speech, first at 0.99s, peak -9.1 dBFS
   agent  (ch1): 0.00s speech, -, peak -120.0 dBFS
@@ -89,8 +89,8 @@ mapped as the caller. `trust` keeps the input candidate-eligible and holds
 the verdict until the mapping is confirmed.
 
 ```text
-$ hotato trust --stereo swapped-warn.wav
-hotato trust: swapped-warn.wav
+$ hotato check swapped-warn.wav --trust-only
+hotato check --trust-only: swapped-warn.wav
   recording: 6.0s, 16000 Hz, 2 channels
   caller (ch0): 5.76s speech, first at 0.19s, peak -9.1 dBFS
   agent  (ch1): 0.66s speech, first at 1.99s, peak -9.1 dBFS
@@ -117,8 +117,8 @@ The caller channel carries a delayed copy of the agent's own audio. Coherence
 pegs at 1.0 and the measured leakage is -9.1 dB.
 
 ```text
-$ hotato trust --stereo 07-echo-bleed.example.wav
-hotato trust: 07-echo-bleed.example.wav
+$ hotato check 07-echo-bleed.example.wav --trust-only
+hotato check --trust-only: 07-echo-bleed.example.wav
   recording: 6.0s, 16000 Hz, 2 channels
   caller (ch0): 5.69s speech, first at 0.31s, peak -13.5 dBFS
   agent  (ch1): 5.81s speech, first at 0.19s, peak -4.4 dBFS
@@ -143,8 +143,8 @@ confirmed.
 A single channel. The caller and the agent are mixed into one track.
 
 ```text
-$ hotato trust --stereo mono-mixed.wav
-hotato trust: mono-mixed.wav
+$ hotato check mono-mixed.wav --trust-only
+hotato check --trust-only: mono-mixed.wav
   recording: 6.0s, 16000 Hz, 1 channel
   scorability: separated tracks no, caller activity no, agent activity no
   => NOT SCORABLE: the recording has a single channel, so the caller and the agent cannot be told apart
@@ -152,35 +152,44 @@ hotato trust: mono-mixed.wav
 ```
 
 **Verdict:** `NOT SCORABLE`, exit 2 -- the gold-standard refusal. Two
-opt-in escapes exist, both indicative only: `--allow-mono` on `capture` /
-`pull` / `sweep` accepts a mono-only stack in degraded mode (talk-over
+opt-in escapes exist, both indicative only: `--allow-mono` on `scan --from`
+accepts a mono-only stack in degraded mode (talk-over
 unattributable, no SLA gate), and the `--diarize` separation front-end
-reports a `high` / `low` / `refuse` tier, with `hotato run --mono call.wav
---diarize` stamping the verdict `indicative_only` at `low`. Neither stands
+reports a `high` / `low` / `refuse` tier, stamping the verdict
+`indicative_only` at `low`. Neither stands
 in for dual-channel. See [TRUST-MATRIX.md](TRUST-MATRIX.md) and
 [DIARIZE.md](DIARIZE.md).
 
 ---
 
-## 7. Backchannel candidate: surfaced, yours to label
+## 7. Backchannel: not listed unless the agent stopped for it
 
-A scan of a call where the caller says "mhm" over the agent. `scan` lists the
-overlaps as candidates and hands the intent decision to you.
+A scan of a call where the caller says "mhm" three times over an agent that
+keeps talking. A backchannel the agent talks through is not a problem, so
+`scan` lists nothing.
 
 ```text
 $ hotato scan --stereo 02-backchannel-mhm.example.wav --top 5
-hotato scan: 02-backchannel-mhm.example.wav  (6.0s, 3 candidate moments)
-Candidates are timing events. You decide the expected behavior; label with: hotato fixture create --onset <t> --expect yield|hold
-  [ 1] t=2.09s  overlap_while_agent_talking  overlap=1.58s  agent did not go silent within 3.0s
-  [ 2] t=3.19s  overlap_while_agent_talking  overlap=1.07s  agent did not go silent within 3.0s
-  [ 3] t=4.29s  overlap_while_agent_talking  overlap=0.56s  agent did not go silent within 3.0s
+hotato scan: 02-backchannel-mhm.example.wav  (6.0s, 0 candidate moments)
+Candidates are timing events. You decide the expected behavior; label with: hotato pin --onset 42.18 --expect yield  (use --expect hold when the agent was right to keep talking)
+  no candidate moments found (no overlap onsets, no response gaps over 2.0s)
 ```
 
-**Verdict:** three candidates, exit 0. Whether "agent did not go silent" is
-correct (held the floor through a backchannel, good) or a bug (talked over a
-caller trying to take the floor) is **your** call. `scan` reports the
-timing; you label `hold` or `yield` -- the intent behind a caller sound is
-always yours to decide.
+The same scan on a call where the agent stopped for a one-word backchannel
+lists that stop:
+
+```text
+$ hotato scan --stereo fd-02-backchannel-yielded.example.wav --top 5
+hotato scan: fd-02-backchannel-yielded.example.wav  (8.0s, 2 candidate moments)
+Candidates are timing events. You decide the expected behavior; label with: hotato pin --stereo WAV --onset 42.18 --expect yield --id ID --out DIR  (use --expect hold when the agent was right to keep talking)
+  [ 1] t=2.15s  long_response_gap            gap=5.81s  no agent onset before the end of the recording
+  [ 2] t=2.00s  overlap_while_agent_talking  overlap=0.15s  agent went silent after 0.19s
+```
+
+**Verdict:** zero candidates on the first call, two on the second, exit 0
+both times. Candidate 2 is the over-yield: whether the agent was right to stop
+is **your** call. `scan` reports the timing; you label `hold` or `yield` -- the
+intent behind a caller sound is always yours to decide.
 
 ---
 
@@ -192,9 +201,9 @@ second is Hotato flagging that the "caller" activity is leaked TTS.
 ```text
 $ hotato scan --stereo 07-echo-bleed.example.wav --top 5
 hotato scan: 07-echo-bleed.example.wav  (6.0s, 2 candidate moments)
-Candidates are timing events. You decide the expected behavior; label with: hotato fixture create --onset <t> --expect yield|hold
-  [ 1] t=0.31s  overlap_while_agent_talking  overlap=3.00s  agent did not go silent within 3.0s
-  [ 2] t=0.31s  echo_correlated_activity     WARNING likely agent echo: coherence=1.00 at lag 0.12s  (caller channel looks like leaked TTS; a yield here may be the agent hearing itself)
+Candidates are timing events. You decide the expected behavior; label with: hotato pin --onset 42.18 --expect yield  (use --expect hold when the agent was right to keep talking)
+  [ 1] t=0.32s  overlap_while_agent_talking  overlap=3.00s  agent did not go silent within 3.0s
+  [ 2] t=0.32s  echo_correlated_activity     WARNING likely agent echo: coherence=1.00 at lag 0.12s  (caller channel looks like leaked TTS; a yield here may be the agent hearing itself)
 ```
 
 **Verdict:** two candidates, exit 0. Candidate 1 looks like a bad

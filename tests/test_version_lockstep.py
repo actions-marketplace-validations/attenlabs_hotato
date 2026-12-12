@@ -48,7 +48,7 @@ def test_describe_manifest_version_matches_pyproject(capsys):
     hotato.__version__, which would be circular)."""
     from hotato import cli
 
-    code = cli.main(["describe", "--format", "json"])
+    code = cli._dispatch(["describe", "--format", "json"])
     assert code == 0
     manifest = json.loads(capsys.readouterr().out)
     assert manifest["version"] == _pyproject_version()
@@ -57,7 +57,7 @@ def test_describe_manifest_version_matches_pyproject(capsys):
 def test_describe_text_banner_matches_pyproject(capsys):
     from hotato import cli
 
-    code = cli.main(["describe", "--format", "text"])
+    code = cli._dispatch(["describe", "--format", "text"])
     assert code == 0
     out = capsys.readouterr().out
     assert out.startswith(f"hotato {_pyproject_version()} ")
@@ -122,24 +122,6 @@ def test_llms_txt_version_matches_pyproject():
         "-- agents read this file for the tool version. Bump it "
         "(see docs/RELEASE-CHECKLIST.md)."
     )
-
-
-def test_server_json_top_level_version_matches_pyproject():
-    assert _server_json()["version"] == _pyproject_version(), (
-        "server.json top-level 'version' is out of lockstep with pyproject.toml "
-        "-- this is what the MCP registry publishes. Bump it."
-    )
-
-
-def test_server_json_package_versions_match_pyproject():
-    pv = _pyproject_version()
-    packages = _server_json().get("packages", [])
-    assert packages, "server.json has no packages[] to check"
-    for pkg in packages:
-        assert pkg.get("version") == pv, (
-            f"server.json package {pkg.get('identifier')!r} version "
-            f"{pkg.get('version')!r} != pyproject.toml {pv!r}. Bump it."
-        )
 
 
 def test_citation_cff_version_matches_pyproject():
@@ -218,6 +200,17 @@ def test_ci_md_adoption_example_pins_match_pyproject():
     )
 
 
+def test_getting_started_action_pin_matches_the_release():
+    """docs/GETTING-STARTED.md teaches the same five steps as the README,
+    GitHub Action included: its pins move with the release."""
+    with open(os.path.join(ROOT, "docs", "GETTING-STARTED.md"), encoding="utf-8") as fh:
+        text = fh.read()
+    pins = re.findall(r"attenlabs/hotato@v(\d+\.\d+\.\d+)", text)
+    versions = re.findall(r"hotato-version: (\d+\.\d+\.\d+)", text)
+    assert pins, "docs/GETTING-STARTED.md lost its attenlabs/hotato@vX.Y.Z Action pin"
+    assert set(pins + versions) == {_pyproject_version()}, (pins, versions)
+
+
 def test_readme_action_pin_is_an_existing_tag():
     """P0 sentinel for the 1.9.0 drift: the README advertised
     `attenlabs/hotato@v1.9.0` for days while the newest pushed tag was
@@ -239,6 +232,21 @@ def test_readme_action_pin_is_an_existing_tag():
         f"{_pyproject_version()}"
     )
     tag = "v" + pinned
+    # The release path (docs/RELEASE-CHECKLIST.md) runs `make ready` on the
+    # `chore: release X.Y.Z` commit, then tags that tip and pushes the tag
+    # before the pull request is queued. Only that local run precedes the tag,
+    # so only a local run of the release commit skips; in CI (the pull request,
+    # the merge queue, the push to main) the tag exists and is checked.
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        try:
+            subject = subprocess.run(
+                ["git", "log", "-1", "--format=%s"],
+                cwd=ROOT, capture_output=True, text=True, timeout=30,
+            ).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            subject = ""
+        if subject.startswith("chore: release "):
+            pytest.skip("local run of the release commit: its tag is pushed after make ready")
     try:
         local = subprocess.run(
             ["git", "tag", "-l", tag],

@@ -1,6 +1,6 @@
 """Agent-facing docs: llms.txt / llms-full.txt build determinism, server.json
 validity, and schema-URL / footgun consistency across every surface an agent
-reads first (llms.txt, docs/MCP.md, mcp_server._TOOL_DESCRIPTION, `hotato
+reads first (llms.txt, docs/AUTOPSY.md, `hotato
 describe`).
 """
 
@@ -11,14 +11,10 @@ import re
 import subprocess
 import sys
 
-import pytest
-
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 ENVELOPE_SCHEMA_URL = "https://hotato.dev/schema/envelope.v1.json"
 ERROR_SCHEMA_URL = "https://hotato.dev/schema/error.v1.json"
-CORRECT_MCP_CMD = 'uvx --from "hotato[mcp]" hotato-mcp'
-FOOTGUN_MCP_CMD = "uvx hotato-mcp"
 
 
 def _read(*parts):
@@ -63,7 +59,7 @@ def test_llms_full_txt_has_a_file_boundary_header_per_source_file():
     headers = re.findall(r"^FILE: (.+)$", content, re.MULTILINE)
     assert "README.md" in headers
     assert "METHODOLOGY.md" in headers
-    assert "docs/MCP.md" in headers
+    assert "docs/AUTOPSY.md" in headers
     assert "src/hotato/schema/counterexample-oracle.v1.json" in headers
     assert "src/hotato/schema/reduction-certificate.v1.json" in headers
     assert "src/hotato/schema/counterexample.v1.json" in headers
@@ -107,89 +103,33 @@ def test_build_llms_full_check_flag(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_server_json_is_valid_json():
-    data = json.loads(_read("server.json"))
-    assert data["name"] == "io.github.attenlabs/hotato"
-    assert data["$schema"].startswith("https://static.modelcontextprotocol.io/")
-    assert len(data["description"]) <= 100
-    assert re.match(r"^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$", data["name"])
-
-
-def test_server_json_version_matches_pyproject():
-    pyproject = _read("pyproject.toml")
-    m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject)
-    assert m, "no version in pyproject.toml"
-    pv = m.group(1)
-
+def test_server_json_is_the_registry_entry_for_hotato_mcp():
     server = json.loads(_read("server.json"))
-    assert server["version"] == pv
-    for pkg in server["packages"]:
-        assert pkg["version"] == pv
-
-
-def test_server_json_package_wires_the_correct_uvx_invocation():
-    server = json.loads(_read("server.json"))
+    assert server["name"] == "io.github.attenlabs/hotato"
+    assert server["$schema"].startswith("https://static.modelcontextprotocol.io/")
+    assert len(server["description"]) <= 100
     pkg = server["packages"][0]
-    assert pkg["registryType"] == "pypi"
-    assert pkg["identifier"] == "hotato"
-    assert pkg["runtimeHint"] == "uvx"
-    values = [a["value"] for a in pkg["packageArguments"]]
-    assert values == ["--from", "hotato[mcp]", "hotato-mcp"]
+    # the package the registry's install config runs is the server itself:
+    # `uvx hotato-mcp`, no arguments (`uvx hotato` would start the CLI)
+    assert (pkg["registryType"], pkg["identifier"], pkg["runtimeHint"]) == ("pypi", "hotato-mcp", "uvx")
+    assert "packageArguments" not in pkg
     assert pkg["transport"]["type"] == "stdio"
 
 
 def test_readme_carries_the_mcp_name_ownership_marker():
-    # The MCP registry validates namespace ownership for io.github.* names via
-    # a `mcp-name:` line in the README; keep it in lockstep with server.json.
-    server = json.loads(_read("server.json"))
-    assert f"mcp-name: {server['name']}" in _read("README.md")
+    # The MCP registry checks namespace ownership through a `mcp-name:` line in
+    # the PyPI description, which is built from the README.
+    name = json.loads(_read("server.json"))["name"]
+    assert f"mcp-name: {name}" in _read("README.md")
+    assert f"mcp-name: {name}" in _read("README.pypi.md")
+    # server.json names hotato-mcp, so the registry reads that package's description
+    assert f"mcp-name: {name}" in _read("packages/hotato-mcp/README.md")
 
 
 # ---------------------------------------------------------------------------
 # The uvx --from footgun: every doc must use the correct form, and any
 # mention of the bare form must be inside an explicit self-correction note.
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        ("llms.txt",),
-        ("README.md",),
-        ("docs", "MCP.md"),
-        ("docs", "API.md"),
-        ("src", "hotato", "mcp_server.py"),
-    ],
-)
-def test_bare_uvx_hotato_mcp_never_appears_unwarned(path):
-    text = _read(*path)
-    for line in text.splitlines():
-        if FOOTGUN_MCP_CMD in line and CORRECT_MCP_CMD not in line:
-            # The bare form is only ever acceptable inside a line that is
-            # explicitly warning about it (mentions "fail", "FAIL", "no
-            # --from", "footgun", or "mistake").
-            warned = any(
-                w in line for w in ("fail", "FAIL", "footgun", "mistake", "--from")
-            )
-            assert warned, f"unwarned bare '{FOOTGUN_MCP_CMD}' in {path}: {line!r}"
-
-
-def test_correct_uvx_command_present_in_every_mcp_surface():
-    for path in [
-        ("llms.txt",),
-        ("README.md",),
-        ("docs", "MCP.md"),
-        ("docs", "API.md"),
-        ("src", "hotato", "mcp_server.py"),
-    ]:
-        assert CORRECT_MCP_CMD in _read(*path), f"missing correct uvx form in {path}"
-
-
-def test_mcp_server_tool_description_carries_schema_url_and_correct_command():
-    from hotato.mcp_server import _TOOL_DESCRIPTION
-
-    assert ENVELOPE_SCHEMA_URL in _TOOL_DESCRIPTION
-    assert CORRECT_MCP_CMD in _TOOL_DESCRIPTION
 
 
 # ---------------------------------------------------------------------------
@@ -218,61 +158,17 @@ def test_describe_schema_urls_match_the_shipped_schema_files():
     manifest = json.loads(buf.getvalue())
     assert manifest["schemas"]["envelope"] == ENVELOPE_SCHEMA_URL
     assert manifest["schemas"]["error"] == ERROR_SCHEMA_URL
-    for name in (
-        "counterexample", "counterexample_oracle", "reduction_certificate",
-    ):
-        assert manifest["schemas"][name].startswith("https://hotato.dev/schema/")
+    assert set(manifest["schemas"]) == {"envelope", "error"}
 
 
-def test_llms_txt_and_docs_mcp_quote_the_same_schema_urls():
-    for path in [("llms.txt",), ("docs", "MCP.md")]:
+def test_llms_txt_quotes_the_schema_urls():
+    for path in [("llms.txt",)]:
         text = _read(*path)
         assert ENVELOPE_SCHEMA_URL in text, f"{path} missing envelope schema URL"
 
 
-# ---------------------------------------------------------------------------
-# ci/github_action.yml no longer instructs a blind copy; release.yml exists
-# and its registry-publish job stays hard-gated.
-# ---------------------------------------------------------------------------
-
-
-def test_ci_github_action_yml_does_not_claim_to_be_a_template():
-    text = _read("ci", "github_action.yml")
-    assert "Copy this to .github/workflows/hotato.yml in your repository." not in text
-    assert "NOT a template" in text
-    assert ".github/workflows/hotato.yml" in text  # still points at the real one
-
-
-def test_release_workflow_registry_publish_job_is_hard_gated():
-    # Regex/text checks only (no PyYAML dependency; the core stays
-    # dependency-light and this test must run in every CI matrix leg).
-    text = _read(".github", "workflows", "release.yml")
-
-    assert "workflow_dispatch:" in text
-    assert "confirm_registry_publish:" in text
-
-    m = re.search(r"(?ms)^  publish-mcp-registry:\n(.*?)(?=^  \S|\Z)", text)
-    assert m, "publish-mcp-registry job not found"
-    publish_block = m.group(1)
-    # Gate (since 2026-07-16): the job fires ONLY on a manual dispatch that
-    # sets confirm_registry_publish=true. On a tag push the `inputs` context
-    # is empty, so the condition is false and the job never runs there. The
-    # original one-way first publish happened under a hardcoded `if: false`;
-    # this test now holds the dispatch-input invariant instead.
-    assert re.search(
-        r"^\s*if:\s*\$\{\{\s*inputs\.confirm_registry_publish\s*==\s*true\s*\}\}",
-        publish_block, re.MULTILINE,
-    ), (
-        "publish-mcp-registry must be gated on the confirm_registry_publish "
-        "dispatch input (and therefore inert on tag pushes)"
-    )
-    assert "mcp-publisher" in publish_block
-
-    sm = re.search(r"(?ms)^  sanity:\n(.*?)(?=^  \S|\Z)", text)
-    assert sm, "sanity job not found"
-    assert "mcp-publisher" not in sm.group(1), (
-        "mcp-publisher must only be invoked inside the gated job"
-    )
+# ci/github_action.yml is the drop-in consumer workflow now; its checks live in
+# tests/test_ci_dropin_workflow.py.
 
 
 # ---------------------------------------------------------------------------
@@ -303,15 +199,15 @@ def _collapse_ws(text: str) -> str:
 
 def test_fix_trial_honest_sentence_is_in_the_doc():
     assert FIX_TRIAL_HONEST_SENTENCE in _collapse_ws(
-        _read("docs", "FIX-TRIAL.md"))
+        _read("docs", "retired", "FIX-TRIAL.md"))
 
 
-def test_fix_trial_honest_sentence_survives_into_llms_full_txt():
-    # llms-full.txt is the single-fetch agent context dump (built by
-    # scripts/build_llms_full.py from README + docs/*.md); an agent that only
-    # ever reads that one file must still see the same honest boundary a
-    # human reading docs/FIX-TRIAL.md directly would see.
-    assert FIX_TRIAL_HONEST_SENTENCE in _collapse_ws(_read("llms-full.txt"))
+def test_fix_trial_honest_sentence_stays_with_the_retired_page_and_out_of_llms_full_txt():
+    # fix trial is retired: its page moved to docs/retired/, which the agent
+    # context dump (built from README + the top-level docs/*.md) leaves out. The
+    # boundary sentence stays on the page itself.
+    assert FIX_TRIAL_HONEST_SENTENCE in _collapse_ws(_read("docs", "retired", "FIX-TRIAL.md"))
+    assert FIX_TRIAL_HONEST_SENTENCE not in _collapse_ws(_read("llms-full.txt"))
 
 
 def test_fix_trial_and_recapture_docs_both_name_the_same_residual_limits():
@@ -320,7 +216,7 @@ def test_fix_trial_and_recapture_docs_both_name_the_same_residual_limits():
     # signatures-not-implemented note must appear in both docs, not just one:
     # a reader who only opens RECAPTURE.md (the manual path) must not miss
     # the same boundaries a reader of FIX-TRIAL.md (the automated path) sees.
-    fix_trial = _read("docs", "FIX-TRIAL.md")
+    fix_trial = _read("docs", "retired", "FIX-TRIAL.md")
     recapture = _read("docs", "RECAPTURE.md")
     for doc in (fix_trial, recapture):
         assert "What this does not stop" in doc
@@ -345,3 +241,5 @@ def test_citation_cff_is_valid_and_version_matches_pyproject():
     pyproject = _read("pyproject.toml")
     pm = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject)
     assert citation_version == pm.group(1)
+
+

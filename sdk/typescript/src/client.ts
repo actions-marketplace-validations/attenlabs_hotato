@@ -12,11 +12,8 @@ import { HotatoError, RefusalError, type CliOutcome } from "./errors.js";
 import type {
   ContractVerifyReport,
   ContractVerifyResult,
-  CounterexampleCompileResult,
-  CounterexampleVerifyResult,
   ErrorEnvelope,
   HotatoStack,
-  PredicateResult,
   SuiteResult,
 } from "./types.js";
 
@@ -213,7 +210,7 @@ export async function runSuite(
 
 export interface VerifyContractsOptions extends HotatoOptions {
   /**
-   * Transcript JSON file (hotato assert's --transcript shape) used as
+   * Transcript JSON file (the --transcript shape) used as
    * context for every contract's embedded assertions block, if any.
    */
   transcript?: string;
@@ -243,108 +240,4 @@ export async function verifyContracts(
     exitCode: outcome.exitCode as 0 | 1,
     report,
   };
-}
-
-/* ------------------------------------------------------------------ *
- * Counterexample capsules                                             *
- * ------------------------------------------------------------------ */
-
-export interface CompileCounterexampleOptions extends HotatoOptions {
-  /** Deterministic hotato.scenario JSON/YAML-subset file. */
-  scenario: string;
-  /** Conversation-test file containing the target deterministic assertion. */
-  test: string;
-  /** Unique supported assertion id in assertions.deterministic. */
-  target: string;
-  /** New .hotato-repro directory; must not exist yet. */
-  out: string;
-  /** Root both input files must resolve inside. Default: their common parent. */
-  workspace?: string;
-  /** Maximum uncached candidate evaluations. CLI default 512. */
-  budget?: number;
-  /** Scripted replay seed. CLI default: scenario.seed or 0. */
-  seed?: number;
-}
-
-/**
- * `hotato counterexample compile --scenario F --test F --target ID --out DIR`.
- *
- * Resolves on exit 0 (`minimality` "one_minimal") and on exit 1 (the exact
- * failure is preserved in a capsule and the candidate budget ended first:
- * `minimality` "budget_exhausted"). Refusals (unsupported target, workspace
- * escape, existing output) reject with `RefusalError`.
- */
-export async function compileCounterexample(
-  options: CompileCounterexampleOptions,
-): Promise<CounterexampleCompileResult> {
-  const args = [
-    "counterexample",
-    "compile",
-    "--scenario",
-    options.scenario,
-    "--test",
-    options.test,
-    "--target",
-    options.target,
-    "--out",
-    options.out,
-  ];
-  if (options.workspace !== undefined) {
-    args.push("--workspace", options.workspace);
-  }
-  if (options.budget !== undefined) {
-    args.push("--budget", String(options.budget));
-  }
-  if (options.seed !== undefined) {
-    args.push("--seed", String(options.seed));
-  }
-  args.push("--format", "json");
-  return decodeCliJson<CounterexampleCompileResult>(
-    await execHotato(args, options),
-  );
-}
-
-/**
- * `hotato counterexample verify DIR --format json`: independently verify a
- * capsule's integrity, exact failure replay, and claimed minimality.
- * Resolves on exit 0 and exit 1 (capsule intact, target no longer
- * reproduces); malformed or tampered capsules reject with `RefusalError`.
- */
-export async function verifyCounterexample(
-  dir: string,
-  options: HotatoOptions = {},
-): Promise<CounterexampleVerifyResult> {
-  return decodeCliJson<CounterexampleVerifyResult>(
-    await execHotato(["counterexample", "verify", dir, "--format", "json"], options),
-  );
-}
-
-/**
- * `hotato counterexample predicate DIR`: the git-bisect predicate.
- * Exit 1 means the target failure reproduces under the current evaluator
- * (bisect bad) and resolves `{ failurePresent: true, exitCode: 1 }`;
- * exit 0 means it is absent (bisect good). Exit 125 (untestable, bisect
- * skip) throws `HotatoError` carrying the exit code.
- */
-export async function predicate(
-  dir: string,
-  options: HotatoOptions = {},
-): Promise<PredicateResult> {
-  const outcome = await execHotato(["counterexample", "predicate", dir], options);
-  if (outcome.exitCode === 0) {
-    return { failurePresent: false, exitCode: 0 };
-  }
-  if (outcome.exitCode === 1) {
-    return { failurePresent: true, exitCode: 1 };
-  }
-  if (outcome.exitCode === 125) {
-    throw new HotatoError(
-      "capsule or evaluator state is untestable for this revision (git-bisect skip, exit 125)",
-      outcome,
-    );
-  }
-  throw new HotatoError(
-    `hotato counterexample predicate exited ${outcome.exitCode ?? "on a signal"}`,
-    outcome,
-  );
 }

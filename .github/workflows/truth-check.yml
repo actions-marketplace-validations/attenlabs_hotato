@@ -1,0 +1,86 @@
+# Truth check: nightly, does the live product do what hotato.dev says it does?
+# scripts/truth_check.py installs the release on PyPI in a fresh virtualenv, runs the
+# commands the site prints, runs the site's claims check against the live Atlas feed,
+# crawls hotato.dev. Read-only: no cloud credentials. A FAIL fails this run and
+# opens (or comments on) one issue labelled truth-check; a green run closes it.
+# docs/TRUTH-CHECK.md.
+
+name: truth check
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: truth-check
+  cancel-in-progress: false
+
+jobs:
+  truth-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false  # the commands the site prints never see the token
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Truth check
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          # Optional: a read-only token for the private site repository (claims check).
+          # Unset, the claims check reports SKIP.
+          HOTATO_SITE_TOKEN: ${{ secrets.HOTATO_SITE_TOKEN }}
+        run: python scripts/truth_check.py --out truth-check.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: truth-check
+          path: truth-check.json
+          if-no-files-found: warn
+      - name: Open or update the truth-check issue
+        if: failure() && steps.check.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python - > body.md <<'PY'
+          import json, os
+          try:
+              results = json.load(open("truth-check.json"))
+          except (OSError, ValueError):
+              results = []
+          print(f"The nightly truth check failed: {os.environ['RUN_URL']}\n")
+          print("| check | result | reason |\n|---|---|---|")
+          for r in results:
+              print(f"| {r['check']} | {r['status']} | {r['reason'].replace('|', '/')} |")
+          for r in results:
+              if r["status"] == "FAIL" and r["details"]:
+                  print(f"\n**{r['check']}**\n")
+                  for d in r["details"][:40]:
+                      print(f"- {d}")
+          PY
+          gh label create truth-check --color B60205 --description "Nightly truth check failures" 2>/dev/null || true
+          num=$(gh issue list --label truth-check --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --body-file body.md
+          else
+            gh issue create --title "Truth check: the live product and hotato.dev disagree" --label truth-check --body-file body.md
+          fi
+      - name: Close the truth-check issue on a green run
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          num=$(gh issue list --label truth-check --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -n "$num" ]; then
+            gh issue close "$num" --comment "The nightly truth check passed: $RUN_URL"
+          fi

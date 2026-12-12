@@ -30,7 +30,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import sys
 import tempfile
 from typing import Optional
@@ -112,18 +111,6 @@ def _parse_tags(tags: Optional[str]) -> list:
     return [t.strip() for t in tags.split(",") if t.strip()]
 
 
-def _default_reviewer_principal() -> str:
-    """The reviewer identity to DISPLAY (``identity.reviewer`` on a contract)
-    when the caller does not name one: whoever this machine's shell says ran
-    the command. This is a name string for provenance ONLY -- it is NEVER used
-    to satisfy the signing decision (see :func:`_mint_fixture_label_record`),
-    so an env-derived identity can never stand in as a signed human authority."""
-    return (os.environ.get("HOTATO_REVIEWER")
-            or os.environ.get("USER")
-            or os.environ.get("USERNAME")
-            or "unknown-reviewer")
-
-
 def _stdin_is_tty() -> bool:
     """True only when a human is at an interactive terminal on stdin, i.e. NOT
     a scripted/CI pipe. Defensive against a stdin that has been closed or
@@ -145,8 +132,7 @@ def _mint_fixture_label_record(*, audio_path: str, want_yield: bool,
 
     1. an EXPLICIT, non-empty ``reviewer_principal`` -- the named human who
        reviewed this recording. The machine's shell identity
-       (``HOTATO_REVIEWER``/``USER``/``USERNAME`` via
-       :func:`_default_reviewer_principal`) is NEVER auto-filled into the
+       (``HOTATO_REVIEWER``) is NEVER auto-filled into the
        signing path, so no env-derived name can stand in for a human.
     2. a human-review CONFIRMATION -- an interactive terminal on stdin
        (:func:`_stdin_is_tty`) OR an explicit ``human_review_attested``
@@ -395,8 +381,7 @@ def create_fixture(
         "validation": validation,
         "onset": {"source_sec": round(onset_sec, 3),
                   "fixture_sec": fixture_onset},
-        "next": (f"hotato run --scenarios {shlex.quote(scenarios_dir)} "
-                 f"--audio {shlex.quote(audio_dir)} --format text"),
+        "next": "hotato pin --inspect <bundle>  (or hotato check <audio file> --onset SECONDS --expect yield)",
     }
 
 
@@ -486,14 +471,14 @@ def _load_result(path: str) -> dict:
         except json.JSONDecodeError as exc:
             raise ValueError(
                 f"{path!r} is not JSON ({exc}); pass the file written by "
-                "hotato sweep --format json or hotato analyze --format json"
+                "hotato scan --format json"
             ) from exc
     if (not isinstance(doc, dict) or doc.get("kind") != "analyze"
             or not isinstance(doc.get("candidates"), list)):
         raise ValueError(
-            f"{path!r} is not a hotato sweep/analyze result (expected kind "
-            "'analyze' with a candidates list); write one with hotato sweep "
-            "--format json or hotato analyze --format json"
+            f"{path!r} is not a hotato scan result (expected kind "
+            "'analyze' with a candidates list); write one with hotato scan "
+            "--stereo WAV --format json --out FILE"
         )
     return doc
 
@@ -553,7 +538,7 @@ def _resolve_source_audio(doc: dict, cand: dict, *, ref_path: str,
     if not isinstance(cand, dict) or not cand.get("source"):
         raise ValueError(
             f"the candidate has no 'source' field; {ref_path!r} does not "
-            "look like a hotato sweep/analyze result"
+            "look like a hotato scan result"
         )
     source = str(cand["source"])
     if folder:
@@ -620,7 +605,7 @@ def promote_candidate(
     if cand.get("t_sec") is None:
         raise ValueError(
             f"the candidate at {ref!r} has no 't_sec' (onset position); "
-            f"{path!r} does not look like a hotato sweep/analyze result"
+            f"{path!r} does not look like a hotato scan result"
         )
     result = create_fixture(
         stereo=audio,

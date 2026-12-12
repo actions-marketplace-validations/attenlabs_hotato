@@ -8,11 +8,544 @@ Every entry reports millisecond measurement error and a confusion matrix. See `d
 
 ## [Unreleased]
 
+## [2.3.0](https://github.com/attenlabs/hotato/compare/v2.2.3...v2.3.0) (2026-12-11)
+
+### Added
+- `--brief` on `hotato check`, `hotato pin` and `hotato prove`: a few short lines of text output (each incident with the setting to change, the report and the pin id; the contract created and whether it passes now; the verdict and counts). Every line fits 80 columns. `--format json` is unchanged.
+- `--replay-agent demo` (and `--agent demo` on `contract verify --replay`) runs the bundled stand-in agent with hotato's own interpreter, so trying the loop needs no `python` path. `demo:buggy` runs the version that keeps talking.
+
+### Documentation
+- README: a first screen with the core loop recorded from `--brief` output, CI and coding-agent setup ahead of the reference sections, and one dark look for every animation.
+
+## [2.2.3](https://github.com/attenlabs/hotato/compare/v2.2.2...v2.2.3) (2026-12-11)
+
+### Documentation
+- docs/AUTOPSY.md, "Quick start from your platform": the heading and the `hotato scan --from` list now cover all nine stacks it pulls from (Twilio, Telnyx, ElevenLabs and Cartesia were missing), each line naming the credential variables that stack reads. Thanks to @pkray2012 (#240).
+
+### Fixed
+- The turn-taking CI job no longer fails on pull requests from forks: it skips posting its PR comment there, since a fork's token is read-only. The verdict is still in the job log (#241).
+
+## [2.2.2](https://github.com/attenlabs/hotato/compare/v2.2.1...v2.2.2) (2026-12-10)
+
+### Changed
+- New contracts store a live replay command, so their digests differ from contracts made by 2.2.1 and earlier; old contracts still verify unchanged.
+- The result envelope's `best_input` text names `hotato contract create --mono call.wav --diarize`, not the `hotato run --mono` form removed in 2.0.0.
+
+### Added
+- `hotato check --format csv|md` is declared on the check parser and listed in `check --help`. Without `--out` it exits 2 with one line (csv needs a folder, md a file) and writes nothing.
+- `hotato pin --inspect` prints a `now: <live command>` line under the stored replay command for contracts that store a removed `hotato run ...` spelling; the contract file itself is unchanged, so it still verifies.
+- Help and error text that named removed spellings (`hotato run --format json`, `--dump-frames`, `--scenarios`) now names live commands (`hotato run --suite barge-in --format json`, `hotato check WAV --format csv --out DIR`).
+
+### Fixed
+- `hotato check --trust-only --diarize` on a scorable mono file now names `hotato contract create --mono FILE --diarize ...` as the scoring command (with the chosen `--diarizer`), not the `hotato run --mono` form removed in 2.0.0.
+- docs/CI.md "Drop it in" now hands you `ci/github_action.yml`, a workflow that installs hotato from PyPI, checks a recorded call and re-scores pinned contracts in your own repository. It used to point at hotato's own self-test workflow, which installs from hotato's source tree and needs a script only hotato's repository has.
+
+### Documentation
+- README first screen leads with the whole toolbox (check, simulate, judge, red-team, load, pin and prove), with two recorded terminal GIFs.
+- docs/MIGRATE.md, "Moving from a hosted tool": one `hotato import` command per source (Bluejay, Roark, Coval, Vapi, ElevenLabs, Cekura), then the recorded-call route, with a dated, sourced comparison table.
+- docs/good-first-issues.md lists starter tasks with file paths and a done-when line each; scripts/outside_activity.py counts outside stars, issues, referrers and downloads.
+- Examples and CONTRIBUTING name live commands only; links to files removed in 2.0 are gone.
+
+## [2.2.1](https://github.com/attenlabs/hotato/compare/v2.2.0...v2.2.1) (2026-12-10)
+
+### Added
+- `python -m hotato.demo_agent`: a small stand-in agent that speaks `hotato.replay.v1`, so the quickstart's replay step runs as written. `--fixed` yields to the caller (the pinned demo contract goes green); `--buggy` keeps talking (it stays red). The `hotato pin` and `hotato prove` hints print the exact command.
+
+### Changed
+- Docs and help text: scoring runs offline and hotato connects out only to services you configure (replaces "nothing leaves your machine"); mono recordings run and measure silence timing but cannot be pinned, and two-channel is explained in plain words; the hosted Vapi and Retell caveat (`prove` re-scores a recording, so a new recording is scored to show a fix); the one-line description now opens with "Open-source testing for voice agents"; `hotato judge` is named beside the no-LLM turn-timing claim; the quickstart shows the full check output and where the report and output folders land.
+
+## [2.2.0](https://github.com/attenlabs/hotato/compare/v2.1.1...v2.2.0) (2026-12-09)
+
+### Added
+- `hotato monitor` for a team moving from another platform: `monitor run --stack` takes Ultravox, Vocode, Daily, Plivo, Genesys Cloud, Amazon Connect, Dialogflow CX and Kore.ai, and `--all` polls every platform saved with `hotato connect` into one store; the first pull scores a history window you choose (`--since 7d|30d|90d|YYYY-MM-DD|skip`, `--history-limit`, `--assistant ID`, repeatable), resumable and with no call stored twice; without `--rules` four default rules are on (talk-over rate, dead air, slow reply P95, failed-call rate) with a cooldown and auto-resolve (`--no-default-rules` turns them off); rules can be rate-based (`window.min_rate`) and P95-based (`when.stat` over `window.calls`, new metrics `reply_p50_s` and `reply_max_s`); `monitor test-alert --preview` replays the store's calls through the rules and sends nothing. The console's scheduled monitor pulls from every platform it saves a key for, can pull all of a project's connections in turn, and runs the default rules for a project with no rules of its own. See `docs/MONITOR.md`.
+- `hotato import <vendor>` is back: bring a Bluejay, Roark, Coval, Vapi, ElevenLabs or Cekura test library over from its export file or, with `--api`, its read API (the key comes from the vendor's environment variable and is never printed). Each test becomes a `simulate` scenario, a conversation-test listed in `suite.json` for `suite run`, a rubrics file for `judge run`, and a persona file for `simulate --persona` where the source names an accent, language, emotion or background; vendor checks go to `assertions.json` (`judge assert`) and `rubrics.json` (`judge run`). `import-report.json` lists every field that did not map, with its value and the reason; a value that holds a credential or a webhook URL (a Slack webhook, an API key, a bearer token) is masked, because `hotato-tests/` is a folder people commit. The removal line for `import` is gone. See `docs/IMPORT.md`.
+- `scripts/check_public_surfaces.py` also checks the MCP registry entry (`server.json` and its package versions), the Claude Code plugin files (`plugin.json` and the marketplace entry) and the `hotato-mcp` package against the release version offline; with `--online` it also reads the registry's latest entry, the `hotato-mcp` PyPI release, the plugin files on the default branch and the GitHub release (published and marked latest). Without `--online` it opens no connection.
+- The block `hotato init` and `hotato init --agents` write into AGENTS.md (and CLAUDE.md or `.cursorrules`) carries one fixed line, `<!-- hotato:agents-block v1 -->`, right after its begin marker. A re-run leaves the file byte-identical; an older block gains the line once.
+- PyPI keywords `mcp`, `claude-code`, `agent-skills` and `ai-agents` on `hotato` (and `claude-code`, `agent-skills` on `hotato-mcp`); the plugin keywords name the stacks it covers: `vapi`, `retell`, `livekit`, `pipecat`.
+- `hotato cloud serve`: `HOTATO_CLOUD_PWNED_CHECK=1` also refuses a new password (sign-up, invite, password change) found in the Have I Been Pwned breach corpus, by its k-anonymity range API: only the first 5 hex characters of the password's SHA-1 leave the server, with padding. Off by default; when the service cannot be reached the password is accepted.
+- A `Dockerfile` that runs `hotato-mcp` over stdio from the checkout, and `glama.json` at the repository root naming the maintainer, so Glama can build a release of the MCP server and its maintainer can claim the listing.
+
+### Changed
+- `hotato monitor run --since` defaults to `7d` (it was `1h`), and the first pull lists up to `--history-limit` calls (default 1000) instead of `--limit`.
+
+## [2.1.1](https://github.com/attenlabs/hotato/compare/v2.0.2...v2.1.1) (2026-12-09)
+
+The first release of this work on PyPI. The v2.1.0 tag was cut but not published: the Windows and Python 3.10 fixes below came first.
+
+### Added
+- A contract test over every registered command: the order of `hotato --help`, one `Exit codes:` line per help, the structured JSON error and exit 2 on a usage error, and no crash with no arguments.
+- One test runs the whole chain offline: `scenario generate`, `simulate` with a persona and a tool mock, `judge`, the results store, a `monitor` alert, `pin` and `prove`. It includes the `ui` and `ab` steps.
+- `docs/EGRESS.md` is rewritten for the current package: every module that can open a connection, start a server or download weights, with the command or flag that turns it on and its default. A test fails when a module with a network path is not listed.
+- `hotato-mcp` has one tool per job beyond the core loop: `simulate`, `scenario`, `judge`, `redteam`, `load`, `improve`, `monitor` and `ui`. Each takes an `action` (or `mode`) and is listed only when its command is installed. Long runs stop after `timeout_sec`; remote targets, paid phone calls and alerts stay off until the operator sets `HOTATO_MCP_ALLOW_REMOTE_TARGET=1`, `HOTATO_MCP_ALLOW_TELEPHONY=1` or the call passes `send_alerts=true`. The server also offers two prompts, `simulate_before_release` and `watch_production`.
+- Two Agent Skills, `simulate-before-release` and `watch-production-calls`, mirrored into the Claude Code plugin.
+- `hotato init` writes a "Beyond the core loop" block into the AGENTS.md section (and `init --agents` into its registration) naming the simulate, judge, red-team, version comparison (`ab`), load, monitor and console commands this install has; a line whose command is not installed is left out.
+- `hotato simulate --record`: write the run to the local results store, labelled simulated.
+- `hotato persona build --language LOCALE`: a simulated caller in another language (Kokoro voices for the locales listed by `hotato persona list`).
+- `hotato persona build --dtmf --ivr-path` and `hotato dtmf decode`: keypad presses and IVR menu paths for a simulated caller, and a decoder that reads the keys back out of a WAV to check them.
+- `hotato mock init|serve|calls`: a local mock server for the tools a voice agent calls during a simulated call, with conditional canned responses, delays, a seeded failure rate and a JSONL call log you can assert on (`--expect-tool`). Standard library only.
+- `hotato simulate` is back: render a scenario into labelled `origin=simulated` conversations, run its variation matrix, voice the caller with `--audio` (tone, Piper or Kokoro voices, background noise, phone-line effects, DTMF), or drive a chat agent with `--chat`. It is a registered command (`src/hotato/sim/`, `src/hotato/commands/simulate.py`); the removal line for `simulate` is gone. See `docs/SIMULATE.md`.
+- `hotato persona build|list` and `hotato simulate --persona FILE`: a persona from an accent (Kokoro/Piper voice), a background setting, a phone line, an interruption style and an emotion (speaking-rate multiplier and pitch shift).
+- `hotato ui`: the console on your machine again (restored from 1.27): calls list, call page with audio, waveform and turn timeline, trends, review queue, workspaces and roles, redaction, audit log, on one SQLite file with no Docker. It also lists the calls in the local results store (`hotato ui sync-store`, `--no-store`). `hotato cloud` (serve, push, admin) returns for a team server on Postgres. Needs `pip install 'hotato[ui]'`; the core stays standard-library only. See `docs/LOCAL-UI.md`.
+- `hotato redteam`: 21 adversarial probes in four categories (prompt injection, jailbreak, PII extraction, off-policy requests), run against a chat agent endpoint and scored per reply by a deterministic built-in scorer, with an optional local-model judge for undecided probes that never replaces the deterministic verdict, and written to the local results store. Probe wording is adapted from garak (Apache-2.0) and PyRIT (MIT); see NOTICE and `docs/REDTEAM.md`.
+- `hotato.commands`: a package adds a `hotato` subcommand by dropping one module into `src/hotato/commands/` (or through a `hotato.commands` entry point), without editing `cli.py`. A registered command is listed in `--help` and `hotato describe` (with its own exit codes), and replaces the removal line of a command of the same name. A third-party plugin that fails to import, reuses a built-in name or fails to set up its arguments is skipped with one line and never stops the other commands. See `docs/CONTRIBUTING-PACKAGES.md`.
+- `hotato.store`: one local SQLite results store (`~/.hotato/hotato.db`, or `$HOTATO_STORE`) with a versioned schema for calls, runs, results, verdicts, model judgments and alerts; packages add their own tables through namespaced migrations. The folder is created 0700 and the database 0600, and several processes can write to it at once.
+- `hotato.llm`: one client for a local model server with an OpenAI-compatible API (Ollama or llama.cpp), set with `HOTATO_LLM_URL` and `HOTATO_LLM_MODEL` or `~/.hotato/llm.json`. Endpoints off the local network are refused unless `HOTATO_LLM_ALLOW_REMOTE=1`; requests never follow a redirect and ignore `HTTP_PROXY`/`HTTPS_PROXY` for a local endpoint. With no server it exits 2 and says how to start one.
+- `hotato load`: load tests for a voice agent, restored from 1.x. `load caller run` places caller programs over the WebSocket sidecar at a closed concurrency or an open arrival rate across ramped stages; `load telephony run` drives provider call lifecycles. Reports p50, p95 and max latency, dropped starts and the failure rate against declared limits, exits 1 when a limit fails, and `verify` recomputes the verdict offline from the package. See `docs/LOAD.md`.
+- Extras for the command packages: `sim`, `redact`, `monitor`, `ui`, `sso`, `cloud`, `scenarios`, `load`, `redteam`, `improve` and `integrations`. The core still installs no third-party dependency.
+- `hotato monitor` (run, test-alert, pin, promote, trends, alerts) is back: it scores every new call on Vapi, Retell, Twilio, Telnyx, ElevenLabs, Cartesia, Bland, Synthflow, Millis, LiveKit or Pipecat as it arrives and sends alerts from your rules. Slack incoming-webhook and email (SMTP) targets, plus PagerDuty, Teams and a JSON webhook, are off until you pass a flag or set its environment variable. `hotato ingest` returns too, for a call-completed webhook. See `docs/MONITOR.md` and `docs/INGEST.md`.
+- `hotato scan --from` and the monitor can pull from Ultravox, Vocode, Daily, Plivo, Genesys, Amazon Connect, Dialogflow CX and Kore again.
+- `docs/RETIRED.md` no longer lists the commands the next releases bring back as registered commands (`retire.REEXPOSED`); each still prints its removal line until its package registers it.
+- A `Dockerfile` that runs `hotato-mcp` over stdio from the checkout, and `glama.json` at the repository root naming the maintainer, so Glama can build a release of the MCP server and its maintainer can claim the listing.
+- `hotato judge`: model-judged rubrics (task completion, hallucination against a `--knowledge` file, sentiment trajectory, instruction following, resolution, empathy) on the local model, and deterministic transcript assertions (`judge assert`). Judged results are labelled non-deterministic, kept apart from the timing verdicts, and advisory unless `--gate`. See `docs/JUDGE.md`.
+- `hotato generate --describe "SENTENCE"`: a local model (Ollama or llama.cpp, through `hotato.llm`) writes one test scenario from one sentence; with no model reachable it exits 2 and says how to start one. `--from-prompt FILE --llm` writes the whole set with the same model.
+- `hotato generate --from-dataset FILE`: one scenario per row of a `.csv` or `.jsonl` file (goal, success criteria, forbidden, tools, any other column as a `{{variable}}`); a bad row exits 2 naming the file and line. See `docs/SCENARIOS.md`.
+- `hotato scenario init|generate|validate`, `hotato generate --from-prompt|--from-call` and `hotato suite run` are back as registered commands, with the same files and exit codes as 1.27.0. `generate` no longer takes `--judge-provider`; the model is the local one.
+- `@hotato/sdk` TypeScript client restored under `sdk/typescript` (typed `runSuite` and `verifyContracts` over the CLI's JSON; counterexample calls dropped because that command left the CLI in 2.0). Built and tested here; not published to npm.
+- `hotato.sdk` Python facade restored from 1.27 (`run_suite`, `run_single`, `verify_contracts`, `replay`, `investigate`, `transcribe` and their typed results; the counterexample functions are not restored). See `docs/SDK.md`.
+- `hotato prove --ab` (also `hotato ab`): the same pinned calls, and optionally the same caller variants, replayed against two agent versions; reports each pass rate, the difference with a Newcombe interval, the paired McNemar p-value and a verdict that is `b_better` or `b_worse` only when the interval excludes zero. See `docs/AB.md`.
+- `hotato improve`: a loop where a proposer (your coding agent via `cmd:`, the local model, or a value sweep) suggests a changed prompt or settings file, the suite is replayed against it, and the better one is kept; writes `improve.patch` and never your config or any vendor. See `docs/IMPROVE.md`.
+- `hotato release compare` (also `hotato prove --release`): the per-dimension, digest-exact diff of two registry releases returns, with `docs/RELEASE-COMPARE.md`. `ab`, `improve` and `release compare` also record each run in the local results store.
+
+### Changed
+- Model weights are never downloaded on first use: `check --transcribe`, `simulate --audio --tts kokoro` and the pyannote and Sortformer diarizers stop with the `hotato models pull` line when the weights are not cached. `HOTATO_ALLOW_MODEL_DOWNLOAD=1` allows the download.
+- The drive module places a billable call only with `HOTATO_DRIVE_OPT_IN=1`.
+- `hotato cloud`: cookie values are now sealed with a key derived from `HOTATO_CLOUD_SECRET`, so changing that secret signs everyone out. An artifact the server rejects gets a 422 with a fixed body; the reason goes to the server log only.
+
+### Fixed
+- `hotato ab` labels each agent by the words where its command differs from the other's (`cmd:python ... --v1` against `cmd:python ... --v2`), so two versions of one agent no longer both show as `cmd:python` in ab.json, ab.md and the text output. Shared words never appear in a label, and a differing word that looks like a credential shows as `REDACTED`.
+- `hotato doctor --for judge` with `HOTATO_LLM_MODEL` set now checks that the local model server answers, and reports it missing (exit 1) when nothing is listening instead of saying ready.
+- `hotato dtmf decode` given a file that is not a WAV exits 2 with one error line (JSON under `--format json`) instead of a traceback and exit 1.
+- `hotato redteam --list --format json` prints the probe list as JSON (probes and categories) instead of the text table.
+- `hotato load caller run` refuses a `--target-ws` that is not a loopback address without `--allow-remote` before any call is scheduled: exit 2, no package written.
+- `pip install 'hotato[load]'` (and `hotato[all]`) installs on Python 3.9: aiortc, whose PyAV has no 3.9 wheel, is left out there.
+- docs/INGEST.md: the webhook handler example runs `hotato ingest --stack vapi --event ... --out ...`.
+- `hotato simulate` given a test case from `hotato generate` says what the file is and that `hotato scenario generate` turns a prompt into simulate scenarios.
+- `hotato.store`: several processes writing at once no longer fail with "database is locked" on a slow disk. The store runs SQLite's WAL mode with `synchronous=NORMAL`, which stays corruption-safe and does not wait for an fsync on every commit.
+- A registered command's help prints one `Exit codes:` line; commands that wrote their own line printed it twice, with the generic line after it.
+- `docs/RETIRED.md` no longer says commands moved to a private repo for commands that are back (`doctor` is listed as running, and the page says that returned commands are not listed).
+- `hotato simulate --chat --record` writes the run to the results store (it was ignored with `--chat`), and the printed next step is `hotato judge run --transcript` instead of a command removed in 2.0.
+- `hotato generate --from-prompt` writes cases that carry `kind: hotato.test-case`, and `hotato scenario validate DIR` accepts them, reads a generate folder's `scenarios/` and skips its `evaluators.json` and `prompt-tests.json`, so generate then validate exits 0.
+- `hotato persona` and `hotato mock` and every subcommand end their help with an `Exit codes:` line; `hotato load telephony` and `hotato load caller` take `--format`.
+- `hotato.llm.is_local_url` no longer treats the documentation ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 2001:db8::/32) as local; only loopback, private, link-local, unique-local and localhost names are.
+- Windows and Python 3.10 fixes: `hotato improve --proposer cmd:` keeps the backslashes of a Windows path (it split with POSIX escaping); the `hotato-mcp` tools stop a run that overruns `timeout_sec`, or a console that does not start, as a whole process tree on Windows (`taskkill /T`; `os.killpg` is POSIX only), and check whether the console is running without `os.kill(pid, 0)`, which on Windows sends Ctrl+C; `hotato init` loads when `tomllib` is missing or its import is refused with `ImportError`.
+
+### Documented
+- ElevenLabs: the conversation audio endpoint documents no per-party channels (checked 8 Dec 2026), so `hotato scan --from elevenlabs` stays on the mono path with `--allow-mono`; see `docs/INTEGRATIONS.md`.
+
+## [2.0.2](https://github.com/attenlabs/hotato/compare/v2.0.1...v2.0.2) (2026-12-08)
+
+### Fixed
+- `hotato check --demo --format csv --out DIR` writes `events.csv`, `frames.csv` and `envelope.json` into `DIR` for the bundled demo battery, as the docs and 2.0.0 notes promise; it exited 2 with a usage error before.
+
+## [2.0.1](https://github.com/attenlabs/hotato/compare/v2.0.0...v2.0.1) (2026-12-08)
+
+### Fixed
+- A report opens in a browser only for a person at an interactive terminal; scripts, timers and coding agents get the path (#180).
+- `hotato-mcp` is published to PyPI alongside `hotato`, so `uvx hotato-mcp` installs it; each project is uploaded on its own (#181, #182).
+
+## [2.0.0](https://github.com/attenlabs/hotato/compare/v1.27.0...v2.0.0) (2026-12-08)
+
+hotato 2.0.0 is the core: five commands, `check`, `scan`, `pin`, `prove` and `init`. Your voice agent cuts callers off; hotato finds where on your real calls, names the setting to change, and holds a pinned failure red in CI until it is fixed. To keep any removed command, stay on 1.x: `pip install 'hotato<2'`.
+
+### Added
+- `hotato check --platform vapi|retell|livekit|pipecat`: one "change this" line per incident and platform, with the setting, the direction, a suggested value and why, tied to the incident's measured numbers. The HTML report shows it on each problem card; `--format json` carries it as a `fix` list per incident. Setting names and defaults come from each platform's public docs (read 7 Dec 2026). See `docs/FIX.md`.
+- `hotato check --from vapi|retell --agent-id ID` (or `--call-id ID`): with the API key, reads the agent's live config with GET requests and says from what value to what value. Never writes to the platform.
+- `hotato-mcp`: an MCP server over stdio with one tool per command (`check`, `scan`, `pin`, `prove`, `init`); each returns the command's `--format json` output and exit code. Install: `uvx hotato-mcp`. Listed in `server.json` for the MCP registry.
+- Three Agent Skills in `skills/` (find the talk-over, pin and prove a fix, add the CI check), and a Claude Code plugin that bundles them with the MCP server: `/plugin marketplace add attenlabs/hotato`.
+- `hotato init` writes a marked hotato section into AGENTS.md (and CLAUDE.md when it exists); a re-run refreshes only that section. `--no-agents-md` skips it.
+- `src/hotato/schema/output.v1.json`: the stable top-level keys of each command's `--format json` output. `pin`'s JSON now carries `tool` and `kind`.
+- A refusal (exit 2) names the next command to run.
+- The HTML report and the PR comment end with one line on adding hotato to another repo; the existing attribution opt-out removes it.
+
+### Removed
+- 79 commands. Each now prints one line to stderr naming what to use instead and exits 2, so `--format json` output stays valid. The full table, with the replacement for each, is `docs/RETIRED.md` (generated from `src/hotato/retire.py`).
+- Folded into `check`: `run`, `autopsy`, `report`, `export`, `doctor`, `demo`, `start`, `diagnose`, `plan`, `explain`, `investigate` and `trust` (now flags: `--onset`, `--out`, `--format csv`, `--demo`, `--diagnose`, `--fix-plan`, `--explain`, `--rank`, `--trust-only`).
+- Folded into `scan`: `capture` and `pull` (`scan --from STACK --call-id ID`, `scan --from STACK --since WINDOW`). `investigate label` is `pin --promote REF --expect yield|hold`; it writes the contract and no longer writes a separate signed label record.
+- Cut from the package: the team app and its extras (`cloud`, `sso`), `hotato ui`, `hotato monitor`, the simulated-caller and conversation-test commands (`test`, `suite`, `rubric`, `simulate`), the daily benchmark (`bench/`), the self-host deployment files, the webhook templates (`init webhook`), the voice failure atlas sources, the 1.x agent skills and plugin (replaced by the three skills and plugin above), and the docs and examples for each. The simulated-caller and conversation library modules stay importable.
+- The Action takes `contracts` only; the `suite`, `test`, `agent`, `parallel`, `trace`, `state`, `gate-advisory` and hosted-app inputs are gone.
+
+### Changed
+- One pitch on every surface (README, PyPI, AGENTS.md, llms.txt, CITATION.cff, the package docstring and `pyproject.toml`).
+- `hotato describe` and docs/CLI.md list the five commands first; the first-run screen ends on `hotato pin APX_ID`.
+- The reference agent moved to `tests/fixtures/reference-agent`.
+- `hotato check` refuses a FIFO or other non-regular file with "not a regular file" instead of blocking on it.
+- The measurement-error benchmark (`python -m hotato.benchmark`) stays; it backs the published 20 ms median caller-onset error.
+
+### Fixed
+
+Fixes made before the cut. Those in the team app, `hotato ui` and `hotato monitor` ship only on the 1.x line.
+
+- `hotato check`: an overlap inside a caller run the echo check flags is no longer a CRITICAL barge-in. On the bundled echo call (`07-echo-bleed`, where the agent is right to keep talking) the same output used to raise a CRITICAL BARGE-IN and say the caller audio was probably echo. That overlap is now an ECHO SUSPECTED warning at the same rank, with its measured overlap and a `downgraded_from` block; it cannot be pinned, the scorecard does not count it as an interruption, and the turn-taking checks (`check_recording`) and the team app's call moments read it the same way. On the 10 bundled calls scored against their own labels: 8 right, 2 partly right, 0 wrong (was 7, 2, 1).
+- Channel swap warning: a second rule catches swapped calls where the caller really speaks first, which the who-speaks-first rule could not see. It fires when each channel has 2 or more turns and the channel mapped as the caller talks at least 1.5 times as long overall, in a longest turn at least 1.5 times the agent's. Still warn-only. The warning now names the exact flag (for example `--caller-channel right`), and `swap_check` carries `fired`, `turns`, `longest_turn_sec` and `fix_flag`. 0 false warnings on 164 repository recordings in their correct order; see `docs/CHANNELS.md`.
+- `hotato check`: a LATENCY SPIKE (a 2.0 to 5.0 s reply gap) says "slow reply" in its sentence instead of "dead air", so the label and the sentence agree. DEAD AIR is unchanged.
+- Team app: a call pulled or webhooked from a platform keeps its reply times. Keeping the call's speech timeline replaced the whole `timeline` record and dropped the timing block the scoring step had stored, so reply P50/P95 read "-" on the Calls list and the call page and "no data" on the Overview and Trends for every customer call, and the slow-reply rate read "no data" beside slow-reply faults. The timing keys are now kept (`evidence.merged_timeline`). Calls 1.26.0 stored without them are measured again from their kept recordings: the worker's monitor phase and `monitor-tick` run a bounded `monitoring.backfill_timing` pass (50 recordings a pass; a measured database reads no rows), and the call page measures its own recording once when the block is missing.
+- Team app: the Trends tab shows in the project navigation on every page. The template looked the route up in `app.routes`, which the pinned FastAPI lists as router wrappers, so the tab never rendered.
+- Alerts: a missed-interruption rule (and an "any fault" rule) no longer fires on an interruption the agent yielded to ("agent went silent after ..."), which the call page reads as a pass. This applies to `hotato monitor` rules in the open-source CLI as well (`incident_type: barge-in` and `any`), since both read the same rule code.
+- Alerts: end-of-call webhooks seconds apart no longer re-fire a rule inside its cooldown. Each run read the rule state at its start and wrote it back whole at its end, so overlapping runs each judged the rule on stale state. Monitor runs of one project (scheduled, "Pull calls now", webhook, upload) now take turns under a per-project lease, and each re-reads the state once it holds it.
+- Team app upload: an uploaded recording keeps its recording, speech timeline and reply times like a pulled call, so an uploaded failure plays on its call page and pins into the test set. A compressed upload is kept as the WAV it was scored on.
+- Team app: the demo's sample calls no longer count as a new customer's own calls, so a new self-serve project opens on the setup steps and the Overview offers "Pull calls now" until a call of its own arrives.
+- Team app: "Add to test set" (bulk and on the call page) pins only a talk-over or missed interruption that failed. A call that failed for dead air or a slow reply, which a contract cannot pin, is named with what failed and nothing is pinned, instead of pinning an interruption the agent yielded to.
+- `hotato ui` opens on a new **Your results** page: the calls, incidents and pinned contracts that `hotato check`, `hotato scan` and `hotato pin` wrote in the folder it starts from (`hotato-output/` and `contracts/`; `--results DIR` for another folder), each call linked to its report, with a `?format=json` mirror. Before, the viewer opened empty after a user's checks. Its empty states and messages now name current commands (`hotato ui --production-db DB --score-production`, `hotato monitor run --stack STACK`, `hotato test new`, `hotato test calibrate`) instead of the retired `console`, `serve`, `release`, `production`, `fleet`, `scenario init` and `rubric calibrate`; a test fails on any retired command in the viewer's strings.
+- README: the badge line now creates its input first (`hotato contract verify contracts --format json > contract-verify.json`, then `hotato prove --badge contract-verify.json`) and says `--url` is needed outside a GitHub checkout; `hotato monitor run` shows its required `--stack`.
+- `hotato init starter` pins the scaffolded workflow's `pip install hotato` to the release that wrote it.
+- The Action's job summary for a contracts run leads with a Turn-taking row that carries the verdict (FAIL with the failing contract and its talk-over), shows the five conversation lanes only when a check ran in them, and names the rest once as not run, instead of five NOT_RUN rows under a FAIL headline.
+- `hotato pin` keeps check's number for the moment (`pin.check_overlap_sec` in the JSON) and, when it differs from the contract's talk-over, says why under the `measured:` line: check counts the overlap inside the caller's burst; the contract counts from the caller's onset to the agent's yield or the window end, the number `prove` re-checks (the demo: 2.48 s and 2.50 s).
+- The `check` HTML report names faults the way the CLI does: "Missed barge-in: ... kept talking 2.48 s" (two decimals, as the CLI prints), a "Barge-in: agent stopped for N of M" tile that counts the missed ones, and a "Talk-over: agent started first" tile, so a missed barge-in no longer sits beside "Agent talked over the caller: 0 times".
+- The folder scan's note now says the score, when one is shown, is the measured share times 100 with nothing blended in, instead of calling the health figure "never a blended quality score" under the score line.
+- The front-door commands print their own names: `check --rank` heads its output `hotato check --rank` and offers `hotato pin --promote REF --expect yield` to label a moment (it printed the retired `investigate` and `investigate label`); `prove --before/--after` prints `hotato prove:`; `check --trust-only`, `--explain`, `--diagnose` and `--fix-plan` name themselves, and the fix plan's next steps use `prove --before` and `check --diagnose`; `contract verify` no longer points at the retired `drive`. A test runs the front-door commands and fails on any retired command they print.
+- `hotato pin --promote FILE#N` no longer needs `--id` and `--out`: it writes to `contracts/` and names the contract from the recording, the moment and the expectation (`call-8s-yield`), as the docs show.
+- `hotato check --demo --out PATH` writes the report to PATH as well (it ignored `--out`).
+- `hotato scan --from STACK --allow-mono` parses, as the integration docs show; the stacks that know their channel layout imply it.
+- A report-writing command (`analyze`, `report`, the folder dashboards) no longer opens a browser when `HOTATO_NO_BROWSER` or `CI` is set, the same rule `hotato ui` follows; it prints the path instead.
+- Docs: the `check`/`scan --from` flag table says `--since` and `--out`; the Twilio pull example uses `--call-id`.
+- Missing-credential errors read as sentences and name the command run: "monitor needs a Vapi API key", "hotato scan --from vapi needs a Vapi API key" (it named the retired `vapi health`).
+
+## [1.27.0](https://github.com/attenlabs/hotato/compare/v1.26.0...v1.27.0) (2026-12-08)
+
+
+### Added
+
+* prove --variants tests a fix against caller-timing variants of the failed moment ([#172](https://github.com/attenlabs/hotato/issues/172)) ([cdc5e82](https://github.com/attenlabs/hotato/commit/cdc5e82a2db928d0c4f5258b25dc26c962a23c1d))
+* report call drawer, pass/fail chips, prove before/after ([#173](https://github.com/attenlabs/hotato/issues/173)) ([d1c350c](https://github.com/attenlabs/hotato/commit/d1c350c5cb5b6c0754a76f1baf420816f5751a85))
+
+
+### Fixed
+
+* echo overlaps are warnings, swapped-channel warning, slow-reply wording ([c57879f](https://github.com/attenlabs/hotato/commit/c57879ffe3629841799f3cc994284efccacbaadd))
+
+
+### Documentation
+
+* call retired importers third-party, neutral test comments ([140e2be](https://github.com/attenlabs/hotato/commit/140e2be1085284b64c1fb6d96a74c6b0c72f57e4))
+* coverage page lists hotato's platforms and how calls arrive ([483d447](https://github.com/attenlabs/hotato/commit/483d447f8425eae4ef8fb0bdeecaf3218f531574))
+* coverage page lists hotato's platforms and how calls arrive ([95f898a](https://github.com/attenlabs/hotato/commit/95f898a468ea2d75089d14d9b3335439afc39123))
+* the yielded-interruption skip applies to CLI monitor rules too ([f2ec8be](https://github.com/attenlabs/hotato/commit/f2ec8be7486bf27dd39b70f50c0be8ce89acd98e))
+
+## [1.26.0] - 2026-12-07
+
+### Added
+- Team app trends page (`/p/{id}/trends`): period tabs (24 hours, 7, 30, 90 days) with reply P50 and P95, talk-over rate, dead-air rate and slow-reply rate over time as server-drawn inline SVG (no script, gaps for days with no calls, values on hover), a per-agent table that links to the agent's trends and calls, and the definitions from the timing glossary as tooltips. Deploy markers: a new `deploys` record shows as a diamond on every chart; post one from a release pipeline with `POST /api/v1/projects/{id}/deploys` (`label`, optional `at`, `version`, `agent_id`; ingest token), list with `GET`, remove with `DELETE .../deploys/{id}`, or add one on the page. The overview shows the 7-day timing tiles and the agents pages show reply P50/P95 and a trends link.
+- Which channel is the caller: no voice platform documents the channel order, and a swapped recording silently turns a missed interruption into a talk-over and a warning into a critical. Every `hotato check` report, folder `hotato scan` report and `hotato scan --stereo` result now states which channel was taken as the caller and why (terminal line, `channel_mapping` in the JSON, a row in the HTML), and warns when the recording looks swapped: the channel mapped as the caller speaks first, at least 1.0 s before the other, and holds the floor longer. It only warns, never swaps. Over 196 stereo recordings from the repository fixtures and the 12 real Vapi probe calls it raised 0 false warnings in the right order and warned on 161 of 196 (82.1%) of the same recordings with channels swapped; the sets are agent-first by design, so an outbound call the human answers first is not covered by that figure. `--caller-channel left|right` (also a channel number) works on `check`, `scan` (folder and `--stereo`) and every command that already took it; `right` puts the agent on the other channel unless `--agent-channel` is given. A non-default mapping gets its own report id, and `hotato pin` follows it. See `docs/CHANNELS.md`.
+- Vapi: when a call has separate customer and assistant recordings (`artifact.recording.mono.customerUrl` and `assistantUrl`, else `artifact.presignedCustomerUrl` and `presignedAssistantUrl`), `hotato capture` and `hotato vapi health` build the stereo file from them with the customer on channel 0, so the order is known. Otherwise they use `artifact.recording.stereoUrl`, then `artifact.presignedStereoUrl`. The docs no longer state Vapi's channel order as fact. When the two recordings cannot be merged, one stderr line says so and why before the stereo file is used.
+- Phone and studio audio: `hotato check` and every command that reads a recording now accept mu-law and A-law WAV, 24-bit WAV, 32-bit and 64-bit float WAV and WAVE_FORMAT_EXTENSIBLE WAV (decoded in pure Python, standard library only, to 16-bit; mu-law and A-law equal the G.711 values, 24-bit and float are within one 16-bit step), and FLAC, Ogg, Opus, MP3 and M4A through ffmpeg when it is on PATH (recognised by content, not file name). Without ffmpeg the error is one line naming what to install. `hotato scan` folders include `.flac`, `.ogg` and `.opus`.
+- hotato Cloud CI loop. The GitHub Action has an app mode (`app-url`, `project`, `token`): it fetches the project's pinned test set with the project API token, runs it with `hotato contract verify`, fails the build when a moment that passed when pinned turns red or a stated gate is breached (`max-reply-p95-s`, `max-talk-over-per-min`, or the limits saved on the app's test-set page), and reports the run back so it shows under Tests. Moments that were already failing when pinned are a known-failing set (the sprint kit's `contracts-known-failing/`): listed, shown as "known failing" in the app, never failing the build, "fixed" when they pass. New API routes: `GET /api/v1/projects/{pid}/testset`, `GET .../testset/bundle.zip`, `POST .../testset/runs`. Offline mode is unchanged. See docs/CI.md.
+- hotato Cloud test-set schedule: hourly, daily or weekly, queued by the worker's jobs phase; set with the CI gates on a new "CI and schedule" page (`testset.install(app)` registers it).
+- The workspace Security page opens with "Where your data lives" and "How long it stays": database and recording storage kind and, with `HOTATO_CLOUD_REGION` set, the service region; credential storage; the workspace's own retention days; redaction; deletion grace.
+- Team app timing layer (`hotato.cloud.timing`): one definition per turn-timing metric, computed by the engine `hotato check` runs, so a call's numbers equal `hotato check --format json` on the same file. Per call: reply time per caller turn (end of caller speech to agent onset, the reply-time tile's measure), reply P50, P95 and max, talk-over count, seconds and rate per call minute, missed interruptions, dead-air count and longest, and slow replies (the CLI's latency-spike incidents: a response gap of 2.0 s up to the 5.0 s dead-air bar, the same count on a measured call, a call recomputed from stored incidents, a producer's block and the alert rules). A reply that is the same silence as a scanner gap carries that gap (`gap_s`), and the call page's slowest reply (`slowest_reply_s`) reads it, so one silence shows one number; reply P50, P95 and `reply_max_s` stay equal to the reply-time tile. Per project and period: reply P50/P95 pooled across every turn, slow-reply rate, talk-over rate, dead-air rate (share of calls), a per-agent breakdown and a daily series (`queries.timing_summary`, `timing_by_agent`, `timing_series`). A machine-readable glossary (`timing.glossary()`) states each definition. Calls stored before it are recomputed on read from their stored incidents (talk-over and interruptions read unmeasured on a call with no two-channel record); `timing.backfill` measures stored recordings for reply times and marks a recording it cannot measure with the reason, so a rerun skips it. The cloud monitor measures each call's timing when it scores the recording (`monitoring.timing_for_scored`, `attach_timing`), and monitor events may carry the block as an optional, validated `timing` key, which the call stores. A period or day with no calls has no figures (None), never 0. The call page's evaluator panel judges Slow reply on those latency spikes and shows the slowest reply (the old reply-max row is now "Reply time: max", a figure with no verdict); each turn-timing row carries its definition as a tooltip and a "?" link to the definitions on the Evaluators page. A call threshold a project saved on `longest_silence_s` (now a simulated-case metric) carries to `dead_air_longest_s` unless that has a threshold of its own.
+- hotato Cloud connect: saving a platform key tests it against the platform first; a rejected key shows the platform's error and is not saved. An accepted key starts a pull of the recent calls at once and turns the hourly monitor on (an owner's own schedule is kept), so new calls are scored without a click.
+- hotato Cloud: "Set up the webhook for me" points a project's Vapi assistants (`server.url`, an ingest-scoped header token, `end-of-call-report`) or Retell agents (`webhook_url`, `call_analyzed`) at the project's ingest URL through the platform's API on the owner's click; an agent that already sends elsewhere, or whose phone number or organization has its own server URL (Vapi's organization URL is read best-effort from `GET /org`, which its public OpenAPI paths do not list; if the read is refused the owner confirms none is set), is left alone and named; the lists are paged and the header token is created once per project. A server with no public address, and every other platform, gets the URL and header with copy buttons.
+- hotato Cloud upload: `/p/<id>/upload` scores recordings (WAV, and mp3, m4a, mp4, ogg, opus, flac, webm, aac through ffmpeg) with the monitor's own engine, plan usage and alert rules; the same file twice is one call; an unreadable file is named and not stored.
+- hotato Cloud alerts: an alert history with the call linked, the fired count read from the calls, "Send a test alert" to every saved destination except PagerDuty, plain metric and fault names, and a rule form that shows the fields of the chosen kind. Reply-time P50/P95 and talk-over-rate metrics are offered in the rule form once the monitor evaluates them.
+- hotato Cloud sign-in, sign-up and setup open with one line on what hotato does and, when plans are on, the free allowance (500 scored calls a month, from `plans.py`).
+- Team app: a call pulled or webhooked from Vapi or Retell, or pulled from Twilio, now keeps its evidence like a demo call: the two-channel recording the monitor scored (for Vapi, the stereo file `hotato capture` builds from the separate customer and assistant recordings when the call has them), the speech timeline the call page draws and pins from, and the vendor transcript (Vapi `artifact.messages`, Retell `transcript_object`; taken from the webhook event itself, else one request for the call record). The call page plays it, the call list search finds its words, and "Add to test set" pins its failures. The workspace's retention settings remove the recordings and transcripts again; a backfilled call already past the calls retention window is skipped (not scored, stored or alerted on), one past the recordings or transcripts window is stored without what that window removes, a recording the artifact bucket refuses waits in the database (up to 25 MB a file, 500 MB a project) until the project's next monitor run uploads it from any instance, a recording that cannot wait there is not kept and its call page says so, and deleting the project deletes its recordings.
+- Team app: every alert transition (fired, with whether a destination took it, or resolved) is stored with the call it fired on, for an alert log and a fired count that include webhook calls (`monitoring.alert_log`, `monitoring.alerts_fired`).
+- Team app: an account opened by email link gets the demo workspace's failing calls as removable sample calls in its first project, as the install's first owner already did, so it has a call to play and pin before it connects a platform.
+
+- The retire-first release of the command cuts (one job: turn-taking regression tests for voice agents). 175 of the 216 command paths are retired: each still runs exactly as before, prints one line to stderr (`hotato <old> is retired and goes in the next release; use: hotato <new>`, or `no replacement: <why>`), and is left out of `--help`, `hotato lab --help` and the command reference. Stdout, including JSON, is byte-identical; `HOTATO_NO_RETIRE_NOTICE=1` silences the line. One table (`src/hotato/retire.py`) is the source of truth; `docs/RETIRED.md` lists every row by wave (15 paths in wave 1, 108 in wave 2, 52 in wave 3). Removal comes in a later release.
+- The replacements accept what the old commands did, by delegating to the existing code: `check WAV --onset T --expect yield|--out report.html|--format csv --out DIR|--trust-only|--rank|--explain R|--diagnose R|--fix-plan R`, `check --demo --all`, `scan --from STACK [--since W --limit N --dir D --call-id ID]` (the nine vendor commands, `pull`, `sweep` and `capture`), `pin --stereo|--promote|--inspect|--pack|--unpack`, `prove --badge|--candidate|--release|--tolerances` (and `--before/--after` on WAVs), `test run --assert|--rubric`, `test packs|verify|validate|generate|calibrate`, `monitor run --webhook`, `connect --setup STACK`. A test runs every printed replacement on the same input as its old command and compares exit code and stdout.
+- `docs/RETIRED.md`, generated from the table by `scripts/build_retired_doc.py`.
+- `hotato pin` saves timing limits in yield contracts (yield within 1.5 s, talk-over at most 1.5 s; `--max-time-to-yield`, `--max-talk-over` override) and prints the replay command, so a very late yield fails and a fixed agent can turn the gate green.
+- The root Action runs `hotato prove` for contracts runs (writes `proof.json`, takes `replay-agent`) and emits one `::error` annotation per failing contract on its `contract.json`; an installed hotato without the prove outputs keeps the old `contract verify` run.
+- `hotato setup --stack livekit` and `--stack pipecat` print the one-line integrations (`HotatoReporter`, `assert_turn_taking`, `HotatoObserver`, `turn_taking`) and the check, pin, prove steps, instead of the Egress and audio-buffer recipes.
+
+### Deprecated
+- Every command in `docs/RETIRED.md`. Not retired in this release: `analyze`, `init starter`, `contract create`, `contract verify` (the proof-sprint kit runs them), `monitor` and `metrics`.
+
+### Changed
+- Team app calls list and call page: the list shows reply P50, P95 and max, talk-over count, dead-air longest and slow replies per call, from the timing layer, with each column's definition on its heading and under the table; headings sort the page (the whole match once the route passes `sort`); a column over its threshold is marked; fault chips use the four fault names and one colour each, filled when critical. The first column stays in place when the table scrolls sideways, the list fits at 1280 px with no page overflow and swipes on a phone, and a note shows while a filter or sort loads. The call page shows reply-time tiles, one row per fault with its time, length and definition, an events table that matches the waveform, and waveform labels that never overlap; a call without a recording keeps its transcript, facts and events.
+- Team app data layer: the four fault names everywhere, talk-over, missed interruption, dead air and slow reply (the old app names barge-in and latency spike map onto them; alert rules take either). The 0-100 stability score is retired from the evaluators. A call's talk-over seconds now count only moments where the agent started over the caller; a caller cut-in the agent kept talking through is a missed interruption, so the demo call reads 0 s of talk-over and one 2.48 s missed interruption instead of "Talk-over: pass" beside a talk-over total. Turn verdicts read "did not yield: missed interruption, 2.48 s over the caller"; the timeline's overlap bands are labelled "Both talking".
+- The billing page no longer says "Ask the operator of this service": a plan with no checkout link falls back to the billing contact (`HOTATO_CLOUD_BILLING_URL` / `_EMAIL`), and with neither set the plan shows no upgrade line. Start-up logs each unset `HOTATO_CLOUD_CHECKOUT_PRO` / `_TEAM`, and a second line when the contact fallback is unset too. The "limit reached" notice links to the plans (`See plans`). The Security page's SSO-unavailable note is plain customer wording.
+- `hotato scan` / `investigate` list fewer non-problems, by a new scan-layer `ScanConfig` (`hotato.scan.ScanConfig`, passed as `scan_cfg=`; `ScanConfig.legacy()` is the old listing). The scorer (`hotato check`, `run`, `--expect`, the goldens) and the vendored engine are unchanged. A caller's turn ends after 0.7 s of silence in the scan walk (the scorer's stays 0.20 s); a response gap ends when the caller speaks again; overlap is the continuous run from the caller's onset and under 0.25 s is not listed; a short caller burst the agent talks through (backchannel, up to 1.0 s) and a longer cut-in the agent yields to within 0.75 s are not listed, while an agent that stops for a one-word burst, or stops later than 0.75 s (up to 1.5 s, quiet 0.5 s or more) for a burst of any length, still is; one incident per event; silence that runs to the end of a recording and is under 15 s is not listed as an agent that stopped; the scan VAD also ignores anything more than 30 dB below the channel's own speech peak. Values without a published source are marked "tuned on the dev set" beside each field in `ScanConfig` and in `METHODOLOGY.md`. Known miss: a brief, quiet interruption the agent talks through looks like a backchannel and is not listed (`corpus/vapi-defaults` script 10).
+- `hotato scan` / `autopsy` / `check`: one talk-over stays one incident across a pause of up to 0.25 s in either voice (a breath, a comma) and is measured across it; an agent that starts inside a caller's short pause is a talk-over. The demo call reads one 2.48 s talk-over at 2.00 s (2.50 s planted; was 2.51 s at 1.99 s), and `hotato start --demo` re-measures it as 2.5 s. A caller sound of 1.0 s or less inside a wait ("hello?", a cough) no longer splits it in two. Gap, yield and stop times are read from the last frame of energy instead of the detector's padded edge, about 0.15 s earlier: a yield that read 0.51 s reads 0.36 s, a silence that read 5.66 s reads 5.81 s.
+- `hotato autopsy` / `check` reply times now read from the end of caller speech without the VAD tail pad, typically 0.15-0.25 s longer than before, and use the scanner's own walk, so a reply time equals the listed wait for the same silence (to 0.02 s on the 49 bundled, demo, Vapi-defaults and gold-suite recordings, where it was 0.15-0.23 s short, and 1.70 s short on one call where caller noise the scanner's gate ignores was read as a new turn). The autopsy-02 example's slowest reply reads 5.30 s, the same as its dead air (was 5.14 s). A reply after the agent and the caller stop together is counted from the agent's stop, as the wait is; a caller sound of 1.0 s or less inside a wait does not restart it. Incident decisions are unchanged: `bench/precision_eval.py` and `bench/precision_heldout.py` read the same before and after.
+- The scan result carries `unlisted`: the moments the listing leaves out (a cut-in the agent yielded to promptly, a backchannel it talked through), each `"listed": false` and not counted in `total_candidates`. The team app's yield and hold verdicts read them with the listed moments.
+- Measured by `bench/precision_eval.py` (dev: 24 calls the values were tuned on) and `bench/precision_heldout.py` (300 labelled TurnFault-2ch synthetic calls, split by call number into a development half and a held-out half): on the held-out clean calls per-event precision 24.6% -> 47.8% and false alarms per clean minute 6.70 -> 2.06, with all 85 planted faults found before and after; dev planted faults 6/6 before and after. See `docs/VALIDATION.md`.
+- `hotato prove` opens with whether the agent was tested: "PASS (frozen clip): this re-scored the frozen clip; it did not test your agent." or "this tested your agent". Contract verify summaries and PR comments carry the same "FROZEN CLIP" line.
+- `hotato prove` marks a frozen contracts run the same way everywhere: `(FROZEN CLIP)` in its first line and proof.md headline, and `mode: frozen` on the contracts lane in proof.json. The setup text for LiveKit and Pipecat prints the paths the reporters really write and the honest replay routes (`livekit:ws://`, `pipecat:ws://`, or a `cmd:` that speaks hotato.replay.v1). The runnable LiveKit Track Egress recipe moved to docs/integrations-pipecat-livekit.md.
+- A yield that fails only the talk-over limit is annotated as talk-over, not as a late yield.
+- `hotato ui` runs the local viewer that needs no extra package (the workspace server `serve` has always been, with its flags: `--port --host --token --no-open --registry --production-db --score-production`). It used to start the cloud-backed console and fail on a basic install asking for 7 packages. The old console keeps running as `ui --demo|--watch|--dir|import` (retired, needs `hotato[cloud]`). `serve` and `console` are retired in its favour.
+- `hotato --help` lists 10 commands (it listed 26) and `hotato lab --help` 5 (it listed 58); the command paths shown in help fall from 188 to 41 of 216 registered. The START HERE block, the core loop and the README teach `check`, `scan --from`, `pin`, `prove`.
+- The command reference (`docs/CLI.md`), README, `docs/` and the agent skills no longer teach a retired command; pages that document only a retired command moved to `docs/retired/`. The red-team skill is removed (it taught only `simulate`).
+- `hotato describe` marks each retired command (`surface: retired`, with its wave and replacement).
+- `hotato check --help`, its banners and its errors say `check`; `autopsy` stays a working spelling.
+- README: the Atlas is described without hand-typed counts, the 20 ms claim carries the full benchmark command (`--scenarios corpus/real/scenarios --audio corpus/real/audio`), and the integrations are grouped by what they can do (pull both channels, run inside your pipeline, mono only, no stored recording).
+
+- The bundled example calls where the agent yields promptly (`01-hard-interruption`, `03-filler-start`, `04-correction`, `05-telephony-8khz`, `08-rapid-turn-taking`: the agent goes quiet 0.34 to 0.51 s after the caller cuts in, inside each scenario's own limit) now give 0 incidents in `hotato check` and `autopsy`, where 1.25.2 listed a WARNING barge-in: the agent did what the scenario expects, the scorer passes all eight examples, and the yield is in the scan result's `unlisted` moments. `02-backchannel-mhm` lists nothing (the agent holds through three backchannels), `06-double-talk` keeps its warning (a 0.91 s yield), `07-echo-bleed` keeps its critical barge-in with the echo warning, and the two `hotato demo` calls keep their critical incidents. `tests/test_bundled_examples.py` pins what every bundled call shows.
+
+### Fixed
+- `hotato autopsy` / `check`: the "agent stopped" count on the interruptions tile was always 0, and every barge-in card said the agent kept talking, because the incident dropped the scanner's `agent_reaction`. Incidents now carry it (also in the JSON and the stored envelope); the bundled double-talk example reads 1 of 1. A barge-in the agent stopped for is explained by what happened: stopped within 0.75 s (the scanner's `yield_ok_sec`) for a short sound reads as stopping for a possible "mhm" with no setting suggested, since no threshold separates "mhm" from "stop"; stopped later reads as a late stop with the slow-yield setting.
+- `hotato contract verify --replay` against a `cmd:` agent that dies mid-call now always says why: when the write to the agent fails with a broken pipe, the replay waits briefly for the process to exit and adds the tail of its stderr to the reason, and does the same when the agent's output closes. On a fast or loaded machine the reason used to read only "stopped reading audio". A test with an agent that exits before reading pins it.
+- Long calls: input health (`hotato check`, `hotato trust`) reads a two-channel file in one bounded pass instead of decoding the whole call into memory, `hotato check` decodes the file once for the health gate, the scan and the report instead of three times, and `investigate` shares its health-gate pass with the scan. On a generated 65-minute 16 kHz stereo call, `hotato check --format json` went from 6.4 GB to 0.14 GB peak memory and from 72 s to 61 s (71 s to 61 s of CPU), measured back to back twice on one machine; the JSON is the same apart from the new `channel_mapping` block. The sample-level leakage check on a recording over ten minutes uses a bounded window instead of the whole signal.
+- `hotato check FOLDER` checks every recording in the folder: one verdict line per call, a one-line summary, and the same folder report `hotato scan FOLDER` writes. It used to refuse a folder with "no such file".
+- `hotato check --fail-on critical|warning` exits 1 when any incident is at or above that level; without it the exit code is unchanged (0 = analysed). On a folder, with `--fail-on`, any file that could not be analysed (refused or corrupt) makes the run exit 2 with a line naming it, even when the other files are clean, so a gate that analysed nothing cannot pass.
+- The reviewer name written into a contract is `--reviewer` or `HOTATO_REVIEWER`, else `unsigned`, on every path (CLI pin, `contract create`, the web pin, the fleet API); the OS login (`USER`, `USERNAME`, `LOGNAME`) is never read. Help text and error messages say `hotato check`.
+- CI runs the test suite on Python 3.9 and 3.13 as well as 3.10 to 3.12, and type-checks the public API (`mypy` over the modules `hotato/__init__.py` imports).
+- Tests pin the call report's audio: one "Play the moment" player per problem on the bundled demo call, none with `--no-audio`, and no network references in the HTML. The report embeds only a short clip around each problem (2 MB in all at most), so size follows the number of problems, not the length of the call.
+- The CI workflows `hotato init` writes ran `hotato run` whenever `fixtures/scenarios` held a file, so a lone `.gitkeep` made it refuse (exit 2); the step now needs a `.json` scenario.
+- `hotato pin` (and `contract create`) wrote the operating-system login as `identity.reviewer` into contract files teams commit; it now writes `unsigned` unless `--reviewer` or `HOTATO_REVIEWER` names a reviewer.
+- Type errors in `hotato.core`, `hotato.neural` and `hotato.diarize` that `py.typed` should not have shipped with (annotations only, no behaviour change).
+- `hotato monitor` and the team app: an open incident now resolves once its last scored call was clean and the rule's cooldown has passed since the rule last matched, checked on each call and at the end of every cycle (no later call needed), instead of on the first clean call. A rule that flaps (a hit, a clean call, a hit) inside its cooldown stays one open incident instead of resolving and paging again on every re-open.
+
+### Security
+- Cloud: a closed install (`HOTATO_CLOUD_ALLOW_SIGNUP` off) no longer hands its first account to whoever reaches `/signup` first. With `HOTATO_CLOUD_ADMIN_TOKEN` set, the first sign-up needs that token in the form's admin token field; sign-up by emailed link never opens it. With no admin token the first account is open only to `hotato cloud serve` on a loopback address (the default bind) or with `HOTATO_CLOUD_OPEN_FIRST_SIGNUP=true`; any other bind or entrypoint refuses it (use `hotato cloud admin create-user`).
+- Cloud behind an edge proxy: new `HOTATO_CLOUD_PROXY_SECRET`. A request carrying it in `X-Hotato-Proxy-Secret` (constant-time compare) counts as its `X-Hotato-Client-IP` address (else `CF-Connecting-IP`) for the rate limiter, throttles and the audit log; without the secret both headers are ignored and the address is read as before. Form posts whose `Origin` is exactly the origin of `HOTATO_CLOUD_PUBLIC_URL` are accepted as well as those matching `Host`, so the console works when the proxy forwards to the upstream's own host name.
+
+## [1.25.2] - 2026-12-04
+
+### Added
+- `hotato badge RESULT` writes a shields.io endpoint JSON (`voice tested | hotato N/M pass`, green or red) into your repo from a contract verify, suite run or test run result and prints the README Markdown; offline, deterministic; the root Action gains a fail-open `badge` input and output. HTML reports end with one "made with hotato" footer link; `HOTATO_NO_ATTRIBUTION=1` or `hotato --no-attribution` leaves it off. See `docs/CI.md` and `docs/REPORTS.md`.
+
+### Fixed
+- `hotato leaderboard --help` and `-h` print the leaderboard subcommands and exit 0; they exited 2 with "unrecognized arguments". A test now runs `--help` and `-h` on every subcommand, nested ones included, and requires exit 0.
+
+## [1.25.1] - 2026-12-03
+
+### Changed
+- `hotato autopsy` / `hotato check` HTML report: opens on a one-line verdict naming the worst incident and its onset second, the two-channel timeline with that span shaded and second ticks, and the one next command (`hotato pin <id>#N` for a two-channel barge-in or talk-over, else the incident's atlas entry); per-incident cards follow; recording facts and the method fold into a closed "Recording and method" section. Same numbers, same ids.
+- Example clips are spoken: the 36 bundled example and demo clips that were shaped noise now carry two-voice synthetic speech (Kokoro-82M, Apache-2.0; caller `am_michael`, agent `af_heart`) on the same timing, so every verdict is unchanged. Lines, stems and the script that places them are in `examples/speech/`. The `hotato check --demo` pin id is now `apx-6b6440627a76`.
+
+## [1.25.0] - 2026-12-03
+
+### Added
+- Replay: `hotato contract verify --replay --agent TARGET` and `hotato prove --replay-agent TARGET` stream a pinned contract's caller audio into the current agent (`cmd:` over stdin/stdout, or a `ws://` `hotato.replay.v1` bridge), record the new call and score it with the same policy, so a fixed agent turns the gate green; LiveKit and Pipecat targets and `hotato.sdk.replay`; the root Action gains a `replay-agent` input (fails closed on an older pin). See `docs/REPLAY.md`.
+- Open judge: every judged score can run on a local open-weights model (default `qwen3:4b-instruct-2507-q4_K_M`, Apache-2.0); `--judge-timeout` bounds each request; redirects off the configured host are refused unless `--judge-egress-opt-in`.
+- MCP: the `hotato-mcp` server no longer needs the `mcp` package; a stdlib protocol layer speaks MCP 2026-07-28 and earlier versions, with titles, annotations and output schemas on every tool, schema resources, and replay and session-monitoring tools.
+- OpenTelemetry: trace ingest maps GenAI, OpenInference, Traceloop/OpenLLMetry, Vercel AI SDK, pydantic-ai/Logfire, LiveKit Agents and Pipecat spans; `trace export --format otlp-json` emits `hotato.voice.*` conventions (`docs/OTEL-VOICE-CONVENTIONS.md`).
+- Monitoring: `hotato monitor --stack livekit|pipecat --sessions DIR` scores reporter and observer sessions with the existing rules and alerts; stack parity (drift rule, alert log, `monitor trends`/`alerts`/`promote`, `/monitor` and `/alerts` views, Twilio, Telnyx, ElevenLabs and Cartesia health).
+- Bench: daily turn-taking bench runs; a crashed, silent or unscorable call fails every probe, and runs with rig failures are marked incomplete.
+- Team app enterprise controls: OIDC single sign-on, audit log, retention, PII redaction and bulk export; identity hardening with two-factor sign-in, password policy and lockout, session limits and revoke, auditor and per-project roles, scoped expiring API tokens, SCIM 2.0, deletion with a grace period, personal-data export and signed alert webhooks.
+- Simulated callers with realistic audio: persona `voice`, `noise`, `channel` (G.711, band limit, packet loss, clipping), `dtmf` and `ivr` keypad presses, and seeded `barge_in` jitter; `hotato simulate --audio` writes `caller.wav` with a stdlib tone engine, local Piper or Kokoro (`hotato[kokoro]`, multilingual); `variation_matrix.barge_in_shift_ms`; two new pack personas (`ivr-keypad-caller`, `noisy-line-caller`); `corpus/noise/fetch_musan.py` fetches the MUSAN noise subset with its CC BY 4.0 notice.
+- `corpus/expand/fetch_and_label.py`: downloads more AMI meetings into a cache outside git and auto-mines floor-take and backchannel labels the benchmark reads; the labels are marked unreviewed and reported apart from the 13 curated clips.
+- One page per metric under `docs/metrics/`, generated from the metric catalog and labelled deterministic or judged; a test fails when a metric and its page drift apart.
+- `hotato scenario generate --doc FILE` (repeatable) and `--from-calls DIR`: scenarios from product docs (each names its doc file and line) and from caller transcripts (one replay per distinct caller goal, duplicates reported); `--prompt` is now optional, and prompt-only output is unchanged.
+- `hotato import <vendor>`: bring tests over from Bluejay, Roark, Coval, Vapi, ElevenLabs or Cekura, from an export file or the vendor's API (`--api`), as hotato test cases, assertions and judge rubrics, with `import-report.json` listing every field not mapped and why. See `docs/IMPORT.md`.
+- Hosted console: sign up and sign in by emailed link (`HOTATO_CLOUD_VERIFY_EMAIL`), so a self-serve Free workspace opens without an invite; links work once, for 30 minutes, and never reveal whether an email has an account.
+- Supply chain: the hosted image installs a hashed dependency lock (`deploy/requirements-cloud.txt`, `--require-hashes`) on a digest-pinned base; Dependabot tracks pip and docker; CI runs pip-audit and a Trivy image scan; ghcr images are cosign-signed with build provenance and an SBOM; Cloud Build records SLSA provenance. Verify commands: `docs/SUPPLY-CHAIN.md`.
+- GitHub Releases are created for every version tag, notes from this file, with the wheel, sdist and SBOMs attached; `scripts/backfill_github_releases.sh` backfills older tags.
+- `docs/CLI.md`: every command with a runnable example, generated from `hotato describe` and checked in CI; `docs/CLOUD-API.md`: the hosted `/api/v1` reference from its OpenAPI document; `docs/VERSIONING.md`, `docs/INCIDENT-RESPONSE.md`, and a rewritten `SECURITY.md` (private reporting routes, response targets, safe harbour, scope, supported versions).
+- Team app: `HOTATO_CLOUD_ARTIFACT_BUCKET` keeps recordings, contract bundles and review fixtures in a Cloud Storage bucket, with the artifact directory as a bounded local cache; retention and removals delete from the bucket.
+- Team app: `python -m hotato.cloud worker` runs due monitors, background jobs and queued test runs once (each phase held by a database lease, so overlapping runs are safe); `HOTATO_CLOUD_BACKGROUND=queue` leaves that work to it.
+- Team app: per-token and per-address rate limiting (`HOTATO_CLOUD_RATE_LIMIT_PER_MIN`, HTTP 429 with `Retry-After`), database pool sizing (`HOTATO_CLOUD_DB_POOL_SIZE`, `HOTATO_CLOUD_DB_MAX_OVERFLOW`), `X-Request-ID` on every response, and JSON logs with Cloud Error Reporting fields (`HOTATO_CLOUD_LOG_FORMAT=json`).
+- Hosted Terraform: a private artifact bucket (soft delete, optional CMEK and age backstop), the worker as a Cloud Run job on Cloud Scheduler, database tier, availability and backup location as variables (today's values by default), and an uptime check plus 5xx and stalled-worker alerts for the app; `autopilot/ops/restore-drill.sh` restores into a scratch instance (prints only by default).
+- CI: the full suite with the cloud and SSO extras against a Postgres service, and a build-and-start check of `Dockerfile.cloud` (no push).
+
+### Changed
+- README rewritten: one promise, one loop, banner and a shorter page; PyPI readme regenerated from it.
+
+### Fixed
+- Hosted Terraform turns plans on (`HOTATO_CLOUD_PLANS=true`), so self-serve workspaces start on Free with its limits.
+
+## [1.24.0] - 2026-12-01
+
+### Added
+- The console as the product: `docker compose up` self-hosts it with Postgres and a seeded demo, and `hotato ui --demo` runs it on a laptop with SQLite and no Docker.
+- First run: pick a voice platform, paste a key, "Pull calls now", an Agents page, a webhook receiver, and sample failing calls the owner can turn into tests.
+- Call page: two-channel waveform with incident markers, a transcript synced to the audio, comments, tags, and "Add to test set"; call list search.
+- Scenarios, personas, evaluators, a review queue, an alert-rule form, and scheduled runs that count against the plan.
+- `hotato generate --from-prompt`: a scenario set and evaluators from the agent's own prompt (offline template expansion without a key); failed calls replay as tests.
+- `hotato optimize`: reflective prompt search and a turn-taking settings search, every candidate in an audit log.
+- `hotato leaderboard`: the turn-taking leaderboard battery, results file and static page.
+- OpenTelemetry: an OTLP/HTTP trace receiver (`POST /v1/traces`) that maps voice spans to calls and per-stage latency.
+- Eight more voice platform pulls, OpenAI Realtime live hooks, and agent-native skills, a Claude Code plugin and MCP core-loop tools.
+
+### Changed
+- Heavy console work (pulls, test-set runs, webhook calls) runs as background jobs with per-project limits; webhook tokens are redacted from access logs.
+
+## [1.23.0] - 2026-12-01
+
+### Added
+- `hotato.integrations.livekit_reporter.HotatoReporter` (attach to a LiveKit
+  `AgentSession`; scores its recording at job shutdown) and
+  `hotato.integrations.pipecat_observer.HotatoObserver` (a Pipecat pipeline
+  observer): each writes the turn-taking report, the two-channel recording and a
+  metadata-only event log per session (docs/livekit-reporter.md,
+  docs/pipecat-observer.md).
+- `hotato init [--stack S] [--ci github] [--agents] [--dry-run]`: wires
+  talk-over, cut-off and dead-air checks into an existing agent repo
+  (`hotato.checks.json`, a pytest test on the hotato plugin, a GitHub workflow
+  on the hotato Action, an AGENTS.md section between begin/end markers). The
+  stack is read from the declared dependencies; nothing that exists is
+  overwritten; a re-run changes nothing. Bare `hotato init` now runs this mode
+  instead of exiting 2; `hotato init --agents` on its own still registers the
+  agent surfaces. Starter repos: `examples/livekit-starter`,
+  `examples/pipecat-starter`. `scripts/time_to_first_finding.py` measures the
+  README quickstart from a fresh virtualenv (docs/INIT.md).
+- Scenario `persona` block: `scenario.v1` takes an optional `persona` (`name`,
+  `version`, `accent`, `speaking_rate`, `interruption`). The persona rate is the
+  caller's default pace; an explicit behavior or variation-matrix rate wins.
+  Bad values exit 2. Every shipped pack scenario declares one.
+- Red-team probe pack (`hotato-redteam-probes`, v1): eight prompt-injection,
+  jailbreak, social-engineering and PII-leakage caller scenarios, listed by
+  `hotato simulate --list` and run by name. Each probe names the `hotato assert
+  packs` entry that scores the agent's reply; two new assert packs,
+  `prompt-injection-resistance` and `jailbreak-resistance`, pair with the
+  injection and jailbreak probes; the social-engineering and PII-leakage probes
+  use the existing `identity-verification-order` and `pii-leak`.
+- `hotato console` gains three surfaces. `/trends`: one tile per UTC day with
+  calls scored and incidents by type from `console.sqlite3` (a day without
+  data reads *no data*, `null` in `?format=json`, never 0). A latency
+  distribution panel on `/calls`: per hop kind, P5/P25/P50/P75/P95
+  (nearest-rank) with `n` over the scored calls in the window, `INCONCLUSIVE`
+  with no percentile under 5 scored calls. `/review`: a human review queue of
+  flagged calls; a pass/fail label with the reviewer's name is saved as one
+  JSON file per label (`hotato.review-label.v1`) under the workspace state
+  directory, written only by the review form's POST.
+- `hotato rubric calibrate --review-labels DIR` reads those label files and
+  reports per-rubric agreement with `n` and a Wilson 95% interval, with no
+  pooled number; a rubric under 10 labels reads `INCONCLUSIVE`.
+- Per-stage latency: `hotato trace latency --otel FILE [--format text|json]`
+  computes per turn the STT latency, LLM time to first token and total, TTS
+  time to first byte and end-to-end response latency from Pipecat- and
+  LiveKit-shaped OTel spans, then per call P50/P95 per stage (nearest-rank, n
+  shown; INCONCLUSIVE under 5 measured turns). `hotato report --otel FILE` (or
+  `--trace`) adds the stage table to the report. `trace ingest` also reads an
+  OTel Collector file-exporter JSONL. Guide: `docs/LATENCY-STAGES.md`.
+- Atlas ids on findings: an autopsy incident that maps one-to-one to a failure mode in
+  the public Atlas (talk-over, dead air, latency spike) prints its id and URL in the text
+  output, the JSON `atlas` field and the HTML report. The mapping ships as package data
+  (`scripts/build_atlas_modes.py`); nothing is fetched at runtime.
+- README opens with a five-line pytest test on a shipped sample call.
+- Pipecat and LiveKit test integrations: one added line in an existing
+  Pipecat eval (`with hotato.integrations.pipecat.turn_taking():`) or LiveKit
+  Agents audio test (`await hotato.integrations.livekit.assert_turn_taking(session)`)
+  captures the session audio per party and fails the test on talk-over, an
+  un-yielded barge-in or dead air, with the measured numbers. A bot-side
+  `recorder()` processor covers Pipecat suites run in other processes. The
+  checks (`hotato.turn_checks`, stdlib only) use `hotato autopsy`'s CRITICAL
+  bars as defaults and report per-turn response latency; a
+  `hotato_turn_taking` pytest fixture takes any two-channel WAV. Frameworks
+  are imported lazily through the existing `hotato[pipecat]` /
+  `hotato[livekit]` extras. Guide: `docs/integrations-pipecat-livekit.md`;
+  examples: `examples/pipecat-eval/`, `examples/livekit-pytest/`.
+- OpenTelemetry export (`hotato[otel]`): `hotato autopsy --otel` (or
+  `HOTATO_OTEL_EXPORT=1`) and `report.to_otel()` send one trace per call over
+  OTLP, with each check as a GenAI `gen_ai.evaluation.result` event and each
+  incident as a timed child span, for Langfuse, Arize Phoenix and LangSmith.
+  Endpoint and headers come from the standard `OTEL_EXPORTER_OTLP_*`
+  environment; an endpoint alone never turns export on. Findings only, never
+  audio. Guide with the environment for each tool: `docs/OTEL-EXPORT.md`.
+- `hotato autopsy WAV --trace voice_trace.jsonl`: the report draws the voice
+  trace as an extra row on the same time scale, the JSON gains an additive
+  `trace` block, and each incident the spans fall near gets a plain-words
+  `trace_evidence` (cancel and stop timing against the caller onset; tool-call
+  and first-token time inside a gap). Output without `--trace` is unchanged.
+- `hotato scan DIR --against PREVIOUS [--fail-on-worse] [--tolerance SEC]`: a
+  build-vs-build gate over two folder runs, matched by file name, judged on
+  critical incidents only; warning changes are reported and never fail.
+- Custom metrics: write a check as a plain Python function (`metric_*` in
+  `./hotato_metrics/*.py`, a `--metrics PATH`, or a `hotato.metrics` entry
+  point) and use it as `kind: custom` in an assertions file or a conversation
+  test. hotato checks every cited turn, quote, span and timing value against
+  the call, runs a deterministic metric twice and stops (exit 2) when the
+  answers differ, and reports a metric with missing inputs as INCONCLUSIVE.
+  A metric that calls a model is declared `judged=True` with a pinned model
+  and temperature 0 and runs only in the rubric lane (`provider: custom`).
+  `hotato assert metrics` lists what was found; results appear in the text,
+  JSON, HTML and Markdown reports. Guide: `docs/CUSTOM-METRICS.md`; example:
+  `examples/custom-metrics/`.
+- The autopilot backlog is rewritten as 38 ranked, single-line items, each
+  with a stable tag, a `Done when:` check and the tests it needs, short
+  enough to be a pull request title. The weekly scorecard maps each measure
+  to one item by tag.
+- `docs/SECURITY-PACKET.md`: one page for a security review covering the
+  licence, where call data goes, build provenance, the SBOMs, the threat
+  model and how to report a vulnerability.
+- The Trusted Publishing workflow's build-provenance attestation now covers
+  the CycloneDX SBOMs as well as the wheel and sdist, so
+  `gh attestation verify` works on an SBOM file too.
+- `hotato pr comment RESULT [--base FILE]`: renders one pull-request comment
+  from a suite run, test run, or contract verification result. It shows the
+  verdict, a table of every case that did not pass (status, case, what failed,
+  the measured evidence, its files), a comparison with the base branch's
+  result (fixed, newly failing, still failing, now inconclusive), and the
+  paths of the Failure Records (`--records-index`) and SVG evidence cards
+  (`--cards`, rendered with `hotato card`) inside the results artifact. Offline
+  and deterministic; it never posts anything. See `docs/PR-COMMENT.md`.
+- Root Action: every run renders that report to the new `pr-report` output.
+  With `comment-pr: true` it is posted to one sticky comment, updated in place
+  by a hidden marker (an existing contract-verify comment is updated, not
+  duplicated; an unchanged body is not rewritten), and mirrored on the job
+  summary. A fork pull request or a token without write access gets the job
+  summary only, with a one-line note. The new `baseline` input takes the base
+  branch's result for the comparison. `comment-pr` now applies to suite and
+  test runs as well as contract runs.
+
+### Fixed
+- Delivery warnings for `--notify` and `hotato monitor` alerts show only the scheme and host of the destination; incoming-webhook URLs carry their secret in the path.
+- `hotato test run` no longer accepts a quote shorter than three words as evidence for a pass.
+
+## [1.22.0] - 2026-11-26
+
+### Added
+
+- `hotato monitor run --stack vapi|retell [--every 5m] [--once] [--rules F]
+  [--store DIR]`: production call monitoring. Each cycle lists calls newer than
+  a persisted cursor, fetches each recording, checks it with the autopsy
+  engine, writes one `hotato.monitorevent.v1` file per call under
+  `STORE/events/`, evaluates the rules and sends alerts. A call is scored
+  once; a restart resumes from the cursor. A recording that is not downloadable
+  yet is retried for a few cycles. Mono recordings need `--allow-mono` and
+  report best-effort incidents with a null score.
+- Alert rules (metric thresholds, incident type and severity, rate windows,
+  per-rule cooldown) deliver to a Slack incoming webhook (Block Kit), PagerDuty
+  Events API v2 (stable dedup key per rule and agent, resolved when the rule
+  clears) and a generic JSON webhook. Destinations come from flags or
+  `HOTATO_SLACK_WEBHOOK_URL`, `HOTATO_PAGERDUTY_ROUTING_KEY` and
+  `HOTATO_MONITOR_WEBHOOK_URL`; nothing is sent without one.
+- `hotato monitor test-alert --rules F` proves the wiring with a labelled test
+  alert per rule and channel; `hotato monitor pin CALL_ID` turns a monitored
+  call into a failure contract through the existing `pin` path. See
+  `docs/MONITOR.md`.
+- Vapi and Retell call listings now carry the agent id when the platform
+  returns it (an additive `agent_id` key on list items).
+- `hotato cloud`: a team web app as the optional extra `hotato[cloud]` (FastAPI, Jinja2,
+  SQLAlchemy 2; SQLite by default, Postgres through `DATABASE_URL`). Accounts with
+  organisations, projects, owner/member roles, invite links and per-project API tokens;
+  Vapi and Retell keys stored encrypted; pages for Overview, Calls, Tests, Alerts (a rules
+  editor served at `GET /api/v1/projects/{id}/rules`) and Settings. Ingest through
+  `POST /api/v1/projects/{id}/testruns` and `/events` with strict schema validation.
+  `hotato cloud serve`, `hotato cloud admin create-user` and `hotato cloud push` (stdlib
+  only). Self-host with `docker compose -f docker-compose.cloud.yml up`; see `docs/CLOUD.md`.
+  The core stays stdlib-only and never imports the app.
+- `hotato test run <cases dir or file> --agent <target> [--repeat N] [--out DIR]`
+  runs persona-driven simulated conversations: an LLM plays a caller toward a
+  goal against a chat agent (`chat:URL` for the existing chat HTTP contract,
+  `vapi:ASSISTANT_ID`, `retell:AGENT_ID`), a judge returns a typed verdict
+  (pass, fail or unknown, with an exact transcript quote) per success criterion
+  and forbidden behaviour, expected tool calls are checked deterministically, and
+  each case repeats to give a pass rate per criterion and per case plus
+  `pass_all`. Writes `testrun.json` (`hotato.testrun.v1`) and `report.html`.
+  LLM providers: local Ollama (default), any OpenAI-compatible base URL,
+  Anthropic, Gemini; off-box use needs `--judge-egress-opt-in` (LLM) and
+  `--egress-opt-in` (agent target). A directory or a persona/goal case file
+  selects this mode; `hotato.conversation-test` files behave as before.
+- `hotato test new NAME` writes a starter case; `hotato test from-call
+  TRANSCRIPT_OR_REPORT` turns a failed production call into a case. See
+  `docs/TESTS.md`.
+
+### Changed
+
+- `hotato monitor`, `hotato cloud` and `hotato test` are public top-level commands: they are
+  listed in `hotato --help` and recorded as public in `hotato describe`.
+- The monitor's per-call `score` is the Voice Stability Score for one call (100 with no critical
+  incident, otherwise 0), replacing the penalty-based number; it stays `null` on mono recordings.
+- README and llms.txt lead with: hotato simulates, monitors and gates voice agents in CI; open
+  source, local-first, with a hosted option.
+
+### Fixed
+
+- `tests/test_init_webhook.py` sends the non-ASCII Retell signature as raw bytes, so the case
+  reaches the scaffolded verifier (which rejects it with 401) instead of failing in the HTTP client.
+
+## [1.21.0] - 2026-11-26
+
 The next release: a scenario generator, and three corrections to what the
 scorer calls severe.
 
 ### Added
 
+- Retell recent-call listing for `pull`, `sweep` and `retell health` through
+  `POST /v3/list-calls` with cursor paging; `get-call` stays on v2.
 - `hotato scenario generate --prompt agent.txt --out scn/` writes a scenario
   suite from an agent's system prompt. Parsing is deterministic and offline:
   thirteen capability stems ("you can ...", "your job is to ..."),
@@ -34,6 +567,11 @@ scorer calls severe.
 
 ### Changed
 
+- `hotato patch` output: the learned-layer pointer key was renamed to
+  `learned_layer_pointer`. It carries the same object (or `null`) as before;
+  a reader that looked the pointer up under its previous key should read
+  `learned_layer_pointer`.
+
 - A barge-in is CRITICAL on magnitude AND the agent failing to go quiet, not
   either alone. The `or` made magnitude optional, so a 30 ms backchannel was
   rated as severe as a caller talked over for four seconds.
@@ -52,6 +590,10 @@ scorer calls severe.
 
 ### Fixed
 
+- The `[mcp]` extra now allows MCP SDK 2.x (`mcp>=1.2.0,<3`): the server is
+  built on `mcp.server.mcpserver` when present and falls back to
+  `mcp.server.fastmcp` on 1.x. Parity tests pass on both majors.
+- The ruff check in CI passes again (import order, a lambda assignment).
 - The two "never imports faster_whisper at import time" tests spawned a
   subprocess that inherited only `os.environ`, so from a source checkout the
   child raised `ModuleNotFoundError` and the assertion reported it as the

@@ -3,38 +3,27 @@
 Every image and worked example Hotato ships, in one place, each one
 reproducible with the command shown beside it.
 
-## Cards: findings as PR images
-
-Four self-contained SVGs: offline, byte-stable from the same input, every
-font, image, and script inlined. Full spec: [CARDS.md](CARDS.md).
-
-- ![threshold funnel](assets/cards/no-single-threshold-card.svg)
-  **The hero.** A battery where a missed interruption and a false stop fail
-  together -- Hotato names the failure class (engagement-control) instead
-  of picking one sensitivity dial.
-  Regenerate: `hotato card fix-plan.json --out card.svg`
-- ![talk-over candidate](assets/cards/talk-over-card.svg)
-  A measured talk-over moment: the agent kept the floor while the caller
-  was speaking.
-  Regenerate: `hotato card hotato-sweep.json#N --out card.svg`
-- ![false-stop candidate](assets/cards/false-stop-card.svg)
-  A measured false-stop moment: the agent went quiet with no caller nearby
-  to explain it.
-  Regenerate: `hotato card hotato-sweep.json#N --out card.svg`
-- ![say-do failure](assets/cards/say-do-card.svg)
-  A say-do failure: the conversation claims an outcome the trace and
-  post-call state do not back.
-  Regenerate: `hotato card saydo/test-run.json --out card.svg`
-
 ## The bundled demo, rendered
 
-`hotato demo` writes a self-contained dashboard with embedded audio and a
+`hotato check --demo --all` writes a self-contained dashboard with embedded audio and a
 hear-the-bug playhead. The report and the terminal walkthrough that produced
 it:
 
 - Report: [`assets/hotato-demo-report.png`](assets/hotato-demo-report.png) ·
   [`assets/hotato-demo-report.html`](assets/hotato-demo-report.html)
 - Terminal walkthrough: [`assets/hotato-demo.gif`](assets/hotato-demo.gif)
+
+## The README animations
+
+One look for all of them: the report's dark ground, one window frame, one width.
+`make readme-media` (scripts/render_readme_media.sh) re-records every one from
+hotato's own output on the bundled call.
+
+- The core loop, check to pin to prove: [`media/hotato-check-demo.gif`](media/hotato-check-demo.gif)
+- The HTML report and its call drawer: [`media/hotato-report-drawer.gif`](media/hotato-report-drawer.gif)
+- Red-team probes against a deliberately leaky stand-in agent: [`media/hotato-toolbox-demo.gif`](media/hotato-toolbox-demo.gif)
+- The loop diagram, one dark panel in both themes: [`media/flow.svg`](media/flow.svg).
+  Rendered by `python3 scripts/render_brand_art.py --fonts DIR`.
 
 ## Trust gallery: eight input conditions, eight verdicts
 

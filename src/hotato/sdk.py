@@ -1,9 +1,9 @@
 """hotato.sdk: a typed Python facade over the same code paths the CLI runs.
 
 Every function here calls the internal function that backs the corresponding
-``hotato`` command (``core.run_suite``/``run_single``, ``contract.verify_contracts``,
-``investigate.run_investigate``, ``counterexample.compile_counterexample`` /
-``verify_counterexample``, ``transcribe.transcribe_cached``). No subprocess is
+``hotato`` command (``core.run_suite``/``run_single``, ``contract.verify_contracts``
+(also with ``--replay``),
+``investigate.run_investigate``, ``transcribe.transcribe_cached``). No subprocess is
 spawned. The frozen dataclasses returned here mirror the JSON those commands
 already emit with ``--format json``: the field names are the JSON keys, so a
 result parsed from the SDK and a result parsed from the CLI carry the same data
@@ -15,7 +15,7 @@ NOT-SCORABLE or INCONCLUSIVE event passes through with its own reason intact;
 nothing is blended into a single number. Bad input raises a typed exception from
 the shared error contract (``ValueError`` and its subclasses for input,
 ``BackendUnavailable`` for a missing optional extra, ``FileNotFoundError`` /
-``OSError`` for files, ``CounterexampleRefusal`` for a counterexample refusal),
+``OSError`` for files),
 never a bare ``Exception``.
 
 Example:
@@ -37,10 +37,6 @@ from . import contract as _contract
 from . import core as _core
 from . import investigate as _investigate
 from ._engine.vad import BackendUnavailable
-from .counterexample import compile_counterexample as _compile_counterexample
-from .counterexample import verify_counterexample as _verify_counterexample
-from .counterexample.model import DEFAULT_BUDGET as _DEFAULT_BUDGET
-from .counterexample.model import CounterexampleRefusal
 from .errors import HANDLED, ChannelRangeError
 from .transcribe import (
     CachedTranscribeResult,
@@ -64,16 +60,13 @@ __all__ = [
     "Verdict",
     # contracts (hotato contract verify)
     "verify_contracts",
+    # replay (hotato contract verify --replay --agent TARGET)
+    "replay",
     "ContractVerifyResult",
     "ContractResult",
     # investigate (hotato investigate)
     "investigate",
     "InvestigateResult",
-    # counterexamples (hotato counterexample compile / verify)
-    "compile_counterexample",
-    "verify_counterexample",
-    "CounterexampleResult",
-    "CounterexampleVerifyResult",
     # transcription (hotato run --transcribe)
     "transcribe",
     "Transcript",
@@ -86,7 +79,6 @@ __all__ = [
     # error types (all inside the shared HANDLED contract)
     "BackendUnavailable",
     "ChannelRangeError",
-    "CounterexampleRefusal",
     "HANDLED",
 ]
 
@@ -393,6 +385,10 @@ class ContractResult:
     measurement: Mapping[str, Any] = field(default_factory=dict)
     authenticity_reason: Optional[str] = None
     assertions: Optional[Mapping[str, Any]] = None
+    replay: Optional[Mapping[str, Any]] = None
+    """Replay lane only: the replay receipt (target, the new recording's path,
+    the sha256 of each channel, ...) or ``{"target", "error"}`` when the call
+    could not be completed. ``None`` on the frozen lane."""
 
     @classmethod
     def from_json(cls, d: Mapping[str, Any]) -> "ContractResult":
@@ -412,6 +408,7 @@ class ContractResult:
             assertions=(
                 dict(d["assertions"]) if d.get("assertions") is not None else None
             ),
+            replay=dict(d["replay"]) if d.get("replay") is not None else None,
         )
 
 
@@ -435,6 +432,10 @@ class ContractVerifyResult:
     refused: int
     assertions_failed: int
     exit_code: int
+    lane: Optional[str] = None
+    """``"replay"`` on the replay lane; ``None`` on the frozen lane."""
+    replay: Optional[Mapping[str, Any]] = None
+    """Replay lane only: target, target kind, pace, frame length and seed."""
 
     @property
     def passed(self) -> bool:
@@ -455,6 +456,8 @@ class ContractVerifyResult:
             refused=int(d["refused"]),
             assertions_failed=int(d["assertions_failed"]),
             exit_code=int(d["exit_code"]),
+            lane=d.get("lane"),
+            replay=dict(d["replay"]) if d.get("replay") is not None else None,
         )
 
 
@@ -482,6 +485,81 @@ def verify_contracts(
     """
     v = _contract.verify_contracts(
         _as_path(path), transcript_path=_opt_path(transcript_path)
+    )
+    return ContractVerifyResult.from_json(v)
+
+
+def replay(
+    path: PathArg,
+    agent: str,
+    *,
+    out_dir: PathArg = "hotato-replay",
+    seed: Optional[int] = None,
+    pace: str = "lockstep",
+    frame_ms: int = 20,
+    timeout: float = 10.0,
+    allow_remote: bool = False,
+    transcript_path: Optional[PathArg] = None,
+) -> ContractVerifyResult:
+    """Replay each pinned contract's caller audio against the agent under test
+    and score the new call: ``hotato contract verify PATH --replay --agent
+    AGENT``, in-process.
+
+    ``path`` is one ``<id>.hotato`` bundle or a directory of them. ``agent`` is
+    the replay target, exactly as ``--agent`` takes it:
+
+    * ``"cmd:python agent.py --replay"``: a local agent process;
+    * ``"ws://127.0.0.1:8765/replay"``: a ``hotato.replay.v1`` bridge;
+    * ``"livekit:ws://127.0.0.1:7880"``: a LiveKit Agents worker (needs the
+      ``hotato[livekit]`` extra and ``LIVEKIT_API_KEY`` /
+      ``LIVEKIT_API_SECRET``; options ``room=``, ``agent=``, ``agent_name=``);
+    * ``"pipecat:ws://127.0.0.1:8765"``: a Pipecat bot on a WebSocket
+      transport with ``ProtobufFrameSerializer`` (needs ``hotato[pipecat]``;
+      option ``rate=``).
+
+    The keyword arguments are the CLI's replay flags: ``out_dir``
+    (``--replay-out``, where each new two-channel recording is written),
+    ``seed`` (``--replay-seed``, default derived from the contract id),
+    ``pace`` (``--replay-pace``: ``"lockstep"`` or ``"realtime"``; the LiveKit
+    and Pipecat targets always run in real time), ``frame_ms``
+    (``--replay-frame-ms``: 10, 20, 40 or 60), ``timeout``
+    (``--replay-timeout``, seconds per step: connect, agent join, one frame),
+    ``allow_remote`` (``--replay-allow-remote``: required for a non-loopback
+    target, which must then use ``wss://``) and ``transcript_path``
+    (``--transcript``, for embedded assertions).
+
+    Returns the same :class:`ContractVerifyResult` as :func:`verify_contracts`,
+    with ``lane == "replay"`` and each :attr:`ContractResult.replay` holding the
+    replay receipt (the new recording's path, channel hashes, whether the agent
+    audio changed). A call that could not be completed (agent unreachable,
+    agent silent, agent left) is a non-passing, not-scorable contract; it
+    does not raise. A bad target or flag raises ``ValueError``; a stack target
+    whose optional extra is missing raises :class:`BackendUnavailable`. Both
+    are raised before any agent is started or dialled.
+
+    Example:
+        from hotato.sdk import replay
+
+        result = replay("contracts/", "pipecat:ws://127.0.0.1:8765")
+        print(result.passed)
+        for c in result.results:
+            print(c.id, c.passed, c.not_scorable_reason, (c.replay or {}).get("recording"))
+    """
+    from . import replay as _replay
+
+    target = _replay.parse_target(agent, allow_remote=bool(allow_remote))
+    if pace not in _replay.PACES:
+        raise ValueError(f"pace must be one of {_replay.PACES}")
+    if isinstance(frame_ms, bool) or frame_ms not in (10, 20, 40, 60):
+        raise ValueError("frame_ms must be one of (10, 20, 40, 60)")
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0:
+        raise ValueError("timeout must be a positive number of seconds")
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int) or seed < 0):
+        raise ValueError("seed must be a non-negative integer")
+    v = _contract.verify_contracts(
+        _as_path(path), transcript_path=_opt_path(transcript_path),
+        replay={"target": target, "out_dir": _as_path(out_dir), "seed": seed,
+                "frame_ms": frame_ms, "pace": pace, "timeout": float(timeout)},
     )
     return ContractVerifyResult.from_json(v)
 
@@ -598,158 +676,6 @@ def investigate(
         channel_map_confirmed=channel_map_confirmed,
     )
     return InvestigateResult.from_json(result)
-
-
-# ---------------------------------------------------------------------------
-# hotato counterexample compile / verify
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class CounterexampleResult:
-    """A ``hotato counterexample compile`` result, one field per JSON key.
-
-    :attr:`passed` is ``True`` when the reduced repro is one-minimal (exit code
-    0); a budget-exhausted reduction is still a valid repro at exit code 1.
-    """
-
-    kind: str
-    exit_code: int
-    counterexample_id: str
-    target: Mapping[str, Any]
-    minimality: str
-    reduction: Mapping[str, Any]
-    output: str
-    reproduce: str
-    predicate: str
-
-    @property
-    def passed(self) -> bool:
-        return self.exit_code == 0
-
-    @classmethod
-    def from_json(cls, d: Mapping[str, Any]) -> "CounterexampleResult":
-        return cls(
-            kind=d["kind"],
-            exit_code=int(d["exit_code"]),
-            counterexample_id=d["counterexample_id"],
-            target=dict(d["target"]),
-            minimality=d["minimality"],
-            reduction=dict(d["reduction"]),
-            output=d["output"],
-            reproduce=d["reproduce"],
-            predicate=d["predicate"],
-        )
-
-
-@dataclass(frozen=True)
-class CounterexampleVerifyResult:
-    """A ``hotato counterexample verify`` result, one field per JSON key.
-
-    The keys after :attr:`counterexample_id` are populated on the ``verified``
-    status and stay ``None`` on a negative status, with one exception:
-    :attr:`preserved_deletions` is populated on the ``minimality_regressed``
-    status, listing the deletions that kept the failure alive. :attr:`passed`
-    reads :attr:`ok`.
-    """
-
-    kind: str
-    exit_code: int
-    ok: bool
-    status: str
-    counterexample_id: str
-    failure_fingerprint: Optional[str] = None
-    minimality: Optional[str] = None
-    single_unit_checks: Optional[Any] = None
-    source_replays: Optional[int] = None
-    final_replays: Optional[int] = None
-    accepted_steps_replayed: Optional[int] = None
-    evaluator_match: Optional[bool] = None
-    output: Optional[str] = None
-    preserved_deletions: Optional[Tuple[Any, ...]] = None
-
-    @property
-    def passed(self) -> bool:
-        return bool(self.ok) and self.exit_code == 0
-
-    @classmethod
-    def from_json(cls, d: Mapping[str, Any]) -> "CounterexampleVerifyResult":
-        preserved = d.get("preserved_deletions")
-        return cls(
-            kind=d["kind"],
-            exit_code=int(d["exit_code"]),
-            ok=bool(d["ok"]),
-            status=d["status"],
-            counterexample_id=d["counterexample_id"],
-            failure_fingerprint=d.get("failure_fingerprint"),
-            minimality=d.get("minimality"),
-            single_unit_checks=d.get("single_unit_checks"),
-            source_replays=d.get("source_replays"),
-            final_replays=d.get("final_replays"),
-            accepted_steps_replayed=d.get("accepted_steps_replayed"),
-            evaluator_match=d.get("evaluator_match"),
-            output=d.get("output"),
-            preserved_deletions=(
-                tuple(preserved) if preserved is not None else None
-            ),
-        )
-
-
-def compile_counterexample(
-    scenario: PathArg,
-    test: PathArg,
-    *,
-    target: str,
-    out: PathArg,
-    workspace: Optional[PathArg] = None,
-    budget: int = _DEFAULT_BUDGET,
-    seed: Optional[int] = None,
-) -> CounterexampleResult:
-    """Reduce one deterministic failure to a minimal ``.hotato-repro`` bundle.
-
-    ``scenario`` and ``test`` are the input files, ``target`` is the id of the
-    deterministic assertion to preserve, and ``out`` is the output directory to
-    create. ``workspace`` bounds where inputs may resolve. The compiler runs
-    offline with no model, network, or subprocess. A bad target, a non-empty
-    ``out`` directory, or an oversized input raises ``CounterexampleRefusal``,
-    which carries a stable ``.code``.
-
-    Example:
-        from hotato.sdk import compile_counterexample
-
-        result = compile_counterexample(
-            "case.scenario.json", "case.test.json",
-            target="pii-email", out="case.hotato-repro")
-        print(result.minimality, result.output)
-    """
-    result = _compile_counterexample(
-        _as_path(scenario),
-        _as_path(test),
-        target=target,
-        out_dir=_as_path(out),
-        workspace=_opt_path(workspace),
-        budget=budget,
-        seed=seed,
-    )
-    return CounterexampleResult.from_json(result)
-
-
-def verify_counterexample(path: PathArg) -> CounterexampleVerifyResult:
-    """Independently re-verify a ``.hotato-repro`` bundle.
-
-    Re-checks bundle integrity, the exact failure identity, the replays, and
-    minimality. A negative outcome returns with :attr:`CounterexampleVerifyResult.ok`
-    ``False`` and ``exit_code`` 1. Version or evaluator drift, or a tampered
-    bundle, raises ``CounterexampleRefusal``.
-
-    Example:
-        from hotato.sdk import verify_counterexample
-
-        result = verify_counterexample("case.hotato-repro")
-        print(result.status, result.passed)
-    """
-    result = _verify_counterexample(_as_path(path))
-    return CounterexampleVerifyResult.from_json(result)
 
 
 # ---------------------------------------------------------------------------

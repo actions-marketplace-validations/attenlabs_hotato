@@ -5,8 +5,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hotato"
-version = "1.20.0"
-description = "Find what broke in your agent calls. Pin it and CI stays red until you fix it. Local call forensics and regression guards for AI agents: turn timing, and whether the agent did what it said. Nothing leaves your machine."
+version = "2.3.0"
+description = "Voice agent testing for Vapi, Retell, LiveKit and Pipecat: finds where your agent talks over callers, names the setting, keeps CI red until the fix holds."
 readme = "README.pypi.md"
 # Support policy: requires-python is lower-bounded only. There is no upper cap
 # on purpose -- an upper pin (e.g. <3.14) locks installs out of new interpreters
@@ -17,14 +17,16 @@ readme = "README.pypi.md"
 # every future Python. tests/test_python_support_policy.py holds this in lockstep.
 requires-python = ">=3.9"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.md", "LICENSES/*.txt"]
 authors = [{ name = "Attention Labs, Inc." }]
 keywords = [
-    "hotato", "conversation-qa", "voice-ai", "voice-agents", "ai-agents",
-    "voice-agent-testing", "llm-eval", "evals", "regression-testing", "ci",
-    "self-hosted", "offline", "barge-in", "turn-taking", "reliability",
-    "observability", "mcp", "agent-native", "ollama", "livekit", "pipecat",
-    "vapi", "retell", "twilio",
+    "hotato", "voice-ai", "voice-agents", "voice-agent", "voice-agent-testing", "voice-ai-testing", "ai-testing",
+    "ai-agents", "conversational-ai", "agent-testing", "evals", "llm-evaluation",
+    "red-teaming", "simulation", "regression-testing", "ci", "github-actions", "pytest",
+    "offline", "barge-in", "interruption", "talk-over", "turn-taking", "dead-air", "latency",
+    "turn-detection", "endpointing", "call-recording", "reliability",
+    "vapi", "retell", "twilio", "telnyx", "livekit", "pipecat", "elevenlabs",
+    "mcp", "mcp-server", "claude-code", "agent-skills",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -36,6 +38,7 @@ classifiers = [
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",
     "Environment :: Console",
+    "Framework :: Pytest",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
@@ -45,6 +48,10 @@ classifiers = [
     "Topic :: Multimedia :: Sound/Audio :: Analysis",
     "Topic :: Software Development :: Testing",
     "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Communications :: Telephony",
+    "Natural Language :: English",
+    "Typing :: Typed",
 ]
 # The core has ZERO required third-party dependencies: it is stdlib-only so it
 # runs anywhere with `uvx` and adds no supply-chain surface. numpy is used only
@@ -52,21 +59,28 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-# The one-tool MCP server needs the MCP SDK. Kept optional so the CLI stays
-# dependency-free and zero-install.
-mcp = ["mcp>=1.2.0,<2"]
 dev = ["pytest>=7", "jsonschema>=4", "setuptools>=77"]
 
 # Per-stack capture extras. Vapi and Twilio capture use only stdlib (urllib +
-# your API key), so `uvx hotato capture --stack vapi --call-id <id>` needs
-# NOTHING extra -- these two extras are intentionally empty and exist so the
-# documented `uvx 'hotato[vapi]'` / `hotato[twilio]` install still resolves.
+# your API key), so `uvx hotato scan --from vapi --call-id <id>` needs
+# NOTHING extra -- these extras are intentionally empty and exist so the
+# documented `uvx 'hotato[vapi]'` / `hotato[twilio]` / `hotato[retell]`
+# install still resolves.
 # LiveKit and Pipecat LIVE capture run inside your own pipeline and genuinely
 # need their frameworks; those are imported lazily and only on the live path.
 vapi = []
 twilio = []
+retell = []
+# The same extras carry the test integrations (hotato.integrations.livekit /
+# .pipecat): one line in an existing LiveKit pytest test or Pipecat eval
+# captures the session audio per party and asserts the turn-taking checks.
 livekit = ["livekit", "livekit-agents"]
 pipecat = ["pipecat-ai"]
+# OPTIONAL OpenTelemetry export (hotato.integrations.otel, `hotato check
+# --otel`): findings as OTLP spans for Langfuse, Arize Phoenix, LangSmith or
+# any collector. Opt-in per run; timing findings only, never audio. Imported
+# lazily. Licenses: opentelemetry-sdk and the OTLP exporter are Apache-2.0.
+otel = ["opentelemetry-sdk>=1.20", "opentelemetry-exporter-otlp-proto-http>=1.20"]
 # OPTIONAL, NON-REFERENCE neural VAD cross-check (Silero VAD, MIT). Strictly
 # opt-in via `--backend neural`; the zero-dependency energy core stays the
 # reference for every published/golden number and is never affected by this
@@ -87,7 +101,7 @@ neural = ["onnxruntime>=1.16", "numpy>=1.21"]
 # License: cryptography is dual-licensed Apache-2.0 OR BSD-3-Clause.
 sign = ["cryptography>=41"]
 # OPTIONAL, NON-REFERENCE mono-scorability front-end (speaker diarization).
-# Strictly opt-in via `hotato run --mono call.wav --diarize`; the zero-dependency
+# Strictly opt-in (hotato.diarize); the zero-dependency
 # energy core AND the dual-channel path stay the gold reference and are never
 # affected by these extras. Diarization models are GATED (pyannote on Hugging
 # Face / Sortformer on NGC) and need a one-time token + conditions/license
@@ -100,7 +114,7 @@ sign = ["cryptography>=41"]
 # MIT, wespeaker embedding CC-BY-4.0, torch BSD-3-Clause, torchaudio BSD-2-Clause,
 # nemo-toolkit Apache-2.0, Sortformer STREAMING v2 CC-BY-4.0 (v1 offline is
 # CC-BY-NC -> never ship it), pyannoteAI hosted terms (verify before egress).
-diarize = ["pyannote.audio>=4.0", "torch>=2.8", "torchaudio>=2.8", "numpy>=1.21"]  # default (needs system ffmpeg)
+diarize = ['pyannote.audio>=4.0; python_version >= "3.10"', "torch>=2.8", "torchaudio>=2.8", "numpy>=1.21"]  # default (needs system ffmpeg)
 diarize-sortformer = ["nemo-toolkit[asr]>=2.7", "torch>=2.8", "numpy>=1.21"]        # best self-hostable on phone, GPU
 diarize-hosted = ["pyannoteai-sdk>=0.3"]                                            # hosted, egress opt-in
 # OPTIONAL, NON-REFERENCE transcript CONTEXT layer (faster-whisper / CTranslate2).
@@ -113,36 +127,109 @@ diarize-hosted = ["pyannoteai-sdk>=0.3"]                                        
 # Licenses: faster-whisper MIT (code), CTranslate2 MIT (inference runtime),
 # Whisper model weights MIT (OpenAI).
 transcribe = ["faster-whisper>=1.0"]
-# OPTIONAL model-judge (rubric.v1) lane (hotato.rubric). The DEFAULT judge is a
-# LOCAL Ollama daemon reached with only the stdlib (urllib) -- so `hotato rubric
-# run` and the conversation-test rubric lane need NOTHING extra; this extra is
-# intentionally empty and exists so the documented `uvx 'hotato[judge]'` install
-# still resolves and to name the capability. Zero egress on the default path;
+# OPTIONAL model-judge (rubric.v1) lane (hotato.rubric), library only in 2.0.
+# The DEFAULT judge is a LOCAL Ollama daemon reached with only the stdlib
+# (urllib), so it needs NOTHING extra; this extra is intentionally empty and
+# exists so `pip install 'hotato[judge]'` still resolves. Zero egress on the default path;
 # the hosted judge (--judge-egress-opt-in) is also stdlib-only. Optionally
 # signing a cached verdict as a 'judge-record' reuses the [sign] extra's
 # cryptography (Ed25519); absent it, an HMAC 'human-shared' tier (stdlib) or an
 # unsigned verdict is used -- never a hollow signature.
 judge = []
-# Everything a contributor might want to exercise the live capture paths locally.
-all = ["mcp>=1.2.0,<2", "livekit", "livekit-agents", "pipecat-ai", "onnxruntime>=1.16", "numpy>=1.21", "cryptography>=41", "pyannote.audio>=4.0", "torch>=2.8", "torchaudio>=2.8", "faster-whisper>=1.0"]
+# OPTIONAL simulated-caller voices and noise for the scripted caller's `--audio`. The
+# default caller engine ('tone') is stdlib and byte-deterministic; these extras
+# only add engines. [kokoro]: Kokoro-82M multilingual TTS (Apache-2.0 code and
+# weights; weights download on first use, so tests never touch it). Piper needs
+# no extra: it runs as the external `piper` binary with local voice files.
+# [augment]: audiomentations colored-noise backend (MIT) instead of the stdlib
+# mixer. Absent either extra, the flag that needs it exits 2 with the install
+# line; nothing falls back silently to another engine.
+# Python floors (environment markers): Kokoro publishes for 3.10-3.12 only, so on
+# 3.9 and 3.13+ the extra installs without it and `--tts kokoro` exits 2 with the
+# install line; the stdlib 'tone' engine still runs.
+kokoro = ['kokoro>=0.9; python_version >= "3.10" and python_version < "3.13"']
+augment = ["audiomentations>=0.35", "numpy>=1.21"]
+# ---- the parity packages (Dec 2026): one extra per command they register ----
+# Each command a package registers (hotato/commands/, docs/CONTRIBUTING-PACKAGES.md)
+# names its extra; the core above stays standard-library only. Every model these
+# pull runs locally (hotato.llm: Ollama or llama.cpp); none is a paid per-call API.
+# An empty extra means the package needs only the standard library; it exists so
+# `pip install 'hotato[NAME]'` resolves the same way for every command.
+# [sim] simulated callers: Kokoro-82M voices (Apache-2.0), faster-whisper ears (MIT),
+# Pipecat caller pipeline for web calls (BSD-2), audiomentations noise (MIT).
+# Floors: Kokoro 3.10-3.12, Pipecat 3.10+ (on 3.9 only a 2024 Pipecat resolves, too old
+# for the caller pipeline); faster-whisper and audiomentations install on 3.9+.
+sim = ['kokoro>=0.9; python_version >= "3.10" and python_version < "3.13"', "faster-whisper>=1.0",
+       'pipecat-ai; python_version >= "3.10"', "audiomentations>=0.35", "numpy>=1.21"]
+# [redact] PII leakage checks and redaction: Presidio (MIT).
+redact = ["presidio-analyzer>=2.2", "presidio-anonymizer>=2.2"]
+# [monitor] production monitor: pullers, rules, webhook/Slack/email alerts are stdlib.
+monitor = []
+# [ui] the local console (SQLite, one command): the 1.27 team app's web stack.
+# Licenses: FastAPI MIT, Uvicorn BSD-3, Jinja2 BSD-3, SQLAlchemy MIT, argon2-cffi MIT,
+# cryptography Apache-2.0/BSD-3, python-multipart Apache-2.0, httpx BSD-3.
+ui = ["fastapi>=0.110", "uvicorn>=0.29", "jinja2>=3.1", "sqlalchemy>=2.0", "argon2-cffi>=23.1",
+      "cryptography>=41", "python-multipart>=0.0.9", "httpx>=0.27"]
+# [sso] single sign-on for the console: joserfc (BSD-3), dnspython (ISC).
+sso = ["joserfc>=1.0", "dnspython>=2.4"]
+# [cloud] the self-hosted team server: the console on Postgres (psycopg LGPL-3.0, used unmodified).
+cloud = ["fastapi>=0.110", "uvicorn>=0.29", "jinja2>=3.1", "sqlalchemy>=2.0", "argon2-cffi>=23.1",
+         "cryptography>=41", "python-multipart>=0.0.9", "httpx>=0.27", "psycopg[binary]>=3.1"]
+# [scenarios] scenario generation and CSV/JSONL datasets: stdlib + the local LLM seam.
+scenarios = []
+# [load] load tests: aiortc (BSD-3) for the SIP/WebRTC caller; SIPp is an external binary.
+# aiortc needs PyAV 14, which publishes no Python 3.9 wheel, so on 3.9 the extra
+# installs without it (as kokoro and pipecat do); `hotato load` itself drives the
+# WebSocket sidecar and imports neither.
+load = ['aiortc>=1.9; python_version >= "3.10"']
+# [redteam] red-team packs: probe text ships as data; scored by the local judge.
+redteam = []
+# [improve] A/B and the self-improve loop: stdlib.
+improve = []
+# [integrations] platform integrations (ElevenLabs two-channel, HTTP API): stdlib.
+integrations = []
+# `all` = every extra above except `dev` and the two diarization alternatives
+# (`diarize-sortformer`: NeMo on a GPU; `diarize-hosted`: sends audio to a hosted
+# service, so it is never pulled in by a catch-all). tests/test_extras.py keeps it
+# equal to that union, markers included, so a new extra cannot be left out.
+all = [
+    # live capture and test integrations
+    "livekit", "livekit-agents", "pipecat-ai",
+    # otel, neural, sign
+    "opentelemetry-sdk>=1.20", "opentelemetry-exporter-otlp-proto-http>=1.20",
+    "onnxruntime>=1.16", "numpy>=1.21", "cryptography>=41",
+    # diarize, transcribe
+    'pyannote.audio>=4.0; python_version >= "3.10"', "torch>=2.8", "torchaudio>=2.8",
+    "faster-whisper>=1.0",
+    # kokoro, augment, sim
+    'kokoro>=0.9; python_version >= "3.10" and python_version < "3.13"',
+    "audiomentations>=0.35", 'pipecat-ai; python_version >= "3.10"',
+    # redact
+    "presidio-analyzer>=2.2", "presidio-anonymizer>=2.2",
+    # ui, cloud
+    "fastapi>=0.110", "uvicorn>=0.29", "jinja2>=3.1", "sqlalchemy>=2.0", "argon2-cffi>=23.1",
+    "python-multipart>=0.0.9", "httpx>=0.27", "psycopg[binary]>=3.1",
+    # sso
+    "joserfc>=1.0", "dnspython>=2.4",
+    # load
+    'aiortc>=1.9; python_version >= "3.10"',
+]
 
 [project.scripts]
 hotato = "hotato.cli:main"
 hotato-mcp = "hotato.mcp_server:main"
 
-# Pytest integration (the `hotato_score` fixture and the opt-in --hotato-suite
-# session gate). Auto-discovered by pytest when hotato is installed; inert
-# unless the fixture or flag is actually used, and needs nothing beyond pytest
-# itself (the scoring core stays stdlib-only).
 [project.entry-points.pytest11]
 hotato = "hotato.pytest_plugin"
 
 [project.urls]
 Homepage = "https://hotato.dev"
-Documentation = "https://github.com/attenlabs/hotato/tree/main/docs"
-Repository = "https://github.com/attenlabs/hotato"
+Documentation = "https://hotato.dev/docs/"
+"Failure atlas" = "https://hotato.dev/atlas/"
+"llms.txt" = "https://hotato.dev/llms.txt"
+Source = "https://github.com/attenlabs/hotato"
 Changelog = "https://github.com/attenlabs/hotato/blob/main/CHANGELOG.md"
-"Bug Tracker" = "https://github.com/attenlabs/hotato/issues"
+Issues = "https://github.com/attenlabs/hotato/issues"
 "Open engine (upstream)" = "https://github.com/quantumCF/voice-agent-barge-in-tests"
 
 [tool.setuptools.packages.find]
@@ -150,13 +237,15 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 hotato = [
-    # PEP 561 marker: ships the inline type hints (hotato.sdk and the rest of
-    # the package) so a type checker reads the installed wheel as typed.
+    # PEP 561 marker: ships the inline type hints so a type checker reads the
+    # installed wheel as typed.
     "py.typed",
     "data/evidence_language.json",
-    # The starter per-model price table for `hotato observe cost --prices
-    # starter`: a LOCAL estimate input the user edits, never a fetched rate.
+    # The starter per-model price table for `hotato check
+    # --cost-config`: a LOCAL estimate input the user edits, never a fetched rate.
     "data/prices.yaml",
+    # Atlas id snapshot (scripts/build_atlas_modes.py): finding kind -> failure mode.
+    "data/atlas_modes.json",
     # Bundled Silero VAD ONNX weights (MIT) + its attribution notice for the
     # OPTIONAL [neural] extra; loaded directly on onnxruntime (no torch).
     "data/silero_vad.onnx",
@@ -168,24 +257,30 @@ hotato = [
     # alongside so the pack is self-describing in the wheel.
     "data/simulate/pack/*.json",
     "data/simulate/pack/*.md",
+    # The versioned red-team probe pack (hotato.simulate_pack): manifest + each
+    # probe scenario.v1, each naming the assert pack that scores it.
+    "data/simulate/redteam/*.json",
     # The bundled turn-taking gauntlet suite (hotato.gauntlet): the manifest of
-    # standardized stress cases `hotato gauntlet` scores over the packaged
+    # standardized stress cases `hotato prove --gauntlet` scores over the packaged
     # reference audio. The stimuli reuse data/audio/*.wav (already shipped).
     "data/gauntlet/*.json",
     # The curated, deterministic assertion packs (hotato.assert_packs): the
-    # manifest + each assert.v1 pack file merged into a run with
-    # `hotato assert run --pack`.
+    # manifest + each assert.v1 pack file (read by the library).
     "data/assertions/packs/*.json",
+    # The judge rubric packs (hotato.rubric): the manifest + each rubric.v1
+    # pack file (read by the library).
+    "data/rubrics/packs/*.json",
     "data/audio/*.wav",
     "data/demo/failing/scenarios/*.json",
     "data/demo/failing/audio/*.wav",
-    # Act two of `hotato start --demo`: the scripted say-do conversation
+    # Act two of `hotato check --demo`: the scripted say-do conversation
     # (transcript + trace + state + test), content-hashed by its manifest.
     "data/demo/saydo/*.json",
     "data/demo/saydo/*.jsonl",
     "schema/*.json",
-    "templates/webhook/*.tmpl",
-    "templates/webhook/fragments/*.py",
+    # The console and team-server pages (`hotato ui`, `hotato cloud serve`),
+    # loaded by jinja2's PackageLoader from the installed package.
+    "cloud/templates/*.html",
 ]
 
 [tool.pytest.ini_options]
@@ -222,12 +317,11 @@ line-length = 100
 # exclude them from linting rather than annotate each line.
 #
 # src/hotato/_engine is a VENDORED upstream mirror (barge_scoring) that
-# sync_engine.py keeps BYTE-IDENTICAL to its source; tests/test_engine_parity.py
+# scripts/sync_engine.py keeps BYTE-IDENTICAL to its source; tests/test_engine_parity.py
 # hard-fails on any drift. It is not ours to restyle in place -- lint/format
 # changes there would break parity -- so it is excluded entirely. Upstream owns
-# its style; re-sync via `python sync_engine.py`, don't lint it here.
+# its style; re-sync via `python scripts/sync_engine.py`, don't lint it here.
 extend-exclude = [
-    "src/hotato/templates/webhook/fragments",
     "src/hotato/_engine",
 ]
 
@@ -242,6 +336,7 @@ select = ["E", "F", "I", "B"]
 # Currently-tripped codes, DEFERRED to keep the baseline green. Each is a
 # ratchet item: fix the occurrences, then delete the entry so the rule starts
 # gating. None of these is a correctness defect on the current tree.
+
 ignore = [
     "E501", # line-too-long: the tree predates a ruff-format pass; enforcing a hard
             # wrap now would force a whole-codebase reflow. Deferred to a formatting pass.
@@ -260,3 +355,15 @@ ignore = [
             # would inject) `strict=False`, which raises TypeError on 3.9. Disabled
             # until the runtime floor is 3.10.
 ]
+
+[tool.ruff.lint.per-file-ignores]
+# FastAPI's dependency-injection idiom is Depends() in argument defaults.
+"src/hotato/cloud/*.py" = ["B008"]
+
+# The package ships py.typed, so the public API is type-checked in CI. Scope =
+# the modules hotato/__init__.py imports (run_single, run_suite, LIMITS and the
+# neural/diarizer registrations); the rest of the tree is not yet gated.
+[tool.mypy]
+files = ["src/hotato/core.py", "src/hotato/neural.py", "src/hotato/diarize.py"]
+ignore_missing_imports = true
+follow_imports = "silent"

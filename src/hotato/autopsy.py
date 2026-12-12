@@ -1,4 +1,4 @@
-"""``hotato autopsy <recording>``: the zero-config forensics front door.
+"""``hotato check <recording>``: the zero-config forensics front door.
 
 Drop one call recording in; get the incidents out. No scenarios, no labels,
 no flags required: a WAV reads natively, an mp3/m4a converts through ffmpeg
@@ -34,12 +34,12 @@ scanner's ``candidate_plain_english`` sentence rides along unchanged):
   BARGE-IN        the caller took the floor while the agent was talking
                   (scan: ``overlap_while_agent_talking``). CRITICAL when the
                   agent kept talking over the caller for more than the
-                  prompt-yield ceiling (1.0 s, the same bar
+                  prompt-yield ceiling (0.815 s, the same bar
                   ``investigate label`` pins) or never went quiet in the
                   search window.
   TALK-OVER       the agent started a fresh utterance over the caller
                   (scan: ``agent_start_during_caller``). CRITICAL past the
-                  same 1.0 s ceiling.
+                  same 0.815 s ceiling.
   DEAD AIR        a long everything-stopped gap (scan: ``long_response_gap``
                   at >= 5.0 s, ``agent_stop_no_caller``, or a mono silence
                   span >= 5.0 s). CRITICAL at >= 5.0 s.
@@ -48,6 +48,10 @@ scanner's ``candidate_plain_english`` sentence rides along unchanged):
                   or the mono equivalent).
   ECHO SUSPECTED  the caller channel tracks the agent's own audio (scan:
                   ``echo_correlated_activity``); always a WARNING caveat.
+                  A BARGE-IN or TALK-OVER whose onset falls inside a caller
+                  run the echo check flags is the agent hearing itself, so it
+                  is listed as ECHO SUSPECTED too (same rank, measured
+                  overlap kept, ``downgraded_from`` says what it was).
 
 The AUTOPSY ID is content-derived: ``apx-`` + the first 12 hex chars of the
 sha256 of the INPUT file's bytes, so the same recording gets the same id on
@@ -77,16 +81,18 @@ import json
 import os
 import shutil
 import struct
-import subprocess
 import tempfile
 import wave
 from typing import List, Optional, Tuple
 
+from . import channels as _channels
 from ._engine.audio import to_dbfs
 from ._engine.score import ScoreConfig
 from ._engine.vad import energy_vad
+from .atlas_ids import atlas_for_kind
+from .attribution import footer_html as _attribution_footer
 from .errors import open_regular as _open_regular
-from .errors import require_regular_file as _require_regular_file
+from .errors import wav_read as _wav_read
 
 __all__ = [
     "OUT_DIR",
@@ -95,6 +101,8 @@ __all__ = [
     "MONO_SCOPE_NOTE",
     "COST_KIND_KEYS",
     "autopsy_id",
+    "echo_covered",
+    "incidents_from_candidates",
     "load_cost_config",
     "run_autopsy",
     "envelope_dict",
@@ -142,7 +150,6 @@ _KIND_LABELS = {
 }
 COST_KIND_KEYS = tuple(_KIND_LABELS)
 
-_FFMPEG_EXTS = (".mp3", ".m4a")
 
 # Samples decoded per read while hashing / walking the mono file.
 _CHUNK_BYTES = 1 << 20
@@ -150,66 +157,53 @@ _CHUNK_BYTES = 1 << 20
 
 # --- the content-derived id --------------------------------------------------
 
-def autopsy_id(path: str) -> str:
+def autopsy_id(path: str, caller_channel: int = 0) -> str:
     """``apx-`` + the first 12 hex chars of sha256(input file bytes): the same
     recording hashes to the same id on any machine, so an incident ref
-    (``<id>#<rank>``) and the report path are stable across runs."""
+    (``<id>#<rank>``) and the report path are stable across runs. The default
+    mapping (caller on channel 0) hashes the bytes alone, so existing ids are
+    unchanged; a recording read with the caller on another channel is a
+    different measurement and gets its own id."""
     h = hashlib.sha256()
     with _open_regular(path, "rb") as fh:
         for chunk in iter(lambda: fh.read(_CHUNK_BYTES), b""):
             h.update(chunk)
+    if caller_channel != 0:
+        h.update(f"\0caller-channel={caller_channel}".encode("ascii"))
     return "apx-" + h.hexdigest()[:12]
 
 
 # --- input resolve: WAV native, mp3/m4a through ffmpeg -----------------------
+
+def _require_regular_file(path: str) -> None:
+    """Refuse a missing path or a non-regular one (FIFO, device, directory)
+    with one line, before anything opens it."""
+    if os.path.exists(path) and not os.path.isfile(path):
+        raise ValueError(
+            f"{path!r} is not a regular file (found a named pipe/FIFO, "
+            "directory or other special file); hotato can only read a plain "
+            "audio file. Write the recording to a real file first, then pass "
+            "that path.")
+    if not os.path.isfile(path):
+        raise ValueError(
+            f"{path!r}: no such file. No recording yet? The call "
+            "bundled in this install runs with:  hotato check --demo")
+
 
 def _resolve_input(path: str, workdir: str) -> str:
     """Return a local WAV path for ``path``: the file itself for a WAV (or any
     unknown extension, which the WAV reader will refuse with its own honest
     reason), or an ffmpeg conversion into ``workdir`` for mp3/m4a. A missing
     ffmpeg is a clean, one-line actionable refusal, never a traceback."""
-    if not os.path.isfile(path):
-        raise ValueError(
-            f"{path!r}: no such file. No recording yet? The call "
-            "bundled in this install runs with:  hotato autopsy --demo")
-    ext = os.path.splitext(path)[1].lower()
-    if ext not in _FFMPEG_EXTS:
+    _require_regular_file(path)
+    from . import audioin as _audioin
+
+    with open(path, "rb") as fh:  # open-ok: isfile checked above, never a FIFO
+        head = fh.read(16)
+    kind = _audioin.sniff_kind(head, os.path.splitext(path)[1].lower())
+    if kind is None:
         return path
-    if shutil.which("ffmpeg") is None:
-        raise ValueError(
-            f"{path!r} is {ext[1:]} audio and converting it needs ffmpeg on "
-            "PATH: install ffmpeg (apt install ffmpeg / brew install ffmpeg) "
-            "and re-run, or export a PCM WAV yourself and pass that: "
-            f"ffmpeg -i {os.path.basename(path)} call.wav"
-        )
-    converted = os.path.join(workdir, "autopsy-input.wav")
-    # A pathological or truncated container can make ffmpeg spin forever; the
-    # ceiling scales with the file so long recordings still convert, and a
-    # timeout lands in the same refusal shape as a decode failure (exit 2).
-    try:
-        size_mb = os.path.getsize(path) / (1024 * 1024)
-    except OSError:
-        size_mb = 0.0
-    ffmpeg_timeout = min(900.0, max(60.0, size_mb * 10.0))
-    try:
-        proc = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-             "-i", path, "-acodec", "pcm_s16le", converted],
-            capture_output=True, text=True, timeout=ffmpeg_timeout,
-        )
-    except subprocess.TimeoutExpired:
-        raise ValueError(
-            f"ffmpeg did not finish decoding {path!r} within "
-            f"{int(ffmpeg_timeout)}s. Export a PCM WAV and pass that instead."
-        ) from None
-    if proc.returncode != 0 or not os.path.isfile(converted):
-        detail = (proc.stderr or "").strip().splitlines()
-        raise ValueError(
-            f"ffmpeg could not decode {path!r}"
-            + (f" ({detail[-1]})" if detail else "")
-            + ". Export a PCM WAV and pass that instead."
-        )
-    return converted
+    return _audioin.ffmpeg_to_wav(path, kind, workdir, "autopsy-input.wav")
 
 
 def _probe_channels(path: str) -> int:
@@ -218,8 +212,7 @@ def _probe_channels(path: str) -> int:
     non-audio blob all land here with the reason; exit 2 at the CLI)."""
     _require_regular_file(path)
     try:
-        # open-ok: _require_regular_file(path) guards the line above
-        with wave.open(path, "rb") as wf:
+        with _wav_read(path) as wf:
             return wf.getnchannels()
     except (wave.Error, EOFError, struct.error, OSError, RuntimeError) as exc:
         raise ValueError(
@@ -241,8 +234,7 @@ def _mono_frame_rms(
 
     _require_regular_file(path)
     try:
-        # open-ok: _require_regular_file(path) guards the line above
-        wf = wave.open(path, "rb")
+        wf = _wav_read(path)
     except (wave.Error, EOFError, struct.error, RuntimeError) as exc:
         raise ValueError(
             f"{path!r} is not a readable PCM WAV ({exc or type(exc).__name__}). "
@@ -384,15 +376,98 @@ def _mono_findings(
 
 # --- stereo: the existing deterministic scan path, relabeled -----------------
 
+# The overlap kinds an echo run can produce. When the echo detector flags the
+# caller run an overlap sits in, the "caller" is the agent's own leaked audio,
+# so the overlap is not a person talked over and is never scored as one.
+_ECHO_DOWNGRADABLE = ("overlap_while_agent_talking", "agent_start_during_caller")
+_ECHO_SLACK_SEC = 0.05  # one frame either side of the echo run
+
+
+def echo_covered(candidates: List[dict]) -> dict:
+    """``{candidate index: echo lag sec}`` for every overlap candidate whose
+    onset falls inside a caller run the echo detector flagged
+    (``echo_correlated_activity``). The caller channel there carries the
+    agent's own audio, so the overlap is an echo finding, not a barge-in or
+    a talk-over. Indexes, not a filtered list, so every surface keeps the
+    scanner's ranks."""
+    runs = []
+    for c in candidates:
+        if c.get("kind") == "echo_correlated_activity":
+            d = c.get("durations") or {}
+            t0 = float(c["t_sec"])
+            runs.append((t0, t0 + float(d.get("activity_sec") or 0.0),
+                         d.get("lag_sec")))
+    out = {}
+    if not runs:
+        return out
+    for i, c in enumerate(candidates):
+        if c.get("kind") not in _ECHO_DOWNGRADABLE:
+            continue
+        t = float(c["t_sec"])
+        for a, b, lag in runs:
+            if a - _ECHO_SLACK_SEC <= t <= b + _ECHO_SLACK_SEC:
+                out[i] = lag
+                break
+    return out
+
+
+def _echo_downgraded_incident(c: dict, echo_lag_sec) -> dict:
+    """An overlap inside an echo-flagged caller run, reported as what it is:
+    an ECHO SUSPECTED warning. The measured overlap rides along, and
+    ``downgraded_from`` names what the timing walk alone would have called
+    it, so nothing is hidden."""
+    from . import scan as _scan
+
+    d = c.get("durations") or {}
+    overlap = float(d.get("overlap_sec") or 0.0)
+    was_key = ("barge-in" if c["kind"] == "overlap_while_agent_talking"
+               else "talk-over")
+    measurements = {"overlap_sec": overlap, "activity_sec": overlap}
+    if echo_lag_sec is not None:
+        measurements["lag_sec"] = echo_lag_sec
+    return {
+        "t_sec": c["t_sec"],
+        "kind_key": "echo-suspected",
+        "severity": "WARNING",
+        "measurements": measurements,
+        "detail": (f"overlap={overlap:.2f}s  on a caller-channel run the echo "
+                   "check flags as the agent's own audio; not scored as "
+                   f"{_KIND_LABELS[was_key]}"),
+        "plain_english": (
+            "the caller channel here is a lag-shifted copy of the agent's own "
+            f"audio, so this {overlap:.2f} s overlap is the agent hearing "
+            "itself, not a caller it talked over; keeping talking is correct"),
+        "scan_kind": "echo_correlated_activity",
+        "downgraded_from": {
+            "kind_key": was_key,
+            "scan_kind": c["kind"],
+            "detail": _scan.candidate_detail(c),
+        },
+        "agent_reaction": c.get("agent_reaction"),
+    }
+
+
+def incidents_from_candidates(candidates: List[dict]) -> List[dict]:
+    """Every scan candidate as an incident, in the scanner's order, with any
+    overlap the echo check covers downgraded to an echo finding."""
+    cov = echo_covered(candidates)
+    return [_echo_downgraded_incident(c, cov[i]) if i in cov
+            else _incident_from_candidate(c)
+            for i, c in enumerate(candidates)]
+
+
 def _incident_from_candidate(c: dict) -> dict:
     """Map one scan candidate to an autopsy incident: severity + display kind
     from the measured numbers, with the scanner's own detail and plain-English
-    sentence riding along unchanged."""
+    sentence riding along unchanged (a slow reply's sentence says so). One
+    candidate alone cannot see the echo check; :func:`incidents_from_candidates`
+    applies it."""
     from . import scan as _scan
 
     kind = c["kind"]
     d = c.get("durations") or {}
     r = c.get("agent_reaction") or {}
+    plain = None
     if kind == "overlap_while_agent_talking":
         overlap = float(d.get("overlap_sec") or 0.0)
         # BOTH, not either. `or` made magnitude optional: any overlap of any
@@ -413,6 +488,12 @@ def _incident_from_candidate(c: dict) -> dict:
         gap = float(d.get("gap_sec") or 0.0)
         critical = gap >= DEAD_AIR_CRITICAL_SEC
         kind_key = "dead-air" if critical else "latency-spike"
+        if not critical:
+            # A gap under the dead-air bar is a slow reply: say so, so the
+            # label (LATENCY SPIKE) and the sentence under it agree.
+            plain = (f"the caller finished and the agent took {gap:.2f} s to "
+                     f"respond: a slow reply, under the "
+                     f"{DEAD_AIR_CRITICAL_SEC:.1f} s dead-air bar")
     elif kind == "agent_stop_no_caller":
         # An unbounded tail -- silence that runs to the end of the recording
         # with nothing after it on either track -- is not critical on
@@ -430,8 +511,12 @@ def _incident_from_candidate(c: dict) -> dict:
         "severity": "CRITICAL" if critical else "WARNING",
         "measurements": d,
         "detail": _scan.candidate_detail(c),
-        "plain_english": _scan.candidate_plain_english(c),
+        "plain_english": plain or _scan.candidate_plain_english(c),
         "scan_kind": kind,
+        # What the agent did after the moment (did it go quiet within the
+        # search window, and when): the scorecard's "agent stopped" count
+        # and the barge-in title read it from the incident.
+        "agent_reaction": c.get("agent_reaction"),
     }
 
 
@@ -510,21 +595,51 @@ def run_autopsy(
     *,
     cost_config: Optional[dict] = None,
     min_gap_sec: float = 2.0,
+    trace: Optional[dict] = None,
+    embed_audio: bool = True,
+    stack: Optional[str] = None,
+    caller_channel: int = 0,
+    agent_channel: Optional[int] = None,
+    channel_explicit: bool = False,
+    channel_note: Optional[str] = None,
+    platforms: Optional[List[str]] = None,
+    live: Optional[dict] = None,
+    fix_notes: Optional[List[str]] = None,
 ) -> Tuple[dict, str]:
     """Analyze one recording end to end and return ``(result, report_html)``.
 
     Stereo runs the existing deterministic scanner unchanged; mono runs the
     best-effort silence-timing pass; an unreadable input raises ``ValueError``
     with the reason (exit 2 at the CLI). The caller writes the HTML to
-    ``result["report_path"]``."""
+    ``result["report_path"]``.
+
+    ``trace`` is an optional already-validated voice trace
+    (:func:`hotato.autopsy_trace.load_trace`): it adds the additive ``trace``
+    block, a per-incident ``trace_evidence`` string where spans fall near the
+    incident, and a trace row in the report. Without it the output is
+    unchanged.
+
+    ``embed_audio`` puts one short clip per problem into the report (capped
+    at 2 MB in all); ``stack`` names the voice platform so the suggested
+    setting is that platform's own.
+
+    ``platforms`` (vapi, retell, livekit, pipecat) adds a ``fix`` list to
+    every incident: one "change this" entry per platform from
+    :mod:`hotato.fixline`; ``live`` is the agent's live config read with
+    ``check --from``, so an entry says from what value to what value."""
+    from . import autopsy_view as _view
     from . import scan as _scan
     from . import trust as _trust
 
-    if not os.path.isfile(path):
+    _require_regular_file(path)
+    if agent_channel is None:
+        agent_channel = 0 if caller_channel == 1 else 1
+    if caller_channel == agent_channel:
         raise ValueError(
-            f"{path!r}: no such file. No recording yet? The call "
-            "bundled in this install runs with:  hotato autopsy --demo")
-    apx = autopsy_id(path)
+            f"--caller-channel and --agent-channel must be different (both "
+            f"are {caller_channel}); the caller and the agent are on "
+            "separate channels.")
+    apx = autopsy_id(path, caller_channel)
     cfg = ScoreConfig()
     workdir = tempfile.mkdtemp(prefix="hotato-autopsy-")
     try:
@@ -543,19 +658,52 @@ def run_autopsy(
             # giving two answers about one file -- and, because no envelope is
             # written, it is also what stops `hotato pin` minting a contract
             # from a recording that cannot carry one.
-            trust_rep = _trust.trust_report(wav_path, cfg=cfg)
+            # One streaming decode serves all three readers: the health
+            # gate's frame pass is handed to the scan and reused below, so
+            # a long call is decoded once, not three times.
+            shared: dict = {}
+            trust_rep = _trust.trust_report(
+                wav_path, cfg=cfg, caller_channel=caller_channel,
+                agent_channel=agent_channel, frames_out=shared)
             if not trust_rep.get("scorable"):
                 raise ValueError(
                     _trust.not_scorable_message(path, trust_rep))
+            frames = shared.get("frames") or _scan.windowed_frame_rms(
+                wav_path, caller_channel, agent_channel, cfg.frame_ms,
+                cfg.hop_ms)
             scan_result = _scan.scan_recording(
-                wav_path, cfg=cfg, min_gap_sec=min_gap_sec)
+                wav_path, cfg=cfg, min_gap_sec=min_gap_sec,
+                caller_channel=caller_channel, agent_channel=agent_channel,
+                frames=frames)
             duration = scan_result["duration_sec"]
-            incidents = [_incident_from_candidate(c)
-                         for c in scan_result["candidates"]]
-            rms_c, rms_a, _hop, _sr, _dur = _scan.windowed_frame_rms(
-                wav_path, 0, 1, cfg.frame_ms, cfg.hop_ms)
+            incidents = incidents_from_candidates(scan_result["candidates"])
+            rms_c, rms_a, _hop, _sr, _dur = frames
             tracks = [("caller", rms_c), ("agent", rms_a)]
             scope_note = _scan.SCAN_NOTE
+            act_c = energy_vad(rms_c, _hop, cfg.caller_vad).active
+            act_a = energy_vad(rms_a, _hop, cfg.agent_vad).active
+            speech = {"caller": _view.speech_spans(act_c, _hop),
+                      "agent": _view.speech_spans(act_a, _hop)}
+            # Reply times read the scanner's own tracks (its adaptive gate)
+            # and its trimmed run ends, so a reply time and a listed
+            # long_response_gap over the same silence are one number.
+            turns = _view.scan_turn_data(rms_c, rms_a, _hop, cfg)
+            first_c = _trust.first_active_sec(act_c, _hop,
+                                              _trust.SPEECH_MIN_RUN_SEC)
+            first_a = _trust.first_active_sec(act_a, _hop,
+                                              _trust.SPEECH_MIN_RUN_SEC)
+            mapping = _channels.mapping_block(
+                caller_channel, agent_channel, channel_explicit,
+                _channels.swap_check(
+                    first_c if first_c >= 0 else None,
+                    first_a if first_a >= 0 else None,
+                    sum(act_c) * _hop, sum(act_a) * _hop,
+                    _channels.turn_stats(act_c, _hop,
+                                         _trust.SPEECH_MIN_RUN_SEC),
+                    _channels.turn_stats(act_a, _hop,
+                                         _trust.SPEECH_MIN_RUN_SEC),
+                    caller_channel, agent_channel),
+                channel_note)
         else:
             mode = "mono"
             rms, hop, _sr, duration = _mono_frame_rms(
@@ -564,13 +712,41 @@ def run_autopsy(
             incidents = _mono_findings(rms, hop, cfg, min_gap_sec)
             tracks = [("audio", rms)]
             scope_note = MONO_SCOPE_NOTE
+            turns = None
+            speech = None
+            mapping = _channels.mapping_block(None, None, False)
+
+        for rank, inc in enumerate(incidents, 1):
+            inc["rank"] = rank
+            inc["id"] = f"{apx}#{rank}"
+            inc["kind"] = _KIND_LABELS[inc["kind_key"]]
+            atlas = atlas_for_kind(inc["kind_key"])
+            if atlas:
+                inc["atlas"] = atlas
+        if platforms:
+            from . import fixline as _fixline
+
+            _fixline.attach(incidents, list(platforms), live)
+        # The presentation layer over the incidents above: merged problems,
+        # the scorecard, and one clip per problem (read while the decoded
+        # WAV still exists). Detection is untouched.
+        problems = _view.merge_problems(
+            incidents, (turns or {}).get("caller_turns"))
+        scorecard = _view.build_scorecard(problems, turns, mode, min_gap_sec)
+        clips, left_out = {}, 0
+        if embed_audio and problems:
+            import base64
+
+            plan, left_out = _view.plan_clips(problems, duration, channels
+                                              if mode == "stereo" else 1)
+            for c in plan:
+                wav_bytes, _nch = _view.extract_clip(
+                    wav_path, c["start"], c["end"],
+                    channels=(caller_channel, agent_channel))
+                clips[c["number"]] = base64.b64encode(wav_bytes).decode("ascii")
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
-    for rank, inc in enumerate(incidents, 1):
-        inc["rank"] = rank
-        inc["id"] = f"{apx}#{rank}"
-        inc["kind"] = _KIND_LABELS[inc["kind_key"]]
     cost_summary = _apply_costs(incidents, cost_config)
 
     n_crit = sum(1 for i in incidents if i["severity"] == "CRITICAL")
@@ -590,16 +766,39 @@ def run_autopsy(
         "source_path": os.path.abspath(path),
         "duration_sec": duration,
         "channels": channels,
+        "channel_mapping": mapping,
         "mode": mode,
         "note": scope_note,
         "total_incidents": len(incidents),
         "summary": {"critical": n_crit, "warning": n_warn},
         "incidents": incidents,
+        "problems": [{
+            "number": p["number"], "family": p["family"],
+            "severity": p["severity"], "t_sec": p["t_sec"],
+            "end_sec": p["end_sec"], "size_sec": p["size_sec"],
+            "count": p["count"], "kinds": p["kinds"],
+            "incident_ids": p["incident_ids"],
+        } for p in problems],
+        "scorecard": scorecard,
         "cost": cost_summary,
         "report_path": report_path,
         "envelope_path": os.path.join(OUT_DIR, f"autopsy-{apx}.json"),
     }
-    html_str = build_report_html(result, tracks)
+    if platforms:
+        result["fix_context"] = {
+            "platforms": list(platforms),
+            "live": {p: {"target": r.get("target"), "source": r.get("source")}
+                     for p, r in (live or {}).items()},
+            "notes": list(fix_notes or []),
+        }
+    if trace is not None:
+        from . import autopsy_trace as _at
+
+        _at.attach_evidence(incidents, trace)
+        result["trace"] = _at.trace_block(trace)
+    html_str = build_report_html(
+        result, tracks, trace=trace, problems=problems, scorecard=scorecard,
+        clips=clips, left_out=left_out, stack=stack, speech=speech)
     return result, html_str
 
 
@@ -611,9 +810,10 @@ def envelope_dict(result: dict) -> dict:
     kind / scan_kind -- so its bytes are the same whatever flags rendered
     the run: content-addressed and deterministic, the offline store a later
     ``hotato pin <id>`` resolves without re-running the analysis."""
-    env = {k: v for k, v in result.items() if k != "cost"}
+    env = {k: v for k, v in result.items()
+           if k not in ("cost", "fix_context")}
     env["incidents"] = [
-        {k: v for k, v in inc.items() if k != "est_cost"}
+        {k: v for k, v in inc.items() if k not in ("est_cost", "fix")}
         for inc in result["incidents"]
     ]
     return env
@@ -623,18 +823,30 @@ def envelope_dict(result: dict) -> dict:
 
 def render_text(result: dict) -> str:
     lines = [
-        f"hotato autopsy: {result['source']}  "
+        f"hotato check: {result['source']}  "
         f"({result['duration_sec']:.1f}s, {result['channels']} channel"
         f"{'s' if result['channels'] != 1 else ''}, {result['mode']})",
     ]
     if result["mode"] == "mono":
         lines.append(f"  {MONO_SCOPE_NOTE}")
+    mapping = result.get("channel_mapping")
+    if mapping and mapping["caller_channel"] is not None:
+        lines.append(_channels.mapping_line(mapping))
+        swap = mapping.get("swap_check") or {}
+        if swap.get("suspected"):
+            lines.append(f"  WARNING: {swap['reason']}")
     for inc in result["incidents"]:
         lines.append(
             f"  {'[' + inc['severity'] + ']':<10} {inc['kind']:<14} "
             f"t={inc['t_sec']:.2f}s  {inc['detail']}"
         )
         lines.append(f"      {inc['plain_english']}")
+        if inc.get("atlas"):
+            lines.append(f"      atlas: {inc['atlas']['id']}  {inc['atlas']['url']}")
+        if inc.get("trace_evidence"):
+            lines.append(f"      trace: {inc['trace_evidence']}")
+        for fx in inc.get("fix") or []:
+            lines.append(f"      {fx['text']}")
         if result["mode"] == "mono":
             lines.append(
                 f"      confidence {inc['confidence']:.2f} "
@@ -664,6 +876,8 @@ def render_text(result: dict) -> str:
             f"{'s' if cost['priced_incidents'] != 1 else ''}; "
             f"your figures from {cost['source']})"
         )
+    for note in (result.get("fix_context") or {}).get("notes") or []:
+        lines.append(f"  fix: {note}")
     lines.append(f"  report: {result['report_path']}")
     lines.append(
         f"  pin: {result['id']}"
@@ -672,12 +886,35 @@ def render_text(result: dict) -> str:
     return "\n".join(lines)
 
 
+def render_brief(result: dict) -> str:
+    """``check --brief``: one line per incident with the setting to change
+    under it, then the report and the pin id. The channel mapping, the plain
+    sentence and the counts stay in the default output; a mono call and a
+    suspected channel swap still say so."""
+    lines = []
+    if result["mode"] == "mono":
+        lines.append("mono call: findings are indicative only")
+    swap = (result.get("channel_mapping") or {}).get("swap_check") or {}
+    if swap.get("suspected"):
+        lines.append(f"WARNING: {swap['reason']}")
+    for inc in result["incidents"]:
+        lines.append(f"[{inc['severity']}] {inc['kind']}  "
+                     f"t={inc['t_sec']:.2f}s  {inc['detail']}")
+        for fx in inc.get("fix") or []:
+            lines.append(f"  {fx['text'].split('; ', 1)[0]}")
+    if not result["incidents"]:
+        lines.append("0 incidents")
+    lines.append(f"report: {result['report_path']}")
+    lines.append(f"pin: {result['id']}")
+    return "\n".join(lines)
+
+
 def quick_start_text() -> str:
-    """``hotato autopsy`` with no recording: the usage line and the one command
+    """``hotato check`` with no recording: the usage line and the one command
     to try, on the bundled rendered example call."""
     return (
-        "usage: hotato autopsy RECORDING [--cost-config FILE] "
-        "[--format text|json]\n"
+        "usage: hotato check RECORDING [--cost-config FILE] "
+        "[--trace voice_trace.jsonl] [--format text|json]\n"
         "\n"
         "Drop one call recording in; get the incidents out: barge-in, "
         "talk-over,\n"
@@ -687,33 +924,80 @@ def quick_start_text() -> str:
         "convert\n"
         "through ffmpeg. Offline; no audio leaves the machine.\n"
         "\n"
-        "Quick start, no recording needed: hotato autopsy --demo"
+        "Quick start, no recording needed: hotato check --demo"
     )
 
 
 # --- the self-contained HTML report ------------------------------------------
+#
+# Reading order, top to bottom: the verdict (one line naming the worst
+# incident and the second it happened), the two-channel timeline with that
+# moment shaded, the one next command, then one short card per incident. The
+# recording facts, the method and the scope notes sit in a closed <details>
+# at the foot: the same text as before, folded rather than shown first.
 
 _WAVE_W = 624       # plot width, matching report._PW
-_WAVE_GUT = 92      # left gutter, matching report._GUT
-_WAVE_H = 76        # per-track height
+_WAVE_GUT = 64      # left gutter: room for the "caller" / "agent" labels
+_WAVE_H = 64        # per-track height
 _WAVE_BUCKETS = 312
 
 _EXTRA_CSS = """
-.ihead{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-bottom:6px}
+.eyebrow{color:%(muted)s;font-size:13px;margin:0 0 10px;
+ display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.eyebrow .logo{width:18px;height:18px;border-radius:6px;margin:0;
+ box-shadow:0 0 0 3px %(ember_halo)s}
+.eyebrow b{color:%(cream)s;font-weight:650}
+.verdict{display:flex;align-items:flex-start;gap:12px;margin:0 0 6px}
+.verdict .h1{font-size:24px;line-height:1.3}
+.vsub{color:%(muted)s;font-size:14px;margin:0 0 16px}
+.vsub b{color:%(cream)s;font-weight:600}
 .sev{font-weight:800;font-size:12px;letter-spacing:0.05em;color:%(on_accent)s;
- border-radius:7px;padding:3px 10px}
+ border-radius:7px;padding:3px 10px;white-space:nowrap}
+.verdict .sev{margin-top:6px}
 .sev-critical{background:%(red)s}
 .sev-warning{background:%(caller)s}
+.sev-clear{background:%(green)s}
+.tlcard{padding:14px 16px 10px}
+.tlhead{display:flex;align-items:center;gap:14px;flex-wrap:wrap;
+ font-size:13px;color:%(muted)s;margin-bottom:4px}
+.tlhead .legend{margin-left:0}
+.wavewrap{margin:4px 0 0}
+.wavewrap svg{display:block;width:100%%;height:auto}
+.next{display:flex;align-items:center;gap:12px;flex-wrap:wrap;
+ background:%(card2)s;border:1px solid %(line)s;border-left:3px solid %(ember)s;
+ border-radius:10px;padding:10px 14px;margin:0 0 22px;font-size:13.5px}
+.next .nk{color:%(ember)s;font-weight:700}
+.next code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+ font-size:14px;color:%(cream)s;word-break:break-all}
+.next .nd{color:%(muted)s;font-size:12.5px;flex-basis:100%%}
+.sechead{font-size:15px;font-weight:650;margin:4px 0 10px}
+.icard{padding:14px 18px;margin-bottom:12px}
+.ihead{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-bottom:4px}
 .ikind{font-size:15px;font-weight:650}
 .iid{margin-left:auto;color:%(muted)s;font-size:12px;
  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.iplain{color:%(cream)s;font-size:14px;margin:4px 0 2px}
+.iplain::first-letter{text-transform:uppercase}
 .idetail{color:%(muted)s;font-size:12.5px;margin:4px 0 2px;
  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-.iplain{color:%(cream)s;font-size:13.5px;margin:6px 0 2px}
+.iatlas{color:%(muted)s;font-size:12.5px;margin:4px 0 2px;word-break:break-all}
 .iconf{color:%(muted)s;font-size:12.5px;margin:4px 0 2px}
 .icost{color:%(cream)s;font-size:12.5px;margin:6px 0 2px;font-weight:600}
-.wavewrap{overflow-x:auto;margin:8px 0 2px;padding-bottom:4px}
 .scopenote{color:%(muted)s;font-size:12.5px;margin:6px 0 12px}
+details.more{margin-top:22px;border-top:1px solid %(line)s;padding-top:14px}
+details.more summary{cursor:pointer;color:%(muted)s;font-size:13px}
+details.more .scopenote{margin:8px 0}
+.facts{border-collapse:collapse;font-size:12.5px;margin:10px 0 4px}
+.facts th,.facts td{text-align:left;padding:4px 16px 4px 0;
+ border-bottom:1px solid %(line)s}
+.facts th{color:%(muted)s;font-weight:600}
+.facts td{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+@media (max-width:520px){.verdict .h1{font-size:20px}.iid{margin-left:0}}
+"""
+
+# Only appended when a trace is attached, so a no-trace report is unchanged.
+_TRACE_CSS = """
+.itrace{color:%(cream)s;font-size:13px;margin:6px 0 2px}
 """
 
 
@@ -732,13 +1016,87 @@ def _bucket_peaks(rms: List[float], buckets: int) -> List[float]:
     return out
 
 
+def _incident_span_sec(inc: dict) -> Optional[float]:
+    """How long the incident's measured event lasts from its onset, read from
+    the measurements the incident already carries (overlap, gap, trailing
+    silence, mono silence), or None when the kind has no duration (echo)."""
+    m = inc.get("measurements") or {}
+    for key in ("overlap_sec", "gap_sec", "trailing_silence_sec",
+                "silence_sec"):
+        v = m.get(key)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+            return float(v)
+    return None
+
+
+def _headline(inc: dict) -> str:
+    """The verdict line for one incident: who did what, for how long, and the
+    second it started. Every number is the incident's own measurement at the
+    same precision the CLI prints."""
+    m = inc.get("measurements") or {}
+    t = f'{inc["t_sec"]:.2f} s'
+    sk = inc.get("scan_kind")
+    if sk == "overlap_while_agent_talking":
+        return (f'Barge-in: the agent kept talking '
+                f'{float(m.get("overlap_sec") or 0.0):.2f} s after the caller '
+                f'cut in at {t}')
+    if sk == "agent_start_during_caller":
+        return (f'Talk-over: the agent started over the caller for '
+                f'{float(m.get("overlap_sec") or 0.0):.2f} s at {t}')
+    if sk == "long_response_gap":
+        gap = float(m.get("gap_sec") or 0.0)
+        if inc["kind_key"] == "dead-air":
+            return f'Caller waited {gap:.2f} s of dead air at {t}'
+        return f'Agent took {gap:.2f} s to respond at {t}'
+    if sk == "agent_stop_no_caller":
+        return (f'{float(m.get("trailing_silence_sec") or 0.0):.2f} s of '
+                f'silence after the agent stopped at {t}')
+    if sk == "echo_correlated_activity":
+        return f"Caller channel tracks the agent's own audio at {t}"
+    if "silence_sec" in m:  # mono: a measured silence span, no attribution
+        return f'All activity stopped for {float(m["silence_sec"]):.2f} s at {t}'
+    return f'{inc["kind"]} at {t}'
+
+
+def _next_step(result: dict) -> Optional[Tuple[str, str, str]]:
+    """The one next step for the worst incident, as (label, text, note).
+    A two-channel BARGE-IN or TALK-OVER pins straight into a failure
+    contract (the kinds ``hotato pin`` accepts); any other kind points at
+    its atlas entry when it has one; otherwise there is no step to show."""
+    incidents = result["incidents"]
+    if not incidents:
+        return None
+    top = incidents[0]
+    if (result["mode"] == "stereo"
+            and top["kind_key"] in ("barge-in", "talk-over")):
+        return ("Next", f'hotato pin {top["id"]}',
+                f'Pins incident #{top["rank"]} as a failure contract that '
+                'expects the agent to yield.')
+    if top.get("atlas"):
+        a = top["atlas"]
+        return ("Read", f'{a["id"]} {a["url"]}',
+                f'The atlas entry for incident #{top["rank"]}.')
+    return None
+
+
+def _nice_step(dur: float) -> float:
+    for step in (0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0):
+        if dur / step <= 10:
+            return step
+    return 600.0
+
+
 def _waveform_svg(tracks, duration: float, incidents: List[dict],
                   colors: dict) -> str:
     """One SVG: the per-channel RMS envelope (drawn from the same measured
     frame values the analysis walked) with a marker line per incident,
-    labeled by rank. Deterministic text: fixed-precision coordinates only."""
+    labeled by rank. The worst incident (#1) also gets its measured span
+    shaded and its onset second printed beside the marker. Deterministic
+    text: fixed-precision coordinates only."""
     n_tracks = len(tracks)
-    height = n_tracks * _WAVE_H + 34
+    plot_h = n_tracks * _WAVE_H
+    top_pad = 22
+    height = top_pad + plot_h + 26
     width = _WAVE_GUT + _WAVE_W + 30
     dur = duration or 1.0
     track_color = {"caller": colors["caller"], "agent": colors["agent"],
@@ -752,12 +1110,44 @@ def _waveform_svg(tracks, duration: float, incidents: List[dict],
         f'viewBox="0 0 {width} {height}" '
         'aria-label="Waveform with one marker per incident">',
     ]
+    # Shade the worst incident's measured span first, so the audio draws over it.
+    if incidents:
+        top = incidents[0]
+        span = _incident_span_sec(top)
+        if span:
+            x1 = X(top["t_sec"])
+            x2 = X(top["t_sec"] + span)
+            color = (colors["red"] if top["severity"] == "CRITICAL"
+                     else colors["ember"])
+            parts.append(
+                f'<rect x="{x1:.1f}" y="{top_pad - 4}" '
+                f'width="{max(1.5, x2 - x1):.1f}" height="{plot_h + 4}" '
+                f'fill="{color}" fill-opacity="0.16" />'
+            )
+    # Time grid.
+    step = _nice_step(dur)
+    axis_y = top_pad + plot_h + 18
+    k = 0
+    while k * step <= dur + 1e-9:
+        t = k * step
+        x = X(t)
+        parts.append(
+            f'<line x1="{x:.1f}" y1="{top_pad}" x2="{x:.1f}" '
+            f'y2="{top_pad + plot_h:.1f}" stroke="{colors["grid"]}" '
+            'stroke-width="1" stroke-opacity="0.5" />'
+        )
+        anchor = "start" if k == 0 else "middle"
+        parts.append(
+            f'<text x="{x:.1f}" y="{axis_y}" text-anchor="{anchor}" '
+            f'fill="{colors["muted"]}" font-size="12">{t:g}s</text>'
+        )
+        k += 1
     for ti, (name, rms) in enumerate(tracks):
-        base = ti * _WAVE_H
+        base = top_pad + ti * _WAVE_H
         mid = base + _WAVE_H / 2
         parts.append(
-            f'<text x="8" y="{mid + 4:.1f}" fill="{colors["muted"]}" '
-            f'font-size="12">{name}</text>'
+            f'<text x="6" y="{mid + 4:.1f}" fill="{track_color[name]}" '
+            f'font-size="13" font-weight="600">{name}</text>'
         )
         parts.append(
             f'<line x1="{_WAVE_GUT}" y1="{mid:.1f}" '
@@ -767,144 +1157,57 @@ def _waveform_svg(tracks, duration: float, incidents: List[dict],
         peaks = _bucket_peaks(rms, _WAVE_BUCKETS)
         bw = _WAVE_W / _WAVE_BUCKETS
         for b, p in enumerate(peaks):
-            h = max(1.0, p * (_WAVE_H / 2 - 6))
+            h = max(1.0, p * (_WAVE_H / 2 - 5))
             x = _WAVE_GUT + b * bw
             parts.append(
                 f'<rect x="{x:.1f}" y="{mid - h:.1f}" width="{bw:.1f}" '
                 f'height="{2 * h:.1f}" fill="{track_color[name]}" '
-                'fill-opacity="0.75" />'
+                'fill-opacity="0.8" />'
             )
-    # Incident markers, over the full height, labeled by rank.
+    # Incident markers, over the full height, labeled by rank; #1 also
+    # carries its onset second.
     for inc in incidents:
         x = X(inc["t_sec"])
         color = (colors["red"] if inc["severity"] == "CRITICAL"
                  else colors["ember"])
         parts.append(
-            f'<line x1="{x:.1f}" y1="6" x2="{x:.1f}" '
-            f'y2="{n_tracks * _WAVE_H:.1f}" stroke="{color}" '
-            'stroke-width="2" stroke-opacity="0.9" />'
+            f'<line x1="{x:.1f}" y1="{top_pad - 4}" x2="{x:.1f}" '
+            f'y2="{top_pad + plot_h:.1f}" stroke="{color}" '
+            'stroke-width="2" stroke-opacity="0.95" />'
         )
+        label = f'#{inc["rank"]}'
+        if inc["rank"] == 1:
+            label += f' {inc["t_sec"]:.2f}s'
+        anchor = "end" if x > _WAVE_GUT + _WAVE_W * 0.8 else "start"
+        lx = x - 4 if anchor == "end" else x + 4
         parts.append(
-            f'<text x="{x + 3:.1f}" y="16" fill="{color}" '
-            f'font-size="11" font-weight="700">#{inc["rank"]}</text>'
+            f'<text x="{lx:.1f}" y="{top_pad - 8}" text-anchor="{anchor}" '
+            f'fill="{color}" font-size="13" font-weight="700">{label}</text>'
         )
-    # Time axis: start / end labels.
-    axis_y = n_tracks * _WAVE_H + 22
-    parts.append(
-        f'<text x="{_WAVE_GUT}" y="{axis_y}" fill="{colors["muted"]}" '
-        'font-size="11">0.0s</text>'
-    )
-    parts.append(
-        f'<text x="{_WAVE_GUT + _WAVE_W}" y="{axis_y}" text-anchor="end" '
-        f'fill="{colors["muted"]}" font-size="11">{dur:.1f}s</text>'
-    )
     parts.append("</svg>")
     return "".join(parts)
 
 
-def build_report_html(result: dict, tracks) -> str:
-    """ONE self-contained HTML file, in the report/analyze house style: the
-    waveform with incident markers, then a card per incident with the same
-    measured numbers the CLI printed. Zero external requests: every style is
-    inline and no src/href leaves the file. No wall clock anywhere, so the
-    same recording renders the same bytes on every run."""
-    from . import report as _report
+def build_report_html(result: dict, tracks, trace: Optional[dict] = None, *,
+                      problems: Optional[list] = None,
+                      scorecard: Optional[dict] = None,
+                      clips: Optional[dict] = None, left_out: int = 0,
+                      stack: Optional[str] = None,
+                      speech: Optional[dict] = None) -> str:
+    """ONE self-contained HTML file: the verdict, a four-tile scorecard, the
+    two-channel timeline with one numbered pin per problem, one card per
+    problem (a clip to play, why it matters, what to change from the fix
+    map), what went well, and a feedback link. Every style and script is
+    inline and nothing is requested from outside the file. No wall clock
+    anywhere, so the same recording renders the same bytes on every run."""
+    from . import __version__
+    from . import autopsy_view as _view
 
-    esc = _report._esc
-    css = _report._CSS % _report._C + _EXTRA_CSS % _report._C
-    total = result["total_incidents"]
-    s = result["summary"]
-
-    body = [
-        '<main class="wrap">',
-        '<header class="top"><div class="logo"></div><div>',
-        '<h1 class="h1">hotato autopsy</h1>',
-        f'<div class="tagline">{esc(result["source"])} &middot; '
-        f'{result["duration_sec"]:.1f}s &middot; {result["channels"]} channel'
-        f'{"s" if result["channels"] != 1 else ""} ({esc(result["mode"])})</div>',
-        '<div class="metarow">'
-        f'<span class="pill"><b>{total}</b> incident{"" if total == 1 else "s"}</span>'
-        f'<span class="pill"><b>{s["critical"]}</b> critical</span>'
-        f'<span class="pill"><b>{s["warning"]}</b> warning</span>'
-        '<span class="pill">offline <b>yes</b></span>'
-        f'<span class="pill">id <b>{esc(result["id"])}</b></span>'
-        '</div></div></header>',
-    ]
-    if result["mode"] == "mono":
-        body.append(f'<div class="scopenote">{esc(MONO_SCOPE_NOTE)}</div>')
-
-    body.append('<section class="card"><div class="ctitle">Waveform</div>')
-    body.append('<div class="wavewrap">'
-                + _waveform_svg(tracks, result["duration_sec"],
-                                result["incidents"], _report._C)
-                + '</div>')
-    body.append('<div class="scopenote">The envelope is the same measured '
-                'per-frame energy the analysis walked; each marker is one '
-                'incident below.</div></section>')
-
-    if total == 0:
-        body.append(
-            '<section class="card"><div class="subtle">0 incidents: no '
-            'overlap onsets and no silence gaps over 2.0s crossed the bar.'
-            '</div></section>'
-        )
-    for inc in result["incidents"]:
-        sev_class = "sev-critical" if inc["severity"] == "CRITICAL" else "sev-warning"
-        parts = [
-            '<section class="card">',
-            '<div class="ihead">'
-            f'<span class="sev {sev_class}">{esc(inc["severity"])}</span>'
-            f'<span class="ikind">#{inc["rank"]} {esc(inc["kind"])} &middot; '
-            f't={inc["t_sec"]:.2f}s</span>'
-            f'<span class="iid">{esc(inc["id"])}</span>'
-            '</div>',
-            f'<div class="idetail">{esc(inc["detail"])}</div>',
-            f'<div class="iplain">{esc(inc["plain_english"])}</div>',
-        ]
-        if "confidence" in inc:
-            parts.append(
-                f'<div class="iconf">confidence {inc["confidence"]:.2f} '
-                f'({esc(inc["confidence_basis"])})</div>'
-            )
-        cost = inc.get("est_cost")
-        if cost:
-            parts.append(
-                '<div class="icost">est. cost: '
-                f'{esc(_money(cost["amount"], cost["currency"]))} '
-                f'(your figure for {esc(inc["kind_key"])})</div>'
-            )
-        parts.append('</section>')
-        body.append("".join(parts))
-
-    cost = result.get("cost")
-    if cost and cost["priced_incidents"]:
-        body.append(
-            '<section class="card"><div class="ctitle">est. cost total: '
-            f'{esc(_money(cost["total"], cost["currency"]))}</div>'
-            f'<div class="scopenote">{cost["priced_incidents"]} priced '
-            f'incident{"" if cost["priced_incidents"] == 1 else "s"}, your '
-            f'figures from {esc(cost["source"])}; with no cost config no '
-            'figure renders.</div></section>'
-        )
-
-    body.append(
-        '<footer class="foot"><div class="scopenote"><b>Method.</b> '
-        'Deterministic energy measurement over time: per-frame RMS, a '
-        'transparent activity threshold, and the timing walk between the two '
-        'tracks. Timing and floor-holding, not intent or transcription; a '
-        'two-channel recording attributes talk-over, a mono recording '
-        'measures silence timing with a stated confidence. Offline; nothing '
-        'leaves this file.</div></footer>'
-    )
-    body.append('</main>')
-
-    title = (f"hotato autopsy: {result['source']}, {total} incident"
-             f"{'' if total == 1 else 's'}")
-    return (
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
-        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-        f"<title>{esc(title)}</title>"
-        f"<style>{css}</style></head><body>"
-        + "".join(body)
-        + "</body></html>\n"
-    )
+    if problems is None:
+        problems = _view.merge_problems(result["incidents"])
+    if scorecard is None:
+        scorecard = _view.build_scorecard(problems, None, result["mode"])
+    return _view.render_page(
+        result, tracks, problems, scorecard, clips or {}, left_out,
+        version=__version__, stack=stack, trace=trace,
+        attribution=_attribution_footer(), money=_money, speech=speech)

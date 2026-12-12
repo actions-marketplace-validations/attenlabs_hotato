@@ -1,8 +1,8 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.attenlabs/hotato",
-  "description": "Find what broke in your agent calls. Pin it and CI stays red until you fix it. Local, offline, MIT.",
-  "version": "1.20.0",
+  "description": "Voice agent testing (Vapi, Retell, LiveKit, Pipecat): find talk-over, pin it, prove the fix in CI.",
+  "version": "2.3.0",
   "repository": {
     "url": "https://github.com/attenlabs/hotato",
     "source": "github",
@@ -13,29 +13,12 @@
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
-      "identifier": "hotato",
-      "version": "1.20.0",
+      "identifier": "hotato-mcp",
+      "version": "2.3.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
-      },
-      "packageArguments": [
-        {
-          "type": "positional",
-          "value": "--from",
-          "description": "uvx flag: install the named package (with extras) and run a console script from it, rather than the bare 'hotato' script"
-        },
-        {
-          "type": "positional",
-          "value": "hotato[mcp]",
-          "description": "hotato with the mcp extra, so the hotato-mcp console script and its mcp>=1.2.0 dependency are installed"
-        },
-        {
-          "type": "positional",
-          "value": "hotato-mcp",
-          "description": "console script entry point: the hotato MCP server (voice_eval_run, proof-preserving counterexample tools, and read/verify/propose or clone-scoped fleet tools), stdio transport"
-        }
-      ]
+      }
     }
   ]
 }

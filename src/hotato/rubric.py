@@ -12,9 +12,15 @@ What is REAL here (no stub, no mock in the shipped path):
 * :class:`OllamaJudge` -- the DEFAULT judge. A stdlib-only (``urllib``) HTTP
   client to a LOCAL Ollama daemon (``http://localhost:11434`` by default). It
   pins a model id, records that model's content DIGEST from ``/api/tags`` for
-  provenance, calls ``/api/chat`` at ``temperature 0`` with ``format:"json"``,
-  parses a strict categorical verdict, and retries ONCE with a repair prompt on
-  a parse miss. Local => ZERO egress (invariant 4); needs no opt-in.
+  provenance, calls ``/api/chat`` at ``temperature 0`` with a fixed seed and
+  the strict :data:`VERDICT_JSON_SCHEMA` as ``format``, checks the reply
+  against that schema, and retries ONCE with a repair prompt on a miss.
+  Local => ZERO egress (invariant 4); needs no opt-in.
+* :class:`OpenAICompatJudge` -- the same open judge on any OpenAI-compatible
+  server (vLLM, llama.cpp server, LM Studio, Ollama's ``/v1``): temperature 0,
+  seed, ``response_format`` json_schema. A loopback URL needs no opt-in.
+  ``--judge`` / ``$HOTATO_JUDGE`` name either one in a single value
+  (:func:`parse_judge_spec`).
 * :class:`HostedJudge` -- an OPT-IN egress judge to an OpenAI/Anthropic-style
   ``/chat/completions`` endpoint, refused unless ``egress_opt_in=True`` (mirrors
   ``--diarizer pyannoteai --egress-opt-in``). Not the default; never called
@@ -82,8 +88,34 @@ STATUSES = ("PASS", "FAIL", "INCONCLUSIVE", "ERROR")
 EVIDENCE_KINDS = ("transcript", "tool_trace")
 AGGREGATION = "unanimous_or_inconclusive"
 
-DEFAULT_JUDGE_MODEL = "qwen2.5vl:3b"
+# A rubric may also read a KNOWLEDGE SOURCE: reference text supplied with the
+# run (``hotato rubric run --knowledge FILE``), for example the policy or
+# product facts an agent's statements are checked against. ``knowledge:
+# required`` makes a run without one INCONCLUSIVE (no model call), exactly like
+# a missing transcript; ``optional`` renders it when supplied. A rubric with no
+# ``knowledge`` key never sees it, so its prompt and cache key stay unchanged.
+KNOWLEDGE_MODES = ("required", "optional")
+KNOWLEDGE_MAX_BYTES = 1024 * 1024
+
+# The bundled judge rubric packs: a manifest + one rubric.v1 pack file each,
+# shipped in the wheel under ``hotato/data/rubrics/packs/`` (the same posture
+# :mod:`hotato.assert_packs` uses for the assertion packs).
+RUBRIC_PACK_SET = "hotato-rubric-packs"
+RUBRIC_PACK_DIR = ("data", "rubrics", "packs")
+
+# The recommended default open judge: Qwen3-4B-Instruct-2507 (Apache-2.0
+# licence; non-thinking, so its reply is the JSON verdict and nothing else).
+# About 2.5 GB at 4-bit, so it runs on one consumer GPU or a laptop. The Ollama
+# tag pins the quantization; the Hugging Face id is the same weights for an
+# OpenAI-compatible server (vLLM, llama.cpp server, LM Studio).
+DEFAULT_JUDGE_MODEL = "qwen3:4b-instruct-2507-q4_K_M"
+DEFAULT_JUDGE_HF_MODEL = "Qwen/Qwen3-4B-Instruct-2507"
+DEFAULT_JUDGE_MODEL_LICENSE = "Apache-2.0"
 DEFAULT_OLLAMA_ENDPOINT = "http://localhost:11434"
+# The sampling seed every open judge sends (Ollama ``options.seed``, the
+# OpenAI-compatible ``seed`` field). With temperature 0 a server that honours
+# both returns the same text for the same request; it is recorded per verdict.
+JUDGE_SEED = 42
 DEFAULT_REPETITIONS = 1
 DEFAULT_CONFIDENCE_REQUIRED = 0.85
 DEFAULT_HUMAN_REQUIRED_ON = ("fail", "disagreement", "confidence_below_threshold")
@@ -92,6 +124,36 @@ DEFAULT_HUMAN_REQUIRED_ON = ("fail", "disagreement", "confidence_below_threshold
 # different endpoint/model without a code change. CLI flags win over these.
 ENDPOINT_ENV = "HOTATO_JUDGE_ENDPOINT"
 MODEL_ENV = "HOTATO_JUDGE_MODEL"
+# The whole judge in one value (the env form of ``--judge``):
+# ``ollama:<model>``, ``ollama:<base_url>#<model>`` or
+# ``openai-compat:<base_url>#<model>``. See :func:`parse_judge_spec`.
+JUDGE_ENV = "HOTATO_JUDGE"
+JUDGE_EGRESS_ENV = "HOTATO_JUDGE_EGRESS_OPT_IN"
+OPEN_JUDGE_PROVIDERS = ("ollama", "openai-compat")
+
+# The strict output schema every open judge is asked for (Ollama ``format``,
+# OpenAI-compatible ``response_format: json_schema``) and that its reply is
+# checked against before it counts as a vote. A reply that does not match gets
+# ONE repair retry; a second miss is a JudgeError (status ERROR).
+VERDICT_JSON_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "verdict": {"type": "string", "enum": ["pass", "fail", "inconclusive"]},
+        "rationale": {"type": "string"},
+        "citations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"turn": {"type": "integer"},
+                               "quote": {"type": "string"}},
+                "required": ["turn", "quote"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["verdict", "rationale", "citations"],
+    "additionalProperties": False,
+}
 
 _SYSTEM_PROMPT = (
     "You are a strict conversation-QA rubric evaluator for a voice agent. "
@@ -142,6 +204,12 @@ def prompt_sha256() -> str:
     return _sha256_text(_SYSTEM_PROMPT)
 
 
+def response_schema_sha256() -> str:
+    """Content address of :data:`VERDICT_JSON_SCHEMA`, recorded on every verdict
+    an open judge returns so a schema change shows up on a re-score."""
+    return _sha256_json(VERDICT_JSON_SCHEMA)
+
+
 def _norm_turns(transcript: Optional[Sequence[Dict[str, Any]]]) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for t in (transcript or []):
@@ -168,7 +236,8 @@ def _norm_spans(trace: Optional[Sequence[Dict[str, Any]]]) -> List[Dict[str, Any
 
 
 def _render_user_prompt(rubric: Dict[str, Any], turns: List[Dict[str, Any]],
-                        spans: List[Dict[str, Any]]) -> str:
+                        spans: List[Dict[str, Any]],
+                        knowledge: Optional[str] = None) -> str:
     lines = [f"RUBRIC CRITERION: {rubric['criterion']}"]
     ex = rubric.get("examples") or {}
     if ex.get("pass"):
@@ -176,6 +245,10 @@ def _render_user_prompt(rubric: Dict[str, Any], turns: List[Dict[str, Any]],
     if ex.get("fail"):
         lines.append(f"Example that should FAIL: {ex['fail']}")
     lines.append("")
+    if rubric.get("knowledge"):
+        lines.append("KNOWLEDGE SOURCE (reference text supplied with this run):")
+        lines.append(knowledge if knowledge else "(no knowledge source supplied)")
+        lines.append("")
     lines.append("TRANSCRIPT (numbered turns):")
     if turns:
         for i, t in enumerate(turns):
@@ -219,6 +292,8 @@ def validate_rubric_object(obj: Any) -> Dict[str, Any]:
     rid = obj.get("id")
     if not rid or not isinstance(rid, str):
         raise ValueError("rubric is missing a string 'id'")
+    if obj.get("kind") == CUSTOM_KIND:
+        return _validate_custom_rubric(obj, rid)
     criterion = obj.get("criterion")
     if not criterion or not isinstance(criterion, str):
         raise ValueError(f"rubric {rid!r} is missing a non-empty string 'criterion'")
@@ -226,7 +301,8 @@ def validate_rubric_object(obj: Any) -> Dict[str, Any]:
     kind = obj.get("kind", "judge_rubric")
     if kind not in ("judge_rubric", "human_rubric"):
         raise ValueError(
-            f"rubric {rid!r}: 'kind' must be 'judge_rubric' or 'human_rubric', "
+            f"rubric {rid!r}: 'kind' must be 'judge_rubric', 'human_rubric' or "
+            "'custom', "
             f"got {kind!r}"
         )
 
@@ -295,7 +371,151 @@ def validate_rubric_object(obj: Any) -> Dict[str, Any]:
     norm["review"] = {"human_required_on": list(hro)}
     if dim is not None:
         norm["dimension"] = dim
+    knowledge = obj.get("knowledge")
+    if knowledge is None:
+        norm.pop("knowledge", None)
+    elif knowledge not in KNOWLEDGE_MODES:
+        raise ValueError(
+            f"rubric {rid!r}: 'knowledge' (optional) must be one of "
+            f"{KNOWLEDGE_MODES}, got {knowledge!r}"
+        )
     return norm
+
+
+# A judged custom metric (hotato.metrics plugin) in the rubric lane: the plugin
+# function is the judge. ``kind: custom`` + ``metric: <name>`` (+ optional
+# ``params``, ``criterion``, ``dimension``). Only metrics declared judged belong
+# here; a deterministic one is refused so it is never relabelled
+# deterministic:false.
+CUSTOM_KIND = "custom"
+
+
+def _validate_custom_rubric(obj: Dict[str, Any], rid: str) -> Dict[str, Any]:
+    from . import metrics as _metrics
+
+    name = obj.get("metric")
+    if not isinstance(name, str) or not name:
+        raise ValueError(
+            f"rubric {rid!r} (custom): 'metric' is required and must name a "
+            "registered judged custom metric"
+        )
+    params = obj.get("params")
+    if params is not None and not isinstance(params, dict):
+        raise ValueError(f"rubric {rid!r} (custom): 'params' (optional) must be a mapping")
+    dim = obj.get("dimension")
+    if dim is not None and dim not in _REPORT_DIMENSIONS:
+        raise ValueError(
+            f"rubric {rid!r}: 'dimension' must be one of {_REPORT_DIMENSIONS}, "
+            f"got {dim!r}"
+        )
+    spec = _metrics.get_metric(name)
+    if not spec.judged:
+        raise ValueError(
+            f"rubric {rid!r} (custom): metric {name!r} is deterministic; put it "
+            "in the deterministic lane (assertions.deterministic / hotato assert "
+            "run) so it is counted with the deterministic checks"
+        )
+    criterion = obj.get("criterion")
+    if criterion is not None and (not isinstance(criterion, str) or not criterion):
+        raise ValueError(f"rubric {rid!r} (custom): 'criterion' must be a non-empty string")
+    norm = dict(obj)
+    norm["id"] = rid
+    norm["kind"] = CUSTOM_KIND
+    norm["metric"] = name
+    norm["params"] = dict(params or {})
+    norm["criterion"] = criterion or spec.description or f"custom metric {name}"
+    review = dict(obj.get("review") or {})
+    hro = review.get("human_required_on", ["fail"])
+    if not isinstance(hro, list) or any(h not in ("fail",) for h in hro):
+        raise ValueError(
+            f"rubric {rid!r} (custom): 'review.human_required_on' may only list 'fail'"
+        )
+    norm["review"] = {"human_required_on": list(hro)}
+    if dim is None and spec.dimension:
+        norm["dimension"] = spec.dimension
+    return norm
+
+
+def _evaluate_custom_rubric(rubric: Dict[str, Any], *, transcript, trace,
+                            timing) -> Dict[str, Any]:
+    """One judged custom metric -> one ``rubric.v1`` result. The plugin is the
+    judge: ``judge.provider`` is ``custom``, ``model`` and ``temperature`` are
+    what the plugin declared (listed in ``judge.declared_by_plugin``; hotato
+    cannot observe the plugin's own model call), ``prompt_sha256`` is the
+    plugin file's sha256, and ``input_sha256`` binds the exact call data and
+    params it judged. Its evidence is checked against the call like every
+    custom metric's; a plugin that raises or returns something malformed is an
+    ERROR (the judge could not run), never a verdict."""
+    from . import metrics as _metrics
+
+    spec = _metrics.get_metric(rubric["metric"])
+    turns = _norm_turns(transcript)
+    spans = _norm_spans(trace)
+    transcript_sha = _sha256_json(turns) if transcript is not None else None
+    trace_sha = _sha256_json(spans) if trace is not None else None
+    result = _base_result(rubric)
+    result["input_refs"] = {"transcript_sha256": transcript_sha, "trace_sha256": trace_sha}
+    block: Dict[str, Any] = {
+        "metric": spec.name, "lane": spec.lane, "version": spec.version,
+        "source": spec.source, "source_sha256": spec.source_sha256,
+    }
+    result["custom"] = block
+    input_sha = _sha256_json({
+        "metric": spec.name, "params": rubric.get("params") or {},
+        "transcript": transcript, "trace": trace, "timing": timing,
+    })
+    p_sha = spec.source_sha256 or _sha256_text(f"{spec.source}:{spec.name}")
+    cache_key = _sha256_text(f"custom:{spec.model}\n{p_sha}\n{input_sha}")
+    try:
+        outcome = _metrics.run_metric(
+            spec, transcript=transcript, spans=trace, timing=timing,
+            params=rubric.get("params"),
+        )
+    except _metrics.MetricError as exc:
+        outcome = {"status": "ERROR", "reason": f"custom metric could not run: {exc}",
+                   "evidence": []}
+    status = outcome["status"]
+    result["status"] = status
+    result["rationale"] = outcome.get("reason") or (
+        f"custom metric {spec.name} returned {status.lower()}")
+    block["evidence"] = outcome.get("evidence") or []
+    for key in ("measured", "claimed_status", "missing"):
+        if key in outcome:
+            block[key] = outcome[key]
+    citations = []
+    for ev in block["evidence"]:
+        if "turn" in ev:
+            c = {"type": "transcript_span", "turn": ev["turn"]}
+            if ev.get("quote") is not None:
+                c["quote"] = ev["quote"]
+            citations.append(c)
+        elif "span_id" in ev:
+            citations.append({"type": "trace_event", "span_id": ev["span_id"]})
+    reasons = (["verdict is FAIL"]
+               if status == "FAIL" and "fail" in rubric["review"]["human_required_on"]
+               else [])
+    result["review"] = {"human_required": bool(reasons), "reasons": reasons}
+    result["judge"] = {
+        "model": spec.model,
+        "model_digest": None,
+        "provider": "custom",
+        "prompt_id": f"custom/{spec.name}",
+        "prompt_version": spec.version,
+        "prompt_sha256": p_sha,
+        "temperature": 0,
+        "input_sha256": input_sha,
+        "cache_key": cache_key,
+        "cached": False,
+        "votes": [],
+        "repetitions": 1,
+        "aggregation": AGGREGATION,
+        "disagreement": False,
+        "confidence": 0.0,
+        "confidence_required": 0.0,
+        "citations": citations,
+        "declared_by_plugin": ["model", "temperature"],
+    }
+    return result
 
 
 # report dimensions -- a bare tuple (mirrors conversation_test.REPORT_DIMENSIONS;
@@ -332,13 +552,136 @@ def load_rubrics_file(path: str) -> List[Dict[str, Any]]:
     return out
 
 
+def load_knowledge_file(path: str) -> str:
+    """Read a knowledge source (UTF-8 text: a policy, an FAQ, product facts)
+    for rubrics that declare ``knowledge``. FIFO-safe; an empty file or one
+    over :data:`KNOWLEDGE_MAX_BYTES` is a ``ValueError`` (exit 2), never a
+    silently truncated source."""
+    with _open_regular(path, "rb") as fh:
+        raw = fh.read(KNOWLEDGE_MAX_BYTES + 1)
+    if len(raw) > KNOWLEDGE_MAX_BYTES:
+        raise ValueError(
+            f"--knowledge {path!r}: larger than {KNOWLEDGE_MAX_BYTES} bytes; pass "
+            "the part of the source the call is about"
+        )
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"--knowledge {path!r}: not UTF-8 text ({exc})") from exc
+    if not text.strip():
+        raise ValueError(f"--knowledge {path!r}: the file is empty")
+    return text
+
+
+# =========================================================================
+# Bundled judge rubric packs
+# =========================================================================
+
+def _rubric_pack_resource(filename: str):
+    from importlib import resources  # deferred: import cost at interpreter start
+
+    return resources.files("hotato").joinpath(*RUBRIC_PACK_DIR, filename)
+
+
+def load_rubric_pack_manifest() -> Dict[str, Any]:
+    """The rubric packs manifest ``{pack_set, version, description, packs}``;
+    each entry carries ``name``, ``file``, ``title``, ``description`` and
+    ``family``. A malformed bundled index is a ``ValueError``."""
+    # open-ok: bundled importlib resource (installed package data, not a user path)
+    text = _rubric_pack_resource("manifest.json").read_text(encoding="utf-8")
+    manifest = json.loads(text)
+    entries = manifest.get("packs") if isinstance(manifest, dict) else None
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("rubric packs manifest must carry a non-empty 'packs' list")
+    seen: set = set()
+    for i, entry in enumerate(entries):
+        name = entry.get("name") if isinstance(entry, dict) else None
+        if not isinstance(name, str) or not name or name in seen:
+            raise ValueError(f"rubric packs manifest packs[{i}]: missing or duplicate 'name'")
+        seen.add(name)
+        if not isinstance(entry.get("file"), str) or not entry["file"]:
+            raise ValueError(f"rubric pack {name!r} is missing a string 'file'")
+    return manifest
+
+
+def rubric_pack_names() -> List[str]:
+    """The bundled rubric pack names, sorted."""
+    return sorted(e["name"] for e in load_rubric_pack_manifest()["packs"])
+
+
+def load_rubric_pack(name: str) -> List[Dict[str, Any]]:
+    """The NORMALIZED rubrics of one bundled pack (validated exactly like a
+    hand-authored rubrics file). An unknown name is a ``ValueError`` naming
+    the available packs."""
+    entry = next((e for e in load_rubric_pack_manifest()["packs"]
+                  if e["name"] == name), None)
+    if entry is None:
+        raise ValueError(
+            f"unknown rubric pack {name!r}; available: "
+            f"{', '.join(rubric_pack_names())}. List them with `hotato rubric packs`."
+        )
+    # open-ok: bundled importlib resource (installed package data, not a user path)
+    doc = json.loads(_rubric_pack_resource(entry["file"]).read_text(encoding="utf-8"))
+    rubrics = doc.get("rubrics") if isinstance(doc, dict) else None
+    if not isinstance(rubrics, list) or not rubrics:
+        raise ValueError(f"rubric pack {name!r} must carry a non-empty 'rubrics' list")
+    return [validate_rubric_object(r) for r in rubrics]
+
+
+def rubric_pack_entries() -> List[Dict[str, Any]]:
+    """Every bundled pack as ``{name, title, description, family, file,
+    rubric_ids, dimensions, knowledge}``, sorted by name, read from the pack
+    files so a listing shows what each pack judges."""
+    out = []
+    for entry in load_rubric_pack_manifest()["packs"]:
+        rubrics = load_rubric_pack(entry["name"])
+        out.append({
+            "name": entry["name"],
+            "title": entry.get("title"),
+            "description": entry.get("description"),
+            "family": entry.get("family"),
+            "file": entry["file"],
+            "rubric_ids": [r["id"] for r in rubrics],
+            "dimensions": sorted({r["dimension"] for r in rubrics if r.get("dimension")}),
+            "knowledge": sorted({r["knowledge"] for r in rubrics if r.get("knowledge")}),
+        })
+    return sorted(out, key=lambda e: e["name"])
+
+
+def rubrics_for_run(rubrics_path: Optional[str],
+                    pack_names: Sequence[str] = ()) -> List[Dict[str, Any]]:
+    """The rubrics one run scores: an optional rubrics file's rubrics, then
+    each named pack's, in order. A duplicate rubric id (between packs, or a
+    pack and the file) or a run with neither is a ``ValueError`` (exit 2),
+    refused before any judge call."""
+    if not rubrics_path and not pack_names:
+        raise ValueError("give --rubrics FILE, --pack NAME, or both")
+    out: List[Dict[str, Any]] = []
+    source: Dict[str, str] = {}
+    if rubrics_path:
+        for r in load_rubrics_file(rubrics_path):
+            source[r["id"]] = "the --rubrics file"
+            out.append(r)
+    for name in pack_names:
+        for r in load_rubric_pack(name):
+            if r["id"] in source:
+                raise ValueError(
+                    f"duplicate rubric id {r['id']!r}: pack {name!r} collides with "
+                    f"{source[r['id']]}"
+                )
+            source[r["id"]] = f"pack {name!r}"
+            out.append(r)
+    return out
+
+
 # =========================================================================
 # Judge backends (REAL)
 # =========================================================================
 
 def _urllib_json_call(url: str, *, data: Optional[bytes], headers: Dict[str, str],
                       method: str, timeout: float,
-                      unreachable_subject: str, failed_subject: str) -> str:
+                      unreachable_subject: str, failed_subject: str,
+                      redirect_egress_opt_in: Optional[bool] = None) -> str:
     """Shared stdlib-urllib transport for the judge HTTP clients (audit finding
     #8): install the hardened process-wide opener FIRST, fire the request, and
     return the decoded body TEXT. Both :class:`OllamaJudge` and
@@ -359,8 +702,18 @@ def _urllib_json_call(url: str, *, data: Optional[bytes], headers: Dict[str, str
     _capture._ensure_safe_opener()
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     safe_url = _errors.sanitize_url(url)
+    if redirect_egress_opt_in is not None:
+        # A judge request may be redirected only on the configured host; any
+        # other host needs the egress opt-in (the transcript would go there).
+        req.hotato_redirect_guard = _judge_redirect_guard(  # type: ignore[attr-defined]
+            url, allow_other_host=redirect_egress_opt_in)
+    # A judge on this machine is reached directly. An ambient HTTP_PROXY that
+    # does not exempt localhost would otherwise carry the transcript to the
+    # proxy host, so a loopback judge skips the proxy whenever one would apply.
+    opener_open = (_direct_opener().open if _proxy_would_carry(url)
+                   else urllib.request.urlopen)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec - opener hardened above
+        with opener_open(req, timeout=timeout) as resp:  # nosec - opener hardened above
             return _errors.read_bounded_http_body(
                 resp,
                 max_bytes=_HTTP_MODEL_RESPONSE_MAX_BYTES,
@@ -370,6 +723,13 @@ def _urllib_json_call(url: str, *, data: Optional[bytes], headers: Dict[str, str
         raise JudgeError(
             f"{failed_subject} response from {safe_url!r} refused: {exc}"
         ) from exc
+    except urllib.error.HTTPError as exc:
+        err = JudgeError(
+            f"{failed_subject} at {safe_url!r} answered HTTP {exc.code}: "
+            f"{_errors.sanitize_urls_in_text(exc.reason)}"
+        )
+        err.http_status = exc.code  # type: ignore[attr-defined]
+        raise err from exc
     except urllib.error.URLError as exc:
         raise JudgeError(
             f"{unreachable_subject} {safe_url!r} unreachable: "
@@ -382,6 +742,53 @@ def _urllib_json_call(url: str, *, data: Optional[bytes], headers: Dict[str, str
         ) from exc
 
 
+def _judge_redirect_guard(url: str, *, allow_other_host: bool):
+    """A redirect check for one judge request: a redirect to the configured
+    host is followed; one to any other host raises :class:`JudgeError` naming
+    it, unless ``allow_other_host`` (the egress opt-in)."""
+    from urllib.parse import urlparse
+
+    host = (urlparse(url).hostname or "").lower()
+
+    def guard(newurl: str) -> None:
+        target = (urlparse(newurl).hostname or "").lower()
+        if target == host or allow_other_host:
+            return
+        raise JudgeError(
+            f"the judge server at {_errors.sanitize_url(url)!r} redirected to "
+            f"{_errors.sanitize_url(newurl)!r}, a different host; refused so the "
+            "transcript stays on the configured judge host. Pass "
+            "--judge-egress-opt-in to follow it."
+        )
+    return guard
+
+
+def _proxy_would_carry(url: str) -> bool:
+    """True when ``url`` is a loopback judge endpoint AND the environment names a
+    proxy for its scheme that does not exempt the host (``NO_PROXY``)."""
+    import urllib.request
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    if not _is_local_endpoint(url):
+        return False
+    proxies = urllib.request.getproxies()
+    if not proxies.get(parsed.scheme):
+        return False
+    return not urllib.request.proxy_bypass(host)
+
+
+def _direct_opener():
+    """An opener with no proxy for loopback judge requests. It keeps the
+    credential-safe redirect handler of the process-wide opener."""
+    import urllib.request
+
+    from . import capture as _capture
+    return urllib.request.build_opener(
+        _capture._CredentialSafeRedirectHandler(), urllib.request.ProxyHandler({}))
+
+
 class Judge:
     """Judge interface. ``complete(system, user)`` returns the model's RAW text
     for one call (temperature 0). ``model_digest()`` returns the backend's
@@ -391,6 +798,9 @@ class Judge:
 
     provider = "base"
     model = ""
+    # True for a judge that asks the server for VERDICT_JSON_SCHEMA: its reply
+    # must match that schema exactly (one repair retry, then ERROR).
+    strict_schema = False
 
     def complete(self, system: str, user: str) -> str:  # pragma: no cover - interface
         raise NotImplementedError
@@ -398,22 +808,33 @@ class Judge:
     def model_digest(self) -> Optional[str]:  # pragma: no cover - interface
         return None
 
+    def provenance(self) -> Dict[str, Any]:
+        """Extra judge-identity fields recorded on each fresh verdict (seed,
+        response schema hash, server fingerprint). Empty for a judge that adds
+        none, so its records keep their existing shape."""
+        return {}
+
 
 class OllamaJudge(Judge):
     """The DEFAULT judge: a real, stdlib-only client to a local Ollama daemon.
 
     Zero egress -- talks only to ``endpoint`` (``localhost`` by default). Pins
     ``model`` and records its digest from ``/api/tags``. Calls ``/api/chat`` at
-    temperature 0 with ``format:"json"`` for a structured verdict."""
+    temperature 0 with a fixed seed and ``format`` set to the strict
+    :data:`VERDICT_JSON_SCHEMA` (Ollama structured outputs)."""
 
     provider = "ollama"
+    strict_schema = True
 
     def __init__(self, model: Optional[str] = None, endpoint: Optional[str] = None,
-                 *, timeout: float = 120.0, egress_opt_in: bool = False):
+                 *, timeout: float = 120.0, egress_opt_in: bool = False,
+                 seed: int = JUDGE_SEED):
         self.model = model or os.environ.get(MODEL_ENV) or DEFAULT_JUDGE_MODEL
         self.endpoint = (endpoint or os.environ.get(ENDPOINT_ENV)
                          or DEFAULT_OLLAMA_ENDPOINT).rstrip("/")
         self.timeout = timeout
+        self.seed = seed
+        self.egress_opt_in = egress_opt_in
         self._digest: Optional[str] = None
         self._digest_fetched = False
         # A non-local endpoint is off-box egress and must be opted into,
@@ -435,6 +856,7 @@ class OllamaJudge(Judge):
             url, data=data, headers={"Content-Type": "application/json"},
             method=method, timeout=self.timeout,
             unreachable_subject="ollama endpoint", failed_subject="ollama",
+            redirect_egress_opt_in=self.egress_opt_in,
         )
         try:
             return json.loads(body)
@@ -465,20 +887,196 @@ class OllamaJudge(Judge):
                 {"role": "user", "content": user},
             ],
             "stream": False,
-            "format": "json",
-            "options": {"temperature": 0},
+            "format": VERDICT_JSON_SCHEMA,
+            "options": {"temperature": 0, "seed": self.seed},
         }
-        resp = self._http_json("/api/chat", payload)
+        try:
+            resp = self._http_json("/api/chat", payload)
+        except JudgeError as exc:
+            if getattr(exc, "http_status", None) == 404:
+                raise JudgeError(self._missing_model_message()) from exc
+            raise
         content = (resp.get("message") or {}).get("content")
         if not isinstance(content, str):
             raise JudgeError("ollama /api/chat response missing message.content")
         return content
+
+    def provenance(self) -> Dict[str, Any]:
+        return {"seed": self.seed, "response_schema_sha256": response_schema_sha256()}
+
+    def _missing_model_message(self) -> str:
+        msg = (f"the judge model {self.model!r} is not in Ollama at "
+               f"{_errors.sanitize_url(self.endpoint)!r}; pull it once: "
+               f"ollama pull {self.model}")
+        if self.model == DEFAULT_JUDGE_MODEL:
+            msg += (f" (the default judge model is {DEFAULT_JUDGE_MODEL}, "
+                    f"{DEFAULT_JUDGE_MODEL_LICENSE}; it replaced qwen2.5vl:3b, "
+                    "whose Qwen Research License does not allow commercial use)")
+        return msg
 
 
 def _is_local_endpoint(endpoint: str) -> bool:
     from urllib.parse import urlparse
     host = (urlparse(endpoint).hostname or "").lower()
     return host in ("localhost", "127.0.0.1", "::1", "0.0.0.0")
+
+
+class OpenAICompatJudge(Judge):
+    """An open judge on any OpenAI-compatible ``/chat/completions`` server: vLLM,
+    llama.cpp server, LM Studio, Ollama's ``/v1``. Stdlib HTTP only.
+
+    A loopback ``base_url`` needs no opt-in and never leaves the machine; any
+    other host is egress and is refused without ``egress_opt_in``. Each call
+    sends temperature 0, a fixed ``seed`` and ``response_format`` set to the
+    strict :data:`VERDICT_JSON_SCHEMA`; the reply must match it. The server's
+    ``system_fingerprint`` and the model id it reports serving are recorded
+    when it sends them. An API key, if the server wants one, is read from
+    ``$HOTATO_JUDGE_API_KEY``."""
+
+    provider = "openai-compat"
+    strict_schema = True
+
+    def __init__(self, model: str, base_url: str, *, timeout: float = 120.0,
+                 egress_opt_in: bool = False,
+                 api_key_env: str = "HOTATO_JUDGE_API_KEY",
+                 seed: int = JUDGE_SEED):
+        if not model:
+            raise ValueError("an openai-compat judge needs a model id "
+                             "(openai-compat:<base_url>#<model>)")
+        if not base_url or not base_url.startswith(("http://", "https://")):
+            raise ValueError(f"an openai-compat judge needs an http(s) base URL, "
+                             f"got {base_url!r}")
+        self.model = model
+        self.endpoint = base_url.rstrip("/")
+        self.timeout = timeout
+        self.api_key_env = api_key_env
+        self.seed = seed
+        self.egress_opt_in = egress_opt_in
+        self._fingerprint: Optional[str] = None
+        self._served_model: Optional[str] = None
+        if not egress_opt_in and not _is_local_endpoint(self.endpoint):
+            raise EgressRefused(
+                f"the judge endpoint {_errors.sanitize_url(self.endpoint)!r} is "
+                "not on this machine; the transcript would leave it. Pass "
+                "--judge-egress-opt-in, or run the judge on localhost."
+            )
+
+    def model_digest(self) -> Optional[str]:
+        # The OpenAI-compatible API has no weights digest; the model id, the
+        # server fingerprint and the served model id are recorded instead.
+        return None
+
+    def complete(self, system: str, user: str) -> str:
+        headers = {"Content-Type": "application/json"}
+        key = os.environ.get(self.api_key_env)
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "temperature": 0,
+            "seed": self.seed,
+            "stream": False,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "hotato_verdict", "strict": True,
+                                "schema": VERDICT_JSON_SCHEMA},
+            },
+        }
+        body = _urllib_json_call(
+            f"{self.endpoint}/chat/completions",
+            data=_canonical(payload).encode("utf-8"), headers=headers,
+            method="POST", timeout=self.timeout,
+            unreachable_subject="openai-compat judge endpoint",
+            failed_subject="openai-compat judge",
+            redirect_egress_opt_in=self.egress_opt_in,
+        )
+        try:
+            data = json.loads(body)
+            content = data["choices"][0]["message"]["content"]
+        except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
+            raise JudgeError(
+                f"openai-compat judge returned an unexpected envelope: {exc}") from exc
+        if not isinstance(content, str):
+            raise JudgeError("openai-compat judge response has no message content")
+        if self._fingerprint is None and isinstance(data.get("system_fingerprint"), str):
+            self._fingerprint = data["system_fingerprint"]
+        if self._served_model is None and isinstance(data.get("model"), str):
+            self._served_model = data["model"]
+        return content
+
+    def provenance(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"seed": self.seed,
+                               "response_schema_sha256": response_schema_sha256()}
+        if self._fingerprint:
+            out["system_fingerprint"] = self._fingerprint
+        if self._served_model:
+            out["served_model"] = self._served_model
+        return out
+
+
+def parse_judge_spec(spec: str) -> Dict[str, Optional[str]]:
+    """Parse the one-value judge form used by ``--judge`` and ``$HOTATO_JUDGE``.
+
+    * ``ollama`` or ``ollama:<model>`` -- native Ollama at the default (or
+      ``--judge-endpoint`` / ``$HOTATO_JUDGE_ENDPOINT``) endpoint;
+    * ``ollama:<base_url>#<model>`` -- native Ollama at ``base_url``;
+    * ``openai-compat:<base_url>#<model>`` -- any OpenAI-compatible server,
+      ``base_url`` up to and including ``/v1``.
+
+    Returns ``{"provider", "model", "endpoint"}`` (model/endpoint may be None for
+    ``ollama``). Raises ``ValueError`` on anything else (a usage error, exit 2).
+    """
+    text = (spec or "").strip()
+    kind, _, rest = text.partition(":")
+    kind = kind.strip().lower()
+    rest = rest.strip()
+    usage = ("expected ollama:<model>, ollama:<base_url>#<model> or "
+             "openai-compat:<base_url>#<model> (for example "
+             f"openai-compat:http://localhost:8000/v1#{DEFAULT_JUDGE_HF_MODEL})")
+    if kind == "ollama":
+        if rest.startswith(("http://", "https://")):
+            url, _, model = rest.partition("#")
+            if not model.strip():
+                raise ValueError(f"--judge {spec!r}: no model after '#'; {usage}")
+            return {"provider": "ollama", "model": model.strip(),
+                    "endpoint": url.strip()}
+        return {"provider": "ollama", "model": rest or None, "endpoint": None}
+    if kind == "openai-compat":
+        url, _, model = rest.partition("#")
+        if not url.strip().startswith(("http://", "https://")):
+            raise ValueError(f"--judge {spec!r}: no http(s) base URL; {usage}")
+        if not model.strip():
+            raise ValueError(f"--judge {spec!r}: no model after '#'; {usage}")
+        return {"provider": "openai-compat", "model": model.strip(),
+                "endpoint": url.strip()}
+    raise ValueError(f"--judge {spec!r}: unknown judge; {usage}")
+
+
+def make_judge(spec: str, *, egress_opt_in: bool = False,
+               timeout: float = 120.0) -> Judge:
+    """Build an open judge from a :func:`parse_judge_spec` value."""
+    parts = parse_judge_spec(spec)
+    if parts["provider"] == "openai-compat":
+        return OpenAICompatJudge(parts["model"] or "", parts["endpoint"] or "",
+                                 timeout=timeout, egress_opt_in=egress_opt_in)
+    return OllamaJudge(model=parts["model"], endpoint=parts["endpoint"],
+                       timeout=timeout, egress_opt_in=egress_opt_in)
+
+
+def judge_from_env(env: Optional[Dict[str, str]] = None) -> Optional[Judge]:
+    """The judge ``$HOTATO_JUDGE`` names, or None when it is unset. Off-machine
+    endpoints need ``$HOTATO_JUDGE_EGRESS_OPT_IN=1``."""
+    env = os.environ if env is None else env
+    spec = (env.get(JUDGE_ENV) or "").strip()
+    if not spec:
+        return None
+    judge = make_judge(spec, egress_opt_in=env.get(JUDGE_EGRESS_ENV) == "1")
+    judge.source = JUDGE_ENV  # type: ignore[attr-defined]
+    return judge
 
 
 class HostedJudge(Judge):
@@ -531,6 +1129,7 @@ class HostedJudge(Judge):
             url, data=_canonical(payload).encode("utf-8"), headers=headers,
             method="POST", timeout=self.timeout,
             unreachable_subject="hosted judge", failed_subject="hosted judge",
+            redirect_egress_opt_in=True,
         )
         try:
             data = json.loads(body)
@@ -547,15 +1146,55 @@ class ParseMiss(Exception):
     """The model output was not a usable categorical verdict object."""
 
 
-def parse_verdict(text: str) -> Dict[str, Any]:
+def schema_violation(obj: Any) -> Optional[str]:
+    """Why ``obj`` does not match :data:`VERDICT_JSON_SCHEMA`, or None when it
+    does. A small exact check of that one schema (stdlib only)."""
+    if not isinstance(obj, dict):
+        return "the reply is not a JSON object"
+    extra = sorted(set(obj) - {"verdict", "rationale", "citations"})
+    if extra:
+        return f"unexpected key(s) {extra}"
+    for key in ("verdict", "rationale", "citations"):
+        if key not in obj:
+            return f"missing key {key!r}"
+    if obj["verdict"] not in CATEGORICAL_VALUES:
+        return f"verdict {obj['verdict']!r} is not one of {list(CATEGORICAL_VALUES)}"
+    if not isinstance(obj["rationale"], str):
+        return "rationale is not a string"
+    if not isinstance(obj["citations"], list):
+        return "citations is not a list"
+    for i, c in enumerate(obj["citations"]):
+        if not isinstance(c, dict) or set(c) != {"turn", "quote"}:
+            return f"citation {i} is not exactly {{turn, quote}}"
+        if not isinstance(c["turn"], int) or isinstance(c["turn"], bool):
+            return f"citation {i} turn is not an integer"
+        if not isinstance(c["quote"], str):
+            return f"citation {i} quote is not a string"
+    return None
+
+
+def parse_verdict(text: str, *, strict: bool = False) -> Dict[str, Any]:
     """Parse one model response into ``{"verdict", "rationale", "citations"}``.
     Raises :class:`ParseMiss` if it is not JSON with a recognizable categorical
     verdict -- the caller retries once with a repair prompt, then treats a
     second miss as a :class:`JudgeError` (a judge that could not judge; never
-    a coin-flip and never a quiet abstention)."""
+    a coin-flip and never a quiet abstention).
+
+    ``strict`` (the open judges, which ask the server for the schema): the
+    whole reply must be one JSON object matching :data:`VERDICT_JSON_SCHEMA`;
+    no prose around it, no synonyms, no extra keys."""
     if not isinstance(text, str):
         raise ParseMiss("response is not text")
-    obj = _extract_json(text)
+    if strict:
+        try:
+            obj = json.loads(text.strip())
+        except json.JSONDecodeError as exc:
+            raise ParseMiss(f"the reply is not valid JSON ({exc.msg})") from exc
+        reason = schema_violation(obj)
+        if reason is not None:
+            raise ParseMiss(f"the reply does not match the verdict schema: {reason}")
+    else:
+        obj = _extract_json(text)
     if not isinstance(obj, dict):
         raise ParseMiss("response is not a JSON object")
     raw = obj.get("verdict")
@@ -637,13 +1276,14 @@ def _one_vote(judge: Judge, system: str, user: str) -> Dict[str, Any]:
     model that abstained. Routing it to ERROR keeps the abstention channel
     honest (INCONCLUSIVE is reserved for a well-formed ``inconclusive``
     verdict) and lets ``--gate`` block on it like every other could-not-run."""
+    strict = bool(getattr(judge, "strict_schema", False))
     raw = judge.complete(system, user)
     try:
-        return parse_verdict(raw)
+        return parse_verdict(raw, strict=strict)
     except ParseMiss:
         repaired = judge.complete(system, user + _REPAIR_SUFFIX)
         try:
-            return parse_verdict(repaired)
+            return parse_verdict(repaired, strict=strict)
         except ParseMiss as exc:
             raise JudgeError(
                 "the model did not return a parseable categorical verdict "
@@ -678,7 +1318,8 @@ def _aggregate(votes: List[str]) -> Dict[str, Any]:
 # =========================================================================
 
 def _evidence_present(rubric: Dict[str, Any], turns: List[Dict[str, Any]],
-                      spans: List[Dict[str, Any]]) -> Optional[str]:
+                      spans: List[Dict[str, Any]],
+                      knowledge: Optional[str] = None) -> Optional[str]:
     """Return a reason string if required evidence is absent, else None. This is
     the missing-evidence -> INCONCLUSIVE invariant, checked BEFORE any model
     call (a rubric that needs a transcript but has none is never guessed)."""
@@ -687,6 +1328,9 @@ def _evidence_present(rubric: Dict[str, Any], turns: List[Dict[str, Any]],
         return "required evidence absent: transcript (no turns supplied)"
     if "tool_trace" in ev and not spans:
         return "required evidence absent: tool_trace (no trace events supplied)"
+    if rubric.get("knowledge") == "required" and not (knowledge or "").strip():
+        return ("required evidence absent: knowledge source (none supplied; "
+                "pass --knowledge FILE)")
     return None
 
 
@@ -719,6 +1363,8 @@ def evaluate_rubric(
     cache: Optional["VerdictCache"] = None,
     no_cache: bool = False,
     sign: bool = False,
+    timing: Any = None,
+    knowledge: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Evaluate ONE (already-normalized) rubric against the supplied evidence and
     return a ``rubric.v1`` result dict (``deterministic: false`` + full
@@ -733,14 +1379,26 @@ def evaluate_rubric(
     * a cache hit -> the byte-identical stored verdict, ``cached: true``.
     * ``no_cache`` -> a fresh query that DIFFS against any cached verdict
       (``judge.drift``), surfacing drift.
+
+    ``knowledge`` is the knowledge-source text, read only by a rubric that
+    declares ``knowledge`` (rendered into its prompt, bound into its cache key
+    and recorded as ``input_refs.knowledge_sha256``).
     """
     rubric = validate_rubric_object(rubric)
+    if rubric["kind"] == CUSTOM_KIND:
+        return _evaluate_custom_rubric(rubric, transcript=transcript, trace=trace,
+                                       timing=timing)
     turns = _norm_turns(transcript)
     spans = _norm_spans(trace)
     transcript_sha = _sha256_json(turns) if transcript is not None else None
     trace_sha = _sha256_json(spans) if trace is not None else None
     result = _base_result(rubric)
-    result["input_refs"] = {"transcript_sha256": transcript_sha, "trace_sha256": trace_sha}
+    input_refs: Dict[str, Any] = {"transcript_sha256": transcript_sha,
+                                  "trace_sha256": trace_sha}
+    if rubric.get("knowledge"):
+        input_refs["knowledge_sha256"] = (_sha256_text(knowledge)
+                                          if knowledge else None)
+    result["input_refs"] = dict(input_refs)
 
     # 1. A human_rubric is never scored by a model.
     if rubric["kind"] == "human_rubric":
@@ -754,7 +1412,7 @@ def evaluate_rubric(
         return result
 
     # 2. Missing required evidence -> INCONCLUSIVE (no model call).
-    missing = _evidence_present(rubric, turns, spans)
+    missing = _evidence_present(rubric, turns, spans, knowledge)
     if missing is not None:
         result["status"] = "INCONCLUSIVE"
         result["rationale"] = missing
@@ -763,7 +1421,14 @@ def evaluate_rubric(
         return result
 
     if judge is None:
-        judge = OllamaJudge(model=rubric["evaluation"].get("model"))
+        judge = judge_from_env() or OllamaJudge(model=rubric["evaluation"].get("model"))
+    pinned = rubric["evaluation"].get("model")
+    if (pinned and getattr(judge, "source", None) == JUDGE_ENV
+            and judge.model != pinned):
+        import sys
+        print(f"notice: {JUDGE_ENV} judge model {judge.model!r} overrides the "
+              f"model {pinned!r} pinned in rubric {rubric['id']!r}",
+              file=sys.stderr)
 
     # Content addressing: cache_key = sha256(provider:model + prompt_sha256 + input_sha256).
     input_payload = {
@@ -777,6 +1442,10 @@ def evaluate_rubric(
         "transcript": turns,
         "trace": spans if "tool_trace" in rubric["evidence"] else [],
     }
+    if rubric.get("knowledge"):
+        # Bound into the cache key only for a rubric that reads it, so every
+        # rubric without ``knowledge`` keeps its existing content address.
+        input_payload["knowledge"] = knowledge or None
     input_sha = _sha256_json(input_payload)
     p_sha = prompt_sha256()
     model_id = judge.model
@@ -790,7 +1459,7 @@ def evaluate_rubric(
 
     # 4. Fresh query: run the model `repetitions` times, aggregate.
     system = _SYSTEM_PROMPT
-    user = _render_user_prompt(rubric, turns, spans)
+    user = _render_user_prompt(rubric, turns, spans, knowledge)
     reps = rubric["evaluation"]["repetitions"]
     try:
         digest = judge.model_digest()
@@ -844,9 +1513,14 @@ def evaluate_rubric(
             "confidence_required": conf_req,
             "citations": chosen["citations"],
         },
-        "input_refs": {"transcript_sha256": transcript_sha, "trace_sha256": trace_sha},
+        "input_refs": dict(input_refs),
         "review": _review_block(rubric, status, agg["disagreement"], agg["confidence"], conf_req),
     }
+    # Seed, response-schema hash and server fingerprint, for the judges that
+    # report them: part of the signed record, so a changed judge changes it.
+    provenance = getattr(judge, "provenance", None)
+    if callable(provenance):
+        record["judge"].update(provenance() or {})
     if rubric.get("dimension"):
         record["dimension"] = rubric["dimension"]
 
@@ -966,18 +1640,35 @@ def _diff_verdicts(cached: Dict[str, Any], fresh: Dict[str, Any]) -> Optional[Di
     f_sha = (fresh.get("judge") or {}).get("verdict_sha256") or _sha256_json(_signable(fresh))
     if c_sha == f_sha:
         return None
+    cj, fj = cached.get("judge") or {}, fresh.get("judge") or {}
+    judge_changed = {
+        k: {"cached": cj.get(k), "fresh": fj.get(k)}
+        for k in JUDGE_IDENTITY_FIELDS if cj.get(k) != fj.get(k)
+    }
     return {
         "changed": True,
         "cached_status": cached.get("status"),
         "fresh_status": fresh.get("status"),
-        "cached_votes": (cached.get("judge") or {}).get("votes"),
-        "fresh_votes": (fresh.get("judge") or {}).get("votes"),
+        "cached_votes": cj.get("votes"),
+        "fresh_votes": fj.get("votes"),
         "cached_verdict_sha256": c_sha,
         "fresh_verdict_sha256": f_sha,
+        # Which parts of the judge itself differ from the one that produced the
+        # cached verdict (model, weights digest, prompt, seed, schema, server).
+        # Empty when the same judge simply answered differently.
+        "judge_changed": judge_changed,
         "note": ("the fresh model verdict differs from the cached one -- the "
                  "model call is not claimed deterministic; only cached replay is "
                  "byte-identical"),
     }
+
+
+# The judge fields a re-score compares to say whether the judge itself changed.
+JUDGE_IDENTITY_FIELDS = (
+    "provider", "model", "model_digest", "prompt_id", "prompt_version",
+    "prompt_sha256", "seed", "response_schema_sha256", "system_fingerprint",
+    "served_model",
+)
 
 
 # =========================================================================
@@ -994,6 +1685,8 @@ def evaluate_rubric_lane(
     no_cache: bool = False,
     gate: bool = False,
     sign: bool = False,
+    timing: Any = None,
+    knowledge: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Evaluate a whole rubric lane and return a ``rubric.v1`` envelope. ADVISORY
     by default (``exit_code`` 0 regardless of verdicts); ``gate=True`` makes any
@@ -1003,7 +1696,8 @@ def evaluate_rubric_lane(
     into a deterministic count and never emits an ``overall_score``."""
     results = [
         evaluate_rubric(r, transcript=transcript, trace=trace, judge=judge,
-                        cache=cache, no_cache=no_cache, sign=sign)
+                        cache=cache, no_cache=no_cache, sign=sign, timing=timing,
+                        knowledge=knowledge)
         for r in rubrics
     ]
     return rubric_envelope(results, gate=gate)
@@ -1233,6 +1927,7 @@ def calibrate(
             "abstain": "INCONCLUSIVE or ERROR counts as an abstention, not a disagreement",
         },
         "judge": {"model": model_id, "model_digest": model_digest,
+                  "provider": judge.provider if judge is not None else "ollama",
                   "prompt_id": PROMPT_ID, "prompt_version": PROMPT_VERSION,
                   "prompt_sha256": prompt_sha256(), "temperature": 0},
         "counts": {
@@ -1249,6 +1944,120 @@ def calibrate(
                  "and (via the verdict cache) the same verdicts."),
         "per_item": per_item,
     }
+
+
+# =========================================================================
+# Calibration on review-queue labels: per-rubric agreement, never pooled
+# =========================================================================
+
+# Below this many counted labels a rubric reads INCONCLUSIVE: the counts are
+# reported, the agreement fraction and its interval are withheld.
+REVIEW_MIN_N = 10
+
+
+def load_review_labels(directory: str) -> List[Dict[str, Any]]:
+    """Every review-queue label file in ``directory`` (written by the
+    ``hotato console`` review queue), strictly validated. A missing
+    directory, no label file, or a malformed/edited file raises
+    ``ValueError`` (exit 2)."""
+    from .review_labels import load_labels
+
+    return load_labels(directory)
+
+
+def review_agreement(labels: List[Dict[str, Any]], *,
+                     source: Optional[str] = None) -> Dict[str, Any]:
+    """Per-rubric agreement between the automated verdict each label reviews
+    and the human label, with ``n`` and a Wilson 95% interval per rubric.
+
+    There is no pooled number across rubrics. A reviewer who labelled the
+    same rubric on the same call more than once counts once (their latest
+    label, by ``created_at`` then ``label_id``); superseded labels are
+    counted in ``source.superseded``. A rubric with fewer than
+    :data:`REVIEW_MIN_N` counted labels is ``INCONCLUSIVE``: ``n`` and the
+    agree/disagree counts are shown, ``agreement`` and ``wilson_95`` are
+    ``None``."""
+    from .simulate import _wilson_ci
+
+    latest: Dict[Any, Dict[str, Any]] = {}
+    for lab in labels:
+        key = (lab["subject"], lab["rubric_id"], lab["reviewer"])
+        held = latest.get(key)
+        if held is None or ((lab["created_at"], lab["label_id"])
+                            > (held["created_at"], held["label_id"])):
+            latest[key] = lab
+    counted = sorted(latest.values(),
+                     key=lambda lab: (lab["rubric_id"], lab["subject"],
+                                      lab["reviewer"]))
+    by_rubric: Dict[str, List[Dict[str, Any]]] = {}
+    for lab in counted:
+        by_rubric.setdefault(lab["rubric_id"], []).append(lab)
+
+    rubrics = []
+    for rubric_id in sorted(by_rubric):
+        group = by_rubric[rubric_id]
+        n = len(group)
+        agree = sum(1 for lab in group
+                    if lab["label"] == lab["automated_verdict"])
+        measured = n >= REVIEW_MIN_N
+        rubrics.append({
+            "rubric_id": rubric_id,
+            "status": "MEASURED" if measured else "INCONCLUSIVE",
+            "n": n,
+            "agree": agree,
+            "disagree": n - agree,
+            "agreement": (agree / n) if measured else None,
+            "wilson_95": _wilson_ci(agree, n) if measured else None,
+            "human_labels": {
+                "pass": sum(1 for lab in group if lab["label"] == "pass"),
+                "fail": sum(1 for lab in group if lab["label"] == "fail"),
+            },
+            "automated_sources": sorted({lab["automated_source"]
+                                         for lab in group}),
+            "calls": len({lab["subject"] for lab in group}),
+            "reviewers": sorted({lab["reviewer"] for lab in group}),
+        })
+    return {
+        "schema": "hotato.review-agreement.v1",
+        "source": {
+            "review_labels": source,
+            "label_files": len(labels),
+            "counted": len(counted),
+            "superseded": len(labels) - len(counted),
+        },
+        "method": {
+            "agreement": "per rubric: counted labels where the human label "
+                         "equals the automated verdict / counted labels",
+            "interval": "Wilson score interval, 95% (z=1.96)",
+            "min_n": REVIEW_MIN_N,
+            "below_min_n": "INCONCLUSIVE: n and counts shown, no agreement "
+                           "fraction and no interval",
+            "dedupe": "latest label per (call, rubric, reviewer)",
+            "pooling": "none: every rubric is reported on its own",
+        },
+        "rubrics": rubrics,
+    }
+
+
+def render_review_agreement_text(report: Dict[str, Any]) -> str:
+    """One line per rubric: n, agree/disagree, then the agreement with its
+    Wilson 95% interval, or INCONCLUSIVE under the n floor."""
+    src = report["source"]
+    lines = [
+        f"review-label calibration: {src['label_files']} label file(s), "
+        f"{src['counted']} counted ({src['superseded']} superseded); "
+        "per rubric, no pooled number"
+    ]
+    for r in report["rubrics"]:
+        head = (f"  {r['rubric_id']}: n={r['n']} agree={r['agree']} "
+                f"disagree={r['disagree']}")
+        if r["status"] == "INCONCLUSIVE":
+            lines.append(f"{head}  INCONCLUSIVE (n < {REVIEW_MIN_N})")
+        else:
+            ci = r["wilson_95"]
+            lines.append(f"{head}  agreement={r['agreement']:.3f} "
+                         f"Wilson 95% [{ci['low']:.3f}, {ci['high']:.3f}]")
+    return "\n".join(lines) + "\n"
 
 
 # =========================================================================
@@ -1284,10 +2093,15 @@ def render_run_text(envelope: Dict[str, Any]) -> str:
 __all__ = [
     "SCHEMA", "KIND", "PROMPT_ID", "PROMPT_VERSION", "CATEGORICAL_VALUES",
     "STATUSES", "EVIDENCE_KINDS", "AGGREGATION", "DEFAULT_JUDGE_MODEL",
+    "DEFAULT_JUDGE_HF_MODEL", "DEFAULT_JUDGE_MODEL_LICENSE", "JUDGE_SEED",
+    "VERDICT_JSON_SCHEMA", "OpenAICompatJudge", "parse_judge_spec", "make_judge",
+    "judge_from_env", "schema_violation", "response_schema_sha256",
     "DEFAULT_OLLAMA_ENDPOINT", "ENDPOINT_ENV", "MODEL_ENV",
     "JudgeError", "EgressRefused", "ParseMiss",
     "Judge", "OllamaJudge", "HostedJudge", "VerdictCache",
     "prompt_sha256", "validate_rubric_object", "load_rubrics_file",
     "parse_verdict", "evaluate_rubric", "evaluate_rubric_lane",
     "rubric_envelope", "load_labeled_corpus", "calibrate", "render_run_text",
+    "REVIEW_MIN_N", "load_review_labels", "review_agreement",
+    "render_review_agreement_text",
 ]

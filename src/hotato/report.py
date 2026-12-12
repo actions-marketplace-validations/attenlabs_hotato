@@ -96,6 +96,7 @@ import math
 import os
 from typing import Any, Optional
 
+from . import latency_stages as _latency_stages
 from ._engine.score import ScoreConfig
 from ._stats import dist_summary
 from .acoustic import (
@@ -104,6 +105,7 @@ from .acoustic import (
 from .acoustic import (
     acoustic_report_split as _acoustic_report_split,
 )
+from .attribution import footer_html as _attribution_footer
 from .core import (
     LIMITS,
     _bundled_audio_path,
@@ -848,6 +850,26 @@ def _assertions_headline(assertions: dict, rubric: Optional[dict] = None):
     return headline, d_inconclusive
 
 
+def _custom_evidence_text(block: dict) -> str:
+    """The checked citations of a custom metric result, as one short line."""
+    parts = []
+    for ev in block.get("evidence") or []:
+        if "turn" in ev:
+            q = ev.get("quote")
+            parts.append(f'turn {ev["turn"]}' + (f': "{q}"' if q else ""))
+        elif "span_id" in ev:
+            parts.append(f'trace {ev["span_id"]}')
+        elif "event" in ev:
+            parts.append(f'event {ev["event"]} {ev.get("field", "")}')
+    return " · ".join(parts)
+
+
+def _custom_label(block: dict) -> str:
+    """'custom metric NAME vN · SOURCE' -- names the plugin code behind a result."""
+    return (f'custom metric {block.get("metric", "")} v{block.get("version", 1)}'
+            f' · {block.get("source", "")}')
+
+
 def _assertion_kind_body(r: dict) -> str:
     """Kind-specific fields already present on THIS result -- nothing here is
     recomputed or fabricated; a field the result did not carry (e.g. a
@@ -913,6 +935,13 @@ def _assertion_kind_body(r: dict) -> str:
             parts.append(
                 f'<div class="asrtline mono">{met} of {of} predicate(s) met</div>'
             )
+
+    elif kind == "custom":
+        block = r.get("custom") or {}
+        parts.append(f'<div class="asrtline mono">{_esc(_custom_label(block))}</div>')
+        ev = _custom_evidence_text(block)
+        if ev:
+            parts.append(f'<div class="asrtline mono">evidence: {_esc(ev)}</div>')
 
     return "".join(parts)
 
@@ -1362,6 +1391,14 @@ def _judge_card(r: dict) -> str:
                 q = c.get("quote", "")
                 parts.append(f'turn {_esc(str(c.get("turn", "")))}: “{_esc(q)}”')
         cite_html = ('<div class="jcite mono">cites ' + " · ".join(parts) + '</div>')
+    custom_html = ""
+    custom = r.get("custom")
+    if isinstance(custom, dict):
+        ev = _custom_evidence_text(custom)
+        custom_html = (f'<div class="jcite mono">{_esc(_custom_label(custom))}'
+                       ' · model and temperature declared by the plugin</div>')
+        if ev:
+            custom_html += f'<div class="jcite mono">evidence: {_esc(ev)}</div>'
     rev = r.get("review") or {}
     review_html = ""
     if rev.get("human_required"):
@@ -1376,13 +1413,13 @@ def _judge_card(r: dict) -> str:
     return (
         '<div class="jcard" style="border-left:3px solid ' + _C["ember"] + '">'
         '<div class="achead">'
-        f'<div><span class="kindtag mono">rubric</span> '
+        f'<div><span class="kindtag mono">{"rubric · custom" if custom_html else "rubric"}</span> '
         f'<span class="mono aid">{_esc(r.get("id", ""))}</span> '
         '<span class="detflag mono">deterministic:false</span></div>'
         f'<div class="chip small" style="background:{chip_c}">{_esc(status)}</div>'
         '</div>'
         f'<div class="jprov mono">{prov}</div>'
-        f'{rationale_html}{cite_html}{review_html}{drift_html}'
+        f'{rationale_html}{custom_html}{cite_html}{review_html}{drift_html}'
         '</div>'
     )
 
@@ -1940,6 +1977,12 @@ def _forensic_block(models: list, assertions: Optional[dict],
     if trace is None:
         return None
     block: dict = {"latency_waterfall": _latency_waterfall(trace)}
+    # Per-stage latency (STT / LLM / TTS / end to end, P50/P95 over turns):
+    # present only when the spans carry recognized stage spans (Pipecat /
+    # LiveKit shapes), so a trace without them renders exactly as before.
+    stages = _latency_stages.compute(trace)
+    if stages["recognized"]:
+        block["latency_stages"] = stages
     interrupted = _interrupted_speech(trace)
     if interrupted:
         block["interrupted_speech"] = interrupted
@@ -2014,6 +2057,27 @@ def _forensic_section(forensic: dict) -> str:
             '<table class="fxtab"><thead><tr><th>hop</th><th>latency</th>'
             f'<th>derived from</th></tr></thead><tbody>{"".join(rows)}</tbody></table>')
 
+    ls = forensic.get("latency_stages")
+    if ls is not None:
+        rows = []
+        for row in ls["stages"]:
+            p50, p95 = _latency_stages.stage_cells(row)
+            cls = "" if row["status"] == "measured" else ' class="fx-nc"'
+            rows.append(
+                '<tr>'
+                f'<td>{_esc(row["label"])}</td>'
+                f'<td{cls}>{_esc(p50)}</td>'
+                f'<td{cls}>{_esc(p95)}</td>'
+                f'<td>{row["n"]}</td>'
+                '</tr>')
+        parts.append(
+            f'<div class="fx-sub">Per-stage latency ({ls["turn_count"]} turn(s); '
+            f'{_esc(ls["turn_basis"])}; nearest-rank, under '
+            f'{ls["min_turns"]} measured turns INCONCLUSIVE)</div>')
+        parts.append(
+            '<table class="fxtab"><thead><tr><th>stage</th><th>P50</th>'
+            f'<th>P95</th><th>n</th></tr></thead><tbody>{"".join(rows)}</tbody></table>')
+
     interrupted = forensic.get("interrupted_speech")
     if interrupted:
         items = []
@@ -2071,6 +2135,19 @@ def _forensic_md(forensic: dict) -> list:
         L.append(_md_row(["---"] * 3))
         for h in wf["hops"]:
             L.append(_md_row([h["label"], _fx_ms(h["ms"]), h["basis"]]))
+        L.append("")
+    ls = forensic.get("latency_stages")
+    if ls is not None:
+        L.append("### Per-stage latency")
+        L.append("")
+        L.append(f"{ls['turn_count']} turn(s); {ls['turn_basis']}; nearest-rank, "
+                 f"under {ls['min_turns']} measured turns INCONCLUSIVE.")
+        L.append("")
+        L.append(_md_row(["stage", "P50", "P95", "n"]))
+        L.append(_md_row(["---"] * 4))
+        for row in ls["stages"]:
+            p50, p95 = _latency_stages.stage_cells(row)
+            L.append(_md_row([row["label"], p50, p95, str(row["n"])]))
         L.append("")
     interrupted = forensic.get("interrupted_speech")
     if interrupted:
@@ -3192,7 +3269,7 @@ def _render_page(env: dict, models: list, cfg: ScoreConfig,
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
         f"<title>{title}</title>"
         f"<meta name=\"description\" content=\"{_esc(desc)}\">"
-        f"<style>{style_css}</style></head><body>{body}</body></html>\n"
+        f"<style>{style_css}</style></head><body>{body}{_attribution_footer()}</body></html>\n"
     )
 
 
@@ -3230,10 +3307,17 @@ def _md_row(cells) -> str:
 def _assertion_md_row(r: dict) -> str:
     """One result as a Markdown table row (id, kind, status, deterministic,
     detail) -- the same cells used by the flat table and the scorecard."""
+    detail = r.get("reason", "")
+    custom = r.get("custom")
+    if isinstance(custom, dict):
+        ev = _custom_evidence_text(custom)
+        detail = " -- ".join(x for x in (_custom_label(custom),
+                                         f"evidence: {ev}" if ev else "",
+                                         detail) if x).replace("|", "\\|")
     return _md_row([
         r.get("id", ""), r.get("kind", ""), r.get("status", ""),
         str(bool(r.get("deterministic", True))).lower(),
-        r.get("reason", ""),
+        detail,
     ])
 
 
@@ -3313,9 +3397,14 @@ def _judge_shelf_md(rubric: dict) -> list:
         if digest:
             model = f"{model}@{digest[:12]}"
         cached = "cached" if j.get("cached") else "fresh"
+        rationale = r.get("rationale") or ""
+        custom = r.get("custom")
+        if isinstance(custom, dict):
+            model = f"{model} (declared by the plugin)"
+            rationale = f"{_custom_label(custom)} -- {rationale}"
         L.append(_md_row([
             r.get("id", ""), r.get("status", ""), "false", model, cached,
-            (r.get("rationale") or "").replace("|", "\\|"),
+            rationale.replace("|", "\\|"),
         ]))
     L.append("")
     return L
@@ -3654,8 +3743,8 @@ def _render_md(env: dict, models: list, cfg: ScoreConfig,
     L.append(f"- Reproducible. {LIMITS['reproducible']}")
     L.append(f"- Ceiling. {LIMITS['ceiling']}")
     L.append("- Out of scope: " + "; ".join(LIMITS["does_not_do"]) + ".")
-    L.append("- Frame-level evidence: `hotato export` writes frames.csv; "
-             "`hotato run --dump-frames` writes the same frames as JSON.")
+    L.append("- Frame-level evidence: `hotato check WAV --format csv --out DIR` "
+             "writes frames.csv.")
     L.append("")
     L.append("Reproducible timing measurements with an exposed method and an "
              "explicit ceiling. No accuracy score.")

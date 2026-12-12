@@ -4,14 +4,18 @@ Typed TypeScript client for [hotato](https://github.com/attenlabs/hotato), local
 
 ## Install
 
-Build from source in this repo (npm publish is a separate step):
+```bash
+npm install @hotato/sdk
+```
+
+Node 18.17 or newer. The package ships ES modules with type declarations.
+
+To build from a checkout instead:
 
 ```bash
 cd sdk/typescript
 npm install && npm run build
 ```
-
-Depend on it with `"@hotato/sdk": "file:../hotato/sdk/typescript"`.
 
 The client launches `hotato` from PATH (`pip install hotato`). `hotatoBin` accepts any launcher:
 
@@ -46,7 +50,5 @@ for (const r of report.results) {
 }
 process.exit(exitCode);
 ```
-
-Counterexample capsules ride the same contract: `compileCounterexample`, `verifyCounterexample`, and `predicate` (git-bisect semantics; exit 1 resolves `{ failurePresent: true }`).
 
 Exit code 2 is a refusal and rejects with `RefusalError` carrying the CLI's parsed error JSON; unexpected failures reject with `HotatoError` (exit code, stderr, full argv). Zero runtime dependencies: `node:child_process` and the type layer only.

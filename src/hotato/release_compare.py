@@ -20,10 +20,10 @@ compared (digest-exact, never a fuzzy name match).
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional
 
 from .fleet.registry import DEFAULT_HOME, Registry
-from .serve.data import _new_vs_fixed, _release_rollup
 
 __all__ = [
     "KIND",
@@ -35,7 +35,153 @@ __all__ = [
 KIND = "hotato.release-compare"
 VERSION = 1
 
+# The registry rollup this comparison reads. These helpers were part of the
+# retired local console (hotato.serve.data); only the release rollup lives on.
 _DIMS = ("outcome", "policy", "conversation", "speech", "reliability")
+ORIGINS = ("real", "simulated", "fixture")
+_ALL = 1_000_000
+_SPARSE_N = 5
+DIMENSIONS = _DIMS
+
+
+def _empty_dim_counts() -> "OrderedDict[str, Dict[str, int]]":
+    return OrderedDict((d, {"PASS": 0, "FAIL": 0, "INCONCLUSIVE": 0}) for d in DIMENSIONS)
+
+
+def _aggregate_status(counts: Dict[str, int]) -> Optional[str]:
+    """Collapse per-status counts for ONE dimension to a single honest verdict:
+    any FAIL -> FAIL; else any PASS with zero INCONCLUSIVE -> PASS; else any
+    INCONCLUSIVE -> INCONCLUSIVE; else ``None`` (no evaluation on this
+    dimension). Never upgrades an inconclusive dimension to PASS."""
+    if counts.get("FAIL", 0) > 0:
+        return "FAIL"
+    if counts.get("PASS", 0) > 0 and counts.get("INCONCLUSIVE", 0) == 0:
+        return "PASS"
+    if counts.get("INCONCLUSIVE", 0) > 0:
+        return "INCONCLUSIVE"
+    return None
+
+
+
+def _evals_by_dimension(evals: List[dict]) -> "OrderedDict[str, Dict[str, int]]":
+    counts = _empty_dim_counts()
+    for e in evals:
+        d = e.get("dimension")
+        s = e.get("status")
+        if d in counts and s in ("PASS", "FAIL", "INCONCLUSIVE"):
+            counts[d][s] += 1
+    return counts
+
+
+def _run_ids(runs: List[dict]) -> List[str]:
+    return [r["run_id"] for r in runs if r.get("run_id")]
+
+
+def _conversations_for_runs(reg: Registry, ws: str, runs: List[dict]) -> List[dict]:
+    convs: List[dict] = []
+    for rid in _run_ids(runs):
+        convs.extend(reg.list_conversations(ws, run_id=rid, limit=_ALL))
+    return convs
+
+
+def _evals_for_conversations(reg: Registry, ws: str, convs: List[dict]) -> List[dict]:
+    evals: List[dict] = []
+    for c in convs:
+        cid = c.get("conversation_id")
+        if cid:
+            evals.extend(reg.list_evaluations(ws, conversation_id=cid, limit=_ALL))
+    return evals
+
+
+def _origin_split(convs: List[dict]) -> "OrderedDict[str, int]":
+    """Conversation counts per origin, real and simulated ALWAYS separate; any
+    other/absent origin lands in its own bucket rather than being folded into
+    real (invariant 5: never conflate synthetic with real)."""
+    split: "OrderedDict[str, int]" = OrderedDict((o, 0) for o in ORIGINS)
+    for c in convs:
+        o = c.get("origin") or "unspecified"
+        split[o] = split.get(o, 0) + 1
+    return split
+
+
+
+def _release_rollup(reg: Registry, ws: str, release_id: Optional[str]) -> dict:
+    """Per-release rollup from suites/runs/conversations/evaluations: scenario +
+    run counts, per-dimension PASS/FAIL/INCONCLUSIVE, inconclusive total, origin
+    split (never merged), and a per-(scenario,dimension) status map used to diff
+    against the previous release. Sparse data is flagged, not smoothed."""
+    if not release_id:
+        return {
+            "release_id": None, "runs": 0, "scenarios": 0, "conversations": 0,
+            "evaluations": 0, "dim_counts": _empty_dim_counts(),
+            "failures_by_dimension": {d: 0 for d in DIMENSIONS},
+            "inconclusive_total": 0, "origin_split": _origin_split([]),
+            "sparse": False, "scenario_dim_status": {},
+        }
+    runs = reg.list_runs(ws, release_id=release_id, limit=_ALL)
+    run_scn = {r["run_id"]: r.get("scenario_id") for r in runs}
+    scenario_ids = sorted({s for s in run_scn.values() if s})
+    convs = _conversations_for_runs(reg, ws, runs)
+    conv_run = {c["conversation_id"]: c.get("run_id") for c in convs}
+    evals = _evals_for_conversations(reg, ws, convs)
+    dim_counts = _evals_by_dimension(evals)
+
+    # per-(scenario, dimension) aggregate: conv -> run -> scenario
+    per_key: Dict[tuple, Dict[str, int]] = {}
+    for e in evals:
+        cid = e.get("conversation_id")  # present on every evaluations row
+        rid = conv_run.get(cid)
+        scn = run_scn.get(rid)
+        d = e.get("dimension")
+        if not scn or d not in DIMENSIONS:
+            continue
+        key = (scn, d)
+        bucket = per_key.setdefault(key, {"PASS": 0, "FAIL": 0, "INCONCLUSIVE": 0})
+        if e.get("status") in bucket:
+            bucket[e["status"]] += 1
+    scenario_dim_status = {
+        f"{scn}\t{d}": _aggregate_status(c) for (scn, d), c in per_key.items()
+    }
+
+    return {
+        "release_id": release_id,
+        "runs": len(runs),
+        "scenarios": len(scenario_ids),
+        "scenario_ids": scenario_ids,
+        "conversations": len(convs),
+        "evaluations": len(evals),
+        "dim_counts": dim_counts,
+        "failures_by_dimension": {d: dim_counts[d]["FAIL"] for d in DIMENSIONS},
+        "inconclusive_total": sum(dim_counts[d]["INCONCLUSIVE"] for d in DIMENSIONS),
+        "origin_split": _origin_split(convs),
+        "sparse": 0 < len(convs) < _SPARSE_N,
+        "sample_n": len(convs),
+        "scenario_dim_status": scenario_dim_status,
+    }
+
+
+def _new_vs_fixed(current: dict, previous: dict) -> dict:
+    """Diff the current vs previous release at (scenario, dimension) granularity.
+    Only keys present in BOTH releases are diffed -- a scenario the previous
+    release never ran is new coverage, not a regression, and is reported
+    separately. Honest: no invented baseline."""
+    cur = current.get("scenario_dim_status", {})
+    prev = previous.get("scenario_dim_status", {})
+    new_failures, fixed = [], []
+    for key, cur_status in cur.items():
+        prev_status = prev.get(key)
+        if prev_status is None:
+            continue  # no comparable prior result
+        scn, dim = key.split("\t", 1)
+        if cur_status == "FAIL" and prev_status == "PASS":
+            new_failures.append({"scenario_id": scn, "dimension": dim})
+        elif cur_status == "PASS" and prev_status == "FAIL":
+            fixed.append({"scenario_id": scn, "dimension": dim})
+    new_failures.sort(key=lambda x: (x["scenario_id"], x["dimension"]))
+    fixed.sort(key=lambda x: (x["scenario_id"], x["dimension"]))
+    return {"new_failures": new_failures, "fixed": fixed,
+            "comparable": bool(prev)}
+
 
 
 def _release_digests(reg: Registry, ws: str, release_id: str) -> Optional[Dict[str, Any]]:

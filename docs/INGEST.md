@@ -4,7 +4,7 @@ Wire a webhook to `hotato ingest` once, and every completed call is
 scanned for **candidate** turn-taking moments, automatically.
 
 `ingest` surfaces candidates; you decide which matter and promote them
-with `hotato fixture create` -- the yield/hold label always comes from
+with `hotato pin` -- the yield/hold label always comes from
 you.
 
 Built by **composition**, adding only a per-stack webhook parser:
@@ -20,7 +20,7 @@ write a candidate report     ->  JSON always; --out an HTML report (optional)
 
 - **You own the trigger.** Wire it to a webhook handler, a serverless
   function, or a cron over your call log. It runs offline, self-hosted;
-  the only network call is the same fetch `hotato capture` already makes.
+  the only network call is the same fetch `hotato scan --from` makes.
 - **You own the label.** A candidate is a timing event. Only you know
   whether a caller sound was "mhm" or "stop," so the label is yours.
 
@@ -30,6 +30,10 @@ write a candidate report     ->  JSON always; --out an HTML report (optional)
 hotato ingest --stack {vapi|retell|twilio|livekit|pipecat} \
     (--event PAYLOAD.json | --call-id ID | --recording-sid RE...) \
     [--out report.html] [--format text|json] [--allow-mono] [--top N] [--min-gap S]
+
+hotato ingest --stack deepgram --event EVENTS.jsonl \
+    (--stereo CALL.wav | --caller CALLER.wav --agent AGENT.wav) \
+    [--keep DIR] [--out report.html] [--format text|json] [--top N] [--min-gap S]
 ```
 
 - **Exit 0** -- ran (candidates reported, possibly zero).
@@ -88,9 +92,10 @@ unconfirmed field is parsed **defensively** -- missing, never fabricated.
 | **twilio** | `recordingStatusCallback` | `RecordingSid` (confirmed; form-encoded body) | `TWILIO_ACCOUNT_SID` + `TWILIO_AUTH_TOKEN` |
 | **livekit** | egress webhook | `egressInfo.fileResults[].location` / `.filename` (defensive) | none -- egress lands in your storage |
 | **pipecat** | your own event | `recording_path` / `recording_url` (defensive) | none -- you produced the file |
+| **deepgram** | none (no webhook, no call history) | the agent's own event log of Deepgram server messages (`--event`) | none -- you recorded the audio |
 
 For **vapi / retell / twilio**, `ingest` extracts the identifier and
-delegates the fetch to the same adapter `hotato capture` uses
+delegates the fetch to the same adapter `hotato scan --from` uses
 ([ADAPTER-STATUS.md](ADAPTER-STATUS.md)) -- the recording URL always comes
 from that validated fetch, not the raw payload.
 
@@ -110,6 +115,33 @@ hotato ingest --stack twilio --recording-sid RE... --format json       # + TWILI
 hotato ingest --stack pipecat --event event.json                        # local file
 ```
 
+### Deepgram Voice Agent: the agent's own recording and event log
+
+Deepgram's Voice Agent API is a live WebSocket and keeps no call history, so
+there is nothing to fetch. The agent process has what is needed: the audio it
+sent and played (one two-channel WAV, caller on channel 0 and agent on
+channel 1, or two mono WAVs at one sample rate) and the server messages it
+received, logged one JSON object per line with a client timestamp
+(`t_sec`, or `timestamp` in epoch seconds/ms or ISO 8601):
+
+```json
+{"t_sec": 0.0, "message": {"type": "Welcome", "request_id": "req-123"}}
+{"t_sec": 2.5, "message": {"type": "ConversationText", "role": "user", "content": "Where is my order?"}}
+{"t_sec": 3.0, "message": {"type": "AgentStartedSpeaking", "total_latency": 0.45}}
+```
+
+```bash
+hotato ingest --stack deepgram --event events.jsonl --stereo call.wav --keep calls/
+```
+
+The scan runs on the two-channel WAV as for any other stack. With `--keep`,
+the WAV and a `hotato.call-record.v1` record (transcript, function calls,
+`UserStartedSpeaking` / `AgentStartedSpeaking` / `AgentAudioDone` times and
+latencies) are written as `calls/deepgram__<request_id>.wav` and
+`.call.json`; `--format json` also carries the record as `call_record`. The
+audio paths are your own files, read directly. Nothing touches the network.
+Setup per provider: [INTEGRATIONS.md](INTEGRATIONS.md).
+
 ## From a candidate to a regression test
 
 `ingest` finds the moment; you decide what should have happened and
@@ -118,10 +150,10 @@ freeze it:
 ```bash
 # 1. ingest surfaces a candidate at t=42.18s in a call recording
 # 2. you listen, decide the agent should have yielded, and promote it:
-hotato fixture create --stereo call.wav --onset 42.18 \
+hotato pin --stereo call.wav --onset 42.18 \
     --expect yield --id refund-cutoff-001 --out tests/hotato
 # 3. it is now a permanent test:
-hotato run --scenarios tests/hotato/scenarios --audio tests/hotato/audio
+hotato prove --contracts tests/hotato
 ```
 
 See [BAD-CALL-TO-CI.md](BAD-CALL-TO-CI.md) for the full loop.
@@ -130,6 +162,6 @@ See [BAD-CALL-TO-CI.md](BAD-CALL-TO-CI.md) for the full loop.
 
 Discovery needs one party per channel to attribute overlap. `--allow-mono`
 (or `HOTATO_ALLOW_MONO=1`) lets the *fetch* pull a mono-only recording on
-retell/twilio (matching `hotato capture`), but a mono mix still reports
+retell/twilio (matching `hotato scan --from`), but a mono mix still reports
 **not-scorable** (exit 2): overlap can't split between caller and agent.
 Record dual-channel for candidates.

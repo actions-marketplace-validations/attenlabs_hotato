@@ -240,7 +240,7 @@ def _capture_origin(path: str, *, stack: Optional[str],
         return {
             "kind": "frozen_regression",
             "note": (
-                "this recording is a previously-created hotato fixture clip "
+                "this recording is a clip pinned earlier "
                 f"({os.path.basename(frozen)}), not a live call: a pinned "
                 "regression, not fresh evidence"
             ),
@@ -495,10 +495,11 @@ def run_investigate(
     # `contract create` itself checks, since this discovery is aimed at
     # producing a contract -- a false-confident pass here would ship as a
     # false-confident pass there too.
+    shared: dict = {}  # trust's one frame pass, reused by the scan below
     trust_rep = _trust.trust_report(
         path, caller_channel=caller_channel, agent_channel=agent_channel,
         cfg=cfg, mode=_trust.VERDICT_MODE_CONTRACT,
-        channel_map_confirmed=channel_map_confirmed,
+        channel_map_confirmed=channel_map_confirmed, frames_out=shared,
     )
 
     # Acoustic health: per-channel signal measures (SNR estimate, percent
@@ -521,7 +522,7 @@ def run_investigate(
         # covers more gracefully -- so a not-scorable input never reaches it.
         scan_result = _scan.scan_recording(
             path, caller_channel=caller_channel, agent_channel=agent_channel,
-            cfg=cfg, min_gap_sec=min_gap,
+            cfg=cfg, min_gap_sec=min_gap, frames=shared.get("frames"),
         )
         candidates = scan_result["candidates"]
         scan_note = scan_result["note"]
@@ -600,7 +601,7 @@ def run_investigate(
         next_cmds.append({
             "rank": i,
             "ref": ref,
-            "command": (f"hotato investigate label {shlex.quote(ref)} "
+            "command": (f"hotato pin --promote {shlex.quote(ref)} "
                         "--expect yield"),
         })
 
@@ -785,7 +786,7 @@ def run_investigate_transcript(
         next_cmds.append({
             "rank": i,
             "ref": ref,
-            "command": (f"hotato investigate label {shlex.quote(ref)} "
+            "command": (f"hotato pin --promote {shlex.quote(ref)} "
                         "--expect yield"),
         })
 
@@ -933,7 +934,7 @@ def render_text(result: dict, *, show_all: bool = False) -> str:
     from . import scan as _scan
 
     t = result["trust"]
-    lines = [f"hotato investigate [run {result['run']}]: {result['source']}"]
+    lines = [f"hotato check --rank [run {result['run']}]: {result['source']}"]
 
     # No catch to lead with (not scorable): keep the caveat-first report
     # -- capture origin, input health, the reason, and the fix.
@@ -990,8 +991,8 @@ def render_text(result: dict, *, show_all: bool = False) -> str:
     elif len(nexts) > 1:
         more = len(nexts) - 1
         lines.append(
-            f"  {more} more candidate(s). See all: hotato investigate "
-            f"{_investigate_input_ref(result)} --all"
+            f"  {more} more candidate(s). See all: hotato check "
+            f"{_investigate_input_ref(result)} --rank --all"
         )
     lines.append(f"  state remembered at: {result['state_path']}")
     return "\n".join(lines)
@@ -1040,7 +1041,7 @@ def run_investigate_label(
     this command and chose ``--expect``.
 
     ``reviewer`` names that human (falling back to the env default --
-    ``HOTATO_REVIEWER``/``USER``/``USERNAME`` -- when omitted); it is bound
+    ``HOTATO_REVIEWER``, else ``"unsigned"``; never the OS login -- when omitted); it is bound
     into the minted label-record AND the produced contract's
     ``identity.reviewer`` (see :func:`hotato.contract.create_contract`).
     Absent any signing key, minting never crashes and never fabricates a
@@ -1148,21 +1149,17 @@ def run_investigate_label(
 
 
 def _pr_create_command(result: dict) -> str:
-    """The ONE next step for a CI-ready contract: the exact ``hotato pr
-    create`` invocation for THIS bundle. ``pr create`` accepts the bundle
-    directory directly, stages it byte-identical under
-    ``tests/hotato/contracts/``, and opens the pull request that gates CI on
-    it -- so the printed command runs as-is once OWNER/REPO is filled in."""
-    return (
-        f"hotato pr create --fixtures {shlex.quote(result['dir'])} "
-        "--repo OWNER/REPO --title "
-        + shlex.quote(f"Add hotato contract {result['id']}")
-    )
+    """The ONE next step for a CI-ready contract: the ``hotato prove`` gate
+    over the directory this bundle was written into, the same command the
+    GitHub Action runs on every pull request."""
+    import os
+    return "hotato prove --contracts " + shlex.quote(
+        os.path.dirname(result["dir"].rstrip("/")) or ".")
 
 
 def _next_ladder(result: dict) -> list:
-    """The one next step from a just-created contract: the ``hotato pr
-    create`` command that lands this exact bundle in the repo's CI gate.
+    """The one next step from a just-created contract: the ``hotato prove``
+    command that gates CI on this exact bundle.
     The analog of the demo golden path's own next-steps ladder
     (``start._next_commands_text``), bound to THIS contract's real bundle
     directory.
@@ -1177,7 +1174,7 @@ def _next_ladder(result: dict) -> list:
     if not m.get("scorable") or not m.get("verdict_eligible", True):
         return []
     return [
-        "open the pull request that adds it to your repo's CI gate:",
+        "commit the bundle; this is the CI gate that re-checks it:",
         f"  {_pr_create_command(result)}",
     ]
 
@@ -1185,7 +1182,7 @@ def _next_ladder(result: dict) -> list:
 def render_label_text(result: dict) -> str:
     from . import contract as _contract
 
-    lines = [f"hotato investigate label: {result['candidate_ref']}"]
+    lines = [f"hotato pin --promote: {result['candidate_ref']}"]
     if result.get("auto_id"):
         lines.append("  (id auto-generated from the candidate; pass --id to "
                      "name it yourself)")
@@ -1219,6 +1216,6 @@ def label_result_json(result: dict) -> dict:
     out["capture_origin"] = result.get("capture_origin")
     if _next_ladder(result):
         # structured, not the rendered indentation: the ONE next step, the
-        # pr create command that stages this exact bundle and opens the PR
+        # prove command that gates CI on this bundle
         out["next_commands"] = [_pr_create_command(result)]
     return out

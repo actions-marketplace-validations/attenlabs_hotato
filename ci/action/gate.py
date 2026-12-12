@@ -3,7 +3,8 @@
 Reads the Action inputs from ``HOTATO_ACTION_*`` environment variables (the
 composite step maps ``inputs.*`` into env, so no input string is ever shell
 evaluated), validates them, installs the pinned hotato, runs exactly one
-hotato command with argv-safe construction, renders the five-lane job summary
+hotato command (the contracts gate: ``hotato prove --contracts``, or
+``hotato contract verify`` on an older pin) with argv-safe construction, renders the five-lane job summary
 from the machine JSON (pass AND fail), writes the step outputs, and exits with
 hotato's own gate code.
 
@@ -20,8 +21,9 @@ Install modes (``hotato-version`` input):
 Exit contract: the step exits with the hotato process exit code (0 pass,
 1 fail, 2 refuse/usage per the CLI's own contract). An input-validation or
 environment failure that prevents the run exits 2, with an ERROR summary.
-The advisory (model-judged) lane never changes this exit unless the consumer
-opted in with ``gate-advisory: true`` (hotato's own ``--gate-judge``).
+The suite and conversation-test modes left with hotato 2.0.0 (those runners
+moved to a private repo): the ``suite`` and ``test`` inputs are refused with
+one line saying so.
 """
 
 from __future__ import annotations
@@ -53,10 +55,14 @@ _AGENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _RELEASE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@/-]{0,199}$")
 _VERSION_RE = re.compile(r"^[0-9][0-9A-Za-z.]{0,31}$")
 _RESULT_NAME = {
-    "suite": "suite-run.json",
-    "test": "test-run.json",
     "contracts": "contract-verify.json",
 }
+_REMOVED_INPUT = (
+    "input {name!r} was removed in hotato 2.0.0: the suite and conversation-test"
+    " runners moved to a private repo; for access write to"
+    " contact@attentionlabs.ai, or pin attenlabs/hotato@v1 and"
+    " hotato-version 1.x. Use the 'contracts' input."
+)
 
 
 class InputError(ValueError):
@@ -115,39 +121,23 @@ def _contained_path(value: str, workspace: str, *, name: str,
 def validate_inputs() -> Dict[str, Any]:
     """Validate every HOTATO_ACTION_* input BEFORE any install or run."""
     workspace = _workspace()
-    suite = _env("HOTATO_ACTION_SUITE")
-    test = _env("HOTATO_ACTION_TEST")
+    for name, env_name in (("suite", "HOTATO_ACTION_SUITE"),
+                           ("test", "HOTATO_ACTION_TEST"),
+                           ("agent", "HOTATO_ACTION_AGENT"),
+                           ("parallel", "HOTATO_ACTION_PARALLEL"),
+                           ("trace", "HOTATO_ACTION_TRACE"),
+                           ("state", "HOTATO_ACTION_STATE")):
+        if _env(env_name):
+            raise InputError(_REMOVED_INPUT.format(name=name))
+    if _bool_input("HOTATO_ACTION_GATE_ADVISORY"):
+        raise InputError(_REMOVED_INPUT.format(name="gate-advisory"))
     contracts = _env("HOTATO_ACTION_CONTRACTS")
-    modes = [m for m, v in (("suite", suite), ("test", test),
-                            ("contracts", contracts)) if v]
-    if len(modes) != 1:
-        raise InputError(
-            "exactly one of the inputs 'suite', 'test', 'contracts' is"
-            f" required; got {modes or 'none'}"
-        )
-    mode = modes[0]
+    if not contracts:
+        raise InputError("input 'contracts' is required")
+    mode = "contracts"
     cfg: Dict[str, Any] = {"mode": mode, "workspace": workspace}
-
-    if mode == "suite":
-        cfg["target"] = _contained_path(suite, workspace, name="suite",
-                                        expect="file")
-    elif mode == "test":
-        cfg["target"] = _contained_path(test, workspace, name="test",
-                                        expect="file")
-    else:
-        cfg["target"] = _contained_path(contracts, workspace,
-                                        name="contracts", expect="dir")
-
-    agent = _env("HOTATO_ACTION_AGENT")
-    if mode in ("suite", "test"):
-        if not agent:
-            raise InputError("input 'agent' is required for a suite or test run")
-        if not _AGENT_RE.match(agent):
-            raise InputError("input 'agent' must be a safe identifier"
-                             " (letters, digits, dot, underscore, hyphen)")
-        cfg["agent"] = agent
-    elif agent:
-        raise InputError("input 'agent' does not apply to a contracts run")
+    cfg["target"] = _contained_path(contracts, workspace,
+                                    name="contracts", expect="dir")
 
     release = _env("HOTATO_ACTION_RELEASE") or _env("GITHUB_SHA")
     if release:
@@ -159,25 +149,7 @@ def validate_inputs() -> Dict[str, Any]:
     cfg["output"] = _contained_path(output, workspace, name="output",
                                     expect=None)
 
-    parallel = _env("HOTATO_ACTION_PARALLEL")
-    if parallel:
-        if mode != "suite":
-            raise InputError("input 'parallel' applies only to a suite run")
-        try:
-            n = int(parallel)
-        except ValueError:
-            raise InputError("input 'parallel' must be an integer")
-        if not 1 <= n <= 64:
-            raise InputError("input 'parallel' must be between 1 and 64")
-        cfg["parallel"] = n
-
-    gate_advisory = _bool_input("HOTATO_ACTION_GATE_ADVISORY")
-    if gate_advisory and mode != "test":
-        raise InputError(
-            "input 'gate-advisory' applies only to a test run (a suite's"
-            " advisory lane never gates; see docs/CI.md)"
-        )
-    cfg["gate_advisory"] = gate_advisory
+    cfg["gate_advisory"] = False
     cfg["render_records"] = _bool_input("HOTATO_ACTION_RENDER_RECORDS")
 
     record_limit = _env("HOTATO_ACTION_RECORD_LIMIT") or "100"
@@ -191,17 +163,29 @@ def validate_inputs() -> Dict[str, Any]:
                          f" got {limit}")
     cfg["record_limit"] = limit
 
-    for name, env_name in (("transcript", "HOTATO_ACTION_TRANSCRIPT"),
-                           ("trace", "HOTATO_ACTION_TRACE"),
-                           ("state", "HOTATO_ACTION_STATE")):
-        value = _env(env_name)
-        if not value:
-            continue
-        allowed = ("test",) if name != "transcript" else ("test", "contracts")
-        if mode not in allowed:
-            raise InputError(f"input {name!r} does not apply to a"
-                             f" {mode} run")
-        cfg[name] = _contained_path(value, workspace, name=name, expect="file")
+    transcript = _env("HOTATO_ACTION_TRANSCRIPT")
+    if transcript:
+        cfg["transcript"] = _contained_path(transcript, workspace,
+                                            name="transcript", expect="file")
+
+    replay_agent = _env("HOTATO_ACTION_REPLAY_AGENT")
+    if replay_agent:
+        # Replay lane: the pinned caller audio is replayed against the agent
+        # under test and the NEW recording is scored (docs/REPLAY.md). The
+        # target is passed as one argv element (never through a shell).
+        if (not replay_agent.startswith(("cmd:", "ws://", "wss://"))
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in replay_agent)):
+            raise InputError("input 'replay-agent' must be cmd:<command> or"
+                             " ws://host:port/path (one line)")
+        cfg["replay_agent"] = replay_agent
+
+    baseline = _env("HOTATO_ACTION_BASELINE")
+    if baseline:
+        # The base branch's machine result for the PR report's red-to-green
+        # comparison. It may be absent (the base has not produced one yet):
+        # the report then says so; the path itself must stay in the workspace.
+        cfg["baseline"] = _contained_path(baseline, workspace,
+                                          name="baseline", expect=None)
 
     version = _env("HOTATO_ACTION_VERSION") or "action"
     if version not in ("action", "preinstalled") and not _VERSION_RE.match(version):
@@ -269,28 +253,29 @@ def hotato_version() -> str:
 
 def build_argv(cfg: Dict[str, Any]) -> List[str]:
     """The exact hotato argv (after ``hotato``), built as a list; no shell."""
-    mode, target, output = cfg["mode"], cfg["target"], cfg["output"]
-    if mode == "suite":
-        argv = ["suite", "run", target, "--agent", cfg["agent"],
-                "--format", "json", "--no-registry",
-                "--out", os.path.join(output, "artifact")]
-        if cfg.get("release"):
-            argv += ["--release", cfg["release"]]
-        if cfg.get("parallel"):
-            argv += ["--parallel", str(cfg["parallel"])]
-        return argv
-    if mode == "test":
-        argv = ["test", "run", target, "--agent", cfg["agent"],
-                "--format", "json", "--no-store",
-                "--out", os.path.join(output, "artifact")]
-        for name in ("transcript", "trace", "state"):
-            if cfg.get(name):
-                argv += [f"--{name}", cfg[name]]
-        if cfg["gate_advisory"]:
-            argv.append("--gate-judge")
+    target, output = cfg["target"], cfg["output"]
+    if cfg.get("use_prove"):
+        # `hotato prove` is the gate: the same contracts lane as `contract
+        # verify` (one function call), plus proof.json. The per-contract
+        # verify JSON, JUnit, summary and PR-comment documents are written by
+        # prove itself, so everything downstream reads the same files.
+        argv = ["prove", "--contracts", target,
+                "--out", os.path.join(output, "proof"),
+                "--contracts-result", os.path.join(output, _RESULT_NAME["contracts"]),
+                "--contracts-junit", os.path.join(output, "contracts-junit.xml")]
+        if cfg.get("replay_agent"):
+            argv += ["--replay-agent", cfg["replay_agent"],
+                     "--replay-out", os.path.join(output, "replay")]
+        if cfg.get("step_summary"):
+            argv += ["--step-summary", cfg["step_summary"]]
+        if cfg.get("pr_comment"):
+            argv += ["--pr-comment", cfg["pr_comment"]]
         return argv
     argv = ["contract", "verify", target, "--format", "json",
             "--junit", os.path.join(output, "contracts-junit.xml")]
+    if cfg.get("replay_agent"):
+        argv += ["--replay", "--agent", cfg["replay_agent"],
+                 "--replay-out", os.path.join(output, "replay")]
     if cfg.get("step_summary"):
         argv += ["--step-summary", cfg["step_summary"]]
     if cfg.get("pr_comment"):
@@ -315,12 +300,103 @@ def _verify_flag_supported(flag: str) -> bool:
     return proc.returncode == 0 and flag in (proc.stdout or "")
 
 
+def _prove_flag_supported(flag: str) -> bool:
+    """True when the INSTALLED hotato's ``prove`` knows ``flag`` (an exact
+    older pin predates the per-contract outputs: the Action then falls back to
+    ``contract verify``, unchanged)."""
+    try:
+        proc = _run([sys.executable, "-m", "hotato", "prove", "--help"],
+                    capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0 and flag in (proc.stdout or "")
+
+
 def _step_summary_supported() -> bool:
     return _verify_flag_supported("--step-summary")
 
 
 def _pr_comment_supported() -> bool:
     return _verify_flag_supported("--pr-comment")
+
+
+def _pr_report_supported() -> bool:
+    """True when the INSTALLED hotato has ``hotato pr comment`` (an exact
+    older pin predates it; the report is then simply not rendered)."""
+    try:
+        proc = _run([sys.executable, "-m", "hotato", "pr", "comment",
+                     "--help"], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0 and "--records-index" in (proc.stdout or "")
+
+
+_RUN_ID_RE = re.compile(r"^[0-9]{1,20}$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
+_SERVER_RE = re.compile(r"^https://[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?$")
+_BASE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
+
+
+def _run_url() -> str:
+    """The workflow run page (where the consumer's uploaded results artifact
+    is listed), built only from validated GitHub-provided variables; empty
+    when any piece is missing or malformed."""
+    server = (_env("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")
+    repo, run_id = _env("GITHUB_REPOSITORY"), _env("GITHUB_RUN_ID")
+    if not (_SERVER_RE.match(server) and _REPO_RE.match(repo)
+            and _RUN_ID_RE.match(run_id)):
+        return ""
+    return f"{server}/{repo}/actions/runs/{run_id}"
+
+
+def pr_report_argv(cfg: Dict[str, Any], result_path: str,
+                   rec: Dict[str, Any], reproduce: str) -> List[str]:
+    """The ``hotato pr comment`` argv (after ``hotato``), built as a list."""
+    output = cfg["output"]
+    argv = ["pr", "comment", result_path,
+            "--out", "/".join((output, "pr-report.md")),
+            "--artifact-root", output,
+            "--cards", "/".join((output, "cards"))]
+    if rec.get("index_path"):
+        argv += ["--records-index", rec["index_path"]]
+    if cfg.get("baseline"):
+        argv += ["--base", cfg["baseline"]]
+        base_ref = _env("GITHUB_BASE_REF")
+        if base_ref and _BASE_REF_RE.match(base_ref):
+            argv += ["--base-label", base_ref]
+    run_url = _run_url()
+    if run_url:
+        argv += ["--run-url", run_url]
+    if reproduce:
+        argv += ["--reproduce", reproduce]
+    return argv
+
+
+def render_pr_report(cfg: Dict[str, Any], result_path: str,
+                     rec: Dict[str, Any], reproduce: str) -> Tuple[str, str]:
+    """Render the one-comment PR report (``hotato pr comment``) into the
+    private output directory. Returns ``(leaf, warning)``: the
+    workspace-relative leaf when written, else ``""`` with a note. Presentation
+    only and fail-open: it NEVER changes the gate exit code."""
+    if not _pr_report_supported():
+        return "", ""
+    leaf = "/".join((cfg["output"], "pr-report.md"))
+    try:
+        proc = _run([sys.executable, "-m", "hotato"]
+                    + pr_report_argv(cfg, result_path, rec, reproduce),
+                    cwd=cfg["workspace"], capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=300)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        # ValueError covers a UnicodeDecodeError on the renderer's output.
+        return "", (f"PR report renderer did not run ({exc}); the gate"
+                    " result is unaffected")
+    if proc.returncode != 0 or not os.path.isfile(
+            os.path.join(cfg["workspace"], leaf)):
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        detail = detail[-1].strip() if detail else f"exit {proc.returncode}"
+        return "", (f"PR report rendering failed: {detail}; the gate result"
+                    " is unaffected")
+    return leaf, ""
 
 
 def append_contract_step_summary(cfg: Dict[str, Any],
@@ -439,6 +515,10 @@ def run_hotato(cfg: Dict[str, Any]) -> Tuple[int, str]:
     cfg["_output_full"] = full_out
     result_name = _RESULT_NAME[cfg["mode"]]
     result_path = os.path.join(cfg["output"], result_name)
+    if cfg.get("use_prove"):
+        # prove writes the machine result itself (--contracts-result); its
+        # own stdout is the text verdict, kept as a separate leaf.
+        result_name = "prove.txt"
     argv = [sys.executable, "-m", "hotato"] + build_argv(cfg)
     proc = _run(argv, cwd=workspace, capture_output=True, text=True)
     if proc.stderr:
@@ -732,6 +812,89 @@ def _emit_warning(message: str) -> None:
     print("::warning::" + " ".join(str(message).split()))
 
 
+def _annot_escape(value: str, *, prop: bool = False) -> str:
+    """GitHub workflow-command escaping for the message (or, with ``prop``, a
+    property value)."""
+    out = str(value).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    if prop:
+        out = out.replace(":", "%3A").replace(",", "%2C")
+    return out
+
+
+def _pinned_limits(row: Dict[str, Any], root: Optional[str]) -> Dict[str, Any]:
+    """The bundle's saved pass limits (best effort; {} when unreadable)."""
+    bundle = str(row.get("dir") or "")
+    if not root or not bundle or os.path.isabs(bundle) or ".." in bundle.replace(
+            "\\", "/").split("/"):
+        return {}
+    try:
+        with open(os.path.join(root, bundle, "contract.json"),
+                  encoding="utf-8") as fh:
+            pc = json.load(fh)["policy"]["pass_conditions"]
+        return pc if isinstance(pc, dict) else {}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def _contract_failure_reason(row: Dict[str, Any],
+                             root: Optional[str] = None) -> str:
+    reason = row.get("not_scorable_reason")
+    if not reason and not row.get("verdict_eligible", True):
+        reason = row.get("verdict_ineligible_reason")
+    if reason:
+        return f"not scorable: {reason}"
+    m = row.get("measurement") or {}
+    if row.get("expect") == "yield":
+        if m.get("did_yield") is False:
+            talk = m.get("talk_over_sec")
+            tail = f" (talked over the caller for {talk:.2f}s)" if isinstance(
+                talk, (int, float)) else ""
+            return "the agent did not yield to the caller" + tail
+        tty = m.get("seconds_to_yield")
+        talk = m.get("talk_over_sec")
+        lim = _pinned_limits(row, root)
+        max_talk = lim.get("max_talk_over_sec")
+        max_tty = lim.get("max_time_to_yield_sec")
+        late = (isinstance(tty, (int, float)) and isinstance(max_tty, (int, float))
+                and tty > max_tty)
+        over = (isinstance(talk, (int, float)) and isinstance(max_talk, (int, float))
+                and talk > max_talk)
+        if over and not late:
+            return (f"the agent talked over the caller for {talk:.2f}s, past "
+                    f"the contract's limit of {max_talk:g}s")
+        if isinstance(tty, (int, float)):
+            return (f"the agent yielded too late ({tty:.2f}s), past the "
+                    "contract's limit")
+    return "the measured turn-taking no longer meets the contract's policy"
+
+
+def contract_annotations(doc: Any, root: Optional[str] = None) -> List[str]:
+    """One ``::error`` workflow command per failing contract of a contracts
+    result, anchored on the bundle's contract.json so GitHub shows it on the
+    pull request. A tampered or refused bundle is a failing row too."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("results"), list):
+        return []
+    lines: List[str] = []
+    for row in doc["results"]:
+        if not isinstance(row, dict) or row.get("passed") is not False:
+            continue
+        bundle = str(row.get("dir") or "")
+        parts = bundle.replace("\\", "/").split("/")
+        if bundle and not bundle.startswith("/") and ".." not in parts:
+            where = f"file={_annot_escape(bundle + '/contract.json', prop=True)},line=1,"
+        else:
+            where = ""
+        title = _annot_escape(f"hotato contract failed: {row.get('id', '?')}",
+                              prop=True)
+        lines.append(f"::error {where}title={title}::"
+                     + _annot_escape(_contract_failure_reason(row, root)))
+        env = row.get("assertions")
+        if isinstance(env, dict) and env.get("exit_code"):
+            lines.append(f"::error {where}title={title}::"
+                         + _annot_escape("an embedded assertion failed"))
+    return lines
+
+
 def main() -> int:
     meta: Dict[str, Any] = {
         "action_ref": _env("GITHUB_ACTION_REF") or _env("GITHUB_ACTION_PATH")
@@ -740,7 +903,7 @@ def main() -> int:
     outputs: Dict[str, str] = {
         "output": "", "suite-result": "", "summary": "", "records": "",
         "records-index": "", "records-count": "", "records-total": "",
-        "pr-comment": "",
+        "pr-comment": "", "pr-report": "",
         "exit-code": "2", "status": "error", "hotato-version": "unknown",
     }
     exit_code: Optional[int] = None
@@ -759,16 +922,32 @@ def main() -> int:
         version = hotato_version()
         meta["hotato_version"] = version
         outputs["hotato-version"] = version
+        if cfg["mode"] == "contracts" and _prove_flag_supported(
+                "--contracts-result"):
+            cfg["use_prove"] = True
+            meta["reproduce"] = shlex.join(["hotato"] + build_argv(cfg))
+        if cfg.get("replay_agent") and not (
+                _prove_flag_supported("--replay-agent") if cfg.get("use_prove")
+                else _verify_flag_supported("--replay")):
+            # Fail closed: silently falling back to the frozen re-score would
+            # make a replay gate claim something it never ran.
+            raise InputError(
+                "input 'replay-agent' needs a hotato with `contract verify"
+                " --replay`; the installed version does not support it")
         if cfg["mode"] == "contracts":
             # hotato renders its own tight verify Markdown (and the share-safe
             # PR-comment block) into leaves of the private output directory; the
             # reproduce line is recomputed so it stays the exact executed argv.
             # Each leaf is probed independently, so an exact older pin without a
             # given flag keeps its unchanged argv (graceful degradation).
-            if _step_summary_supported():
+            _ss = (_prove_flag_supported("--step-summary") if cfg.get("use_prove")
+                   else _step_summary_supported())
+            _pc = (_prove_flag_supported("--pr-comment") if cfg.get("use_prove")
+                   else _pr_comment_supported())
+            if _ss:
                 cfg["step_summary"] = "/".join((cfg["output"],
                                                 "contract-summary.md"))
-            if _pr_comment_supported():
+            if _pc:
                 cfg["pr_comment"] = "/".join((cfg["output"],
                                               "contract-pr-comment.md"))
             if cfg.get("step_summary") or cfg.get("pr_comment"):
@@ -791,6 +970,11 @@ def main() -> int:
                 meta["pr_comment_path"] = pr_leaf
         doc, error = summary_mod.load_result(
             os.path.join(cfg["workspace"], result_path))
+        if cfg["mode"] == "contracts":
+            # A failing contract is an error annotation on the pull request
+            # (presentation only; the exit code below is unchanged).
+            for line in contract_annotations(doc, cfg.get("workspace")):
+                print(line)
         if error is not None and exit_code == 0:
             # A green exit without a readable machine result never passes:
             # the gate is owned by evidence, not by the process code alone.
@@ -813,6 +997,17 @@ def main() -> int:
         meta["records_note"] = rec["note"]
         meta["record_set"] = rec
         record_warning = rec.get("warning") or ""
+        if error is None and isinstance(doc, dict):
+            # The one-comment PR report (verdict, failing cases, red-to-green
+            # against the baseline, evidence files). Posting it is the
+            # separate opt-in comment step; rendering never touches the gate.
+            report_leaf, report_warning = render_pr_report(
+                cfg, result_path, rec, meta.get("reproduce", ""))
+            outputs["pr-report"] = report_leaf
+            meta["pr_report_path"] = report_leaf
+            if report_warning:
+                record_warning = "; ".join(
+                    w for w in (record_warning, report_warning) if w)
         summary_path = os.path.join(cfg["output"], "summary.md")
         meta["summary_path"] = summary_path
     except InputError as exc:

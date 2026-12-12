@@ -23,13 +23,16 @@ tests/data/failure-record-reference/** text eol=lf
 # The rendered Failure Record goldens are byte-compared in tests; pin them too.
 tests/golden/failure_record/** text eol=lf
 
+# The pull-request comment goldens are byte-compared in tests (tests/test_pr_report.py).
+tests/golden/pr_report/** text eol=lf
+
 # The demo say-do bundle is sha256-manifested and hash-verified on every load
 # (src/hotato/start.py); a CRLF checkout changes every digest and the demo
 # refuses its own untampered bundle. Same byte-oracle rule as the kit above.
 src/hotato/data/demo/saydo/** text eol=lf
 
 # --- GitHub Linguist: language-statistics accuracy ---------------------------
-# hotato is a Python + TypeScript SDK. A few large HTML files are committed for
+# hotato is a Python package. A few large HTML files are committed for
 # convenience but are rendered build output (sample/demo failure reports) or
 # presentation assets (social-preview cards), not source code. Exclude them so
 # the repository language bar reflects the actual codebase instead of reading as
@@ -48,3 +51,11 @@ tests/golden/**/*.html  linguist-generated=true
 *.html linguist-generated=true
 llms-full.txt linguist-generated=true
 README.pypi.md linguist-generated=true
+
+# --- Merges --------------------------------------------------------------------
+# A branch that adds lines under CHANGELOG.md's [Unreleased] keeps both sides' lines on
+# a merge instead of stopping on a conflict (git's built-in union driver). Generated files are rebuilt
+# with `make gen`, never merged by hand.
+CHANGELOG.md merge=union
+docs/CLI.md linguist-generated=true
+docs/RETIRED.md linguist-generated=true

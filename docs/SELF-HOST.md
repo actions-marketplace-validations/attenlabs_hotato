@@ -1,391 +1,135 @@
-# Self-host hotato in your own cloud / VPC
+# Run the team server yourself
 
-Run the complete conversation-QA team workspace on infrastructure you
-control. Call audio, transcripts, traces, and evaluations stay on your
-machine; the default stack binds a local port and stops there. This page
-covers: build, bring up, connect your calls, add a local judge, back up,
-upgrade.
+`hotato cloud serve` runs the hotato console for a team: accounts,
+organisations, roles, projects and API tokens, on a shared database. It is the
+same app as `hotato ui` (the one-machine console, [LOCAL-UI.md](LOCAL-UI.md)),
+installed with pip and run as one Python process.
 
-The stack is small on purpose:
+## Install
 
-- **hotato**: the `pip`-installable package. A stdlib-only core, runtime
-  dependency list empty, so the default image needs no network and no
-  third-party package to run it.
-- **`hotato serve`**: the token-authenticated workspace (calls, suite health,
-  failure clusters, failure records, release readiness, plus scenario-matrix
-  and conversation-inspector drill-ins; one write route, pinning a call to a
-  contract). See [`docs/WORKSPACE.md`](WORKSPACE.md).
-- **Ollama** (optional): a local model judge scoring a transcript against
-  criteria you write, opt-in behind a compose profile; the default stays local.
+```bash
+pip install 'hotato[cloud]'
+```
 
----
+The `cloud` extra adds the web stack and the Postgres driver (psycopg).
+`hotato cloud push` needs no extra; a CI machine can push with a plain
+`pip install hotato`.
 
-## Prerequisites
+## Settings
 
-- Docker Engine 24+ and the Docker Compose v2 plugin, v2.24+ (`docker compose`,
-  not the legacy `docker-compose`; the optional `env_file` uses the long-form
-  `required:` field added in v2.24). Check with `docker compose version`.
-- ~1 GB of disk for the default image; a persistent volume for `/data`.
-- Docker alone builds and runs the default stack -- self-hosted, offline,
-  nothing else needed. (The optional judge model download is the one
-  exception; see [Enable the local model judge](#enable-the-local-model-judge-optional).)
+The server reads its settings from the environment.
 
-What makes up the deployment:
+| Variable | Needed | What it does |
+|---|---|---|
+| `HOTATO_CLOUD_SECRET` | yes | at least 16 characters; encrypts stored provider keys, seals cookies and signs forms. Changing it signs everyone out. |
+| `DATABASE_URL` | for a team | the database. Default `sqlite:///hotato-cloud.sqlite3` in the working directory. Postgres: `postgresql://USER:PASSWORD@HOST:5432/DB` (`postgres://` is accepted too). |
+| `HOTATO_CLOUD_ARTIFACT_DIR` | no | where call recordings are kept (default `hotato-cloud-artifacts` in the working directory) |
+| `HOTATO_CLOUD_PUBLIC_URL` | no | the address people open, for example `https://hotato.example.com`; alert links point under it |
+| `HOTATO_CLOUD_ADMIN_TOKEN` | no | whoever enters it on `/signup` creates the first account (`HOTATO_CLOUD_ADMIN_TOKEN_FILE` reads it from a file) |
+| `HOTATO_CLOUD_ALLOW_SIGNUP` | no | `true` lets anyone who reaches `/signup` create an account. Default off: people join by invite. |
 
-| File | What it is |
+Generate a secret:
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+The full list (email sign-in, SMTP for alerts, rate limits, connection pool,
+JSON logs) is in the docstring of `src/hotato/cloud/config.py`.
+
+## Start it
+
+```bash
+export HOTATO_CLOUD_SECRET='...'
+export DATABASE_URL='postgresql://hotato:...@db.internal:5432/hotato'
+hotato cloud serve --host 127.0.0.1 --port 8080
+```
+
+The server creates its tables on first start, and adds any new columns when a
+newer hotato starts against an older database. Without `DATABASE_URL` it uses
+a SQLite file, which suits one person trying it out.
+
+## The first account
+
+Create it from the command line before anyone else can reach the server:
+
+```bash
+hotato cloud admin create-user you@example.com --org 'My team'
+```
+
+It asks for the password (or reads `HOTATO_CLOUD_NEW_PASSWORD` in a script)
+and prints the first project's id. Run it with the same `HOTATO_CLOUD_SECRET`
+and `DATABASE_URL` as the server.
+
+While the server has no account, `serve` on a loopback address (`127.0.0.1`,
+`localhost`, `::1`) lets the first visitor of `/signup` create it. A reverse
+proxy on the same machine reaches that loopback address, so create the first
+account (or set `HOTATO_CLOUD_ADMIN_TOKEN`) before the proxy goes live. On any
+other address the first account needs the admin token or `create-user`.
+
+## Push results to it
+
+In a project's **Settings**, create an API token. Then, from any machine:
+
+```bash
+hotato cloud push ./hotato-output --url https://hotato.example.com \
+  --project PROJECT_ID --token "$HOTATO_CLOUD_TOKEN"
+```
+
+`push` sends every `hotato.testrun.v1` and `hotato.monitorevent.v1` file under
+the path and names the files it skips. `--url`, `--project` and `--token` can
+come from `HOTATO_CLOUD_URL`, `HOTATO_CLOUD_PROJECT` and `HOTATO_CLOUD_TOKEN`.
+It refuses to send the token over plain `http` to a host that is not local,
+unless `--allow-insecure` is given.
+
+## Behind a TLS reverse proxy
+
+Keep `serve` on `127.0.0.1` and let a reverse proxy (nginx, Caddy, a load
+balancer) terminate TLS and forward to `http://127.0.0.1:8080`. Then tell the
+server what the proxy sends:
+
+| Variable | Effect |
 |---|---|
-| `Dockerfile` | Multi-stage, slim, non-root image that installs hotato from source |
-| `docker-compose.yml` | The workspace service, an optional judge, and a one-shot demo seeder |
-| `deploy/entrypoint.sh` | Injects the bearer token from a secret/env, then starts the server |
-| `deploy/healthcheck.py` | The container HEALTHCHECK (authenticated GET over loopback) |
-| `deploy/seed-demo.py` | Seeds a small, clearly-labelled example dataset (optional) |
-| `deploy/verify-zero-egress.sh` | Proves the default stack makes no external calls (see below) |
-| `deploy/hotato.env.example` | Optional environment (token, judge model name) |
+| `HOTATO_CLOUD_TRUST_PROXY=true` | the client address is the last `X-Forwarded-For` entry, and `X-Forwarded-Proto: https` marks cookies `Secure`. Set it only when every request comes through the proxy. |
+| `HOTATO_CLOUD_SECURE_COOKIES=true` | always mark cookies `Secure`, whatever the request says |
+| `HOTATO_CLOUD_PROXY_SECRET` | a shared secret (16+ characters) the proxy sends in `X-Hotato-Proxy-Secret`; requests that carry it are counted from `X-Hotato-Client-IP` (else `CF-Connecting-IP`) |
+| `HOTATO_CLOUD_PUBLIC_URL` | the `https://` address the proxy serves |
 
----
+The client address is what the rate limit (`HOTATO_CLOUD_RATE_LIMIT_PER_MIN`)
+and the audit log record.
 
-## Build
+## Scheduled work
 
-From the repository root:
-
-```bash
-docker compose build
-```
-
-Builds `hotato-selfhost:local` from local source. Two extras build in with
-build args when you need them in the workspace container:
+Production monitors, scheduled test sets, webhook retries and queued test runs
+run when the worker runs. Start it every minute from cron or a systemd timer,
+with the server's environment:
 
 ```bash
-# add a local faster-whisper ASR pass (offline once a model is cached):
-docker compose build --build-arg WITH_TRANSCRIBE=1
-# add the Ed25519 evidence-signing layer (cryptography):
-docker compose build --build-arg WITH_SIGN=1
+python -m hotato.cloud worker
 ```
 
-The default build installs the stdlib-only core, keeping the image small and
-offline. Heavier live-capture and diarization extras run inside your own
-voice pipeline instead, kept out of this container by design.
-
----
-
-## Bring it up
+Retention policies and the purge of deleted workspaces run once a day:
 
 ```bash
-docker compose up -d
+python -m hotato.cloud.retention
 ```
 
-The workspace publishes to host loopback only:
+## The demo organisation
 
-```
-http://127.0.0.1:8321
-```
-
-Only `127.0.0.1:8321` is published. The container binds `0.0.0.0:8321`
-internally -- the interface a published port requires, hence the expected
-non-loopback-bind warning at start -- but the compose mapping
-(`127.0.0.1:8321:8321`) keeps it host-loopback-only. Reach it from your
-laptop via an SSH tunnel or your own reverse proxy; leave the binding
-as-is.
-
-Open the workspace with the bearer token (see
-[Credentials](#credentials-and-the-bearer-token)):
+`/demo` opens one organisation read-only, without an account. Fill it with
+example data from the recordings bundled with hotato:
 
 ```bash
-# print the token the server generated on first start
-docker compose exec hotato-workspace cat /data/serve/default/token
-# then open http://127.0.0.1:8321/?token=<token> once in a browser
+HOTATO_CLOUD_DEMO_ORG=demo python -m hotato.cloud.demoseed
 ```
 
-Health: the container's HEALTHCHECK authenticates to the server over
-loopback and checks a view returns `200`; `docker compose ps` shows
-`healthy` once serving.
-
----
-
-## First boot: example data
-
-Fill the five views with a small, labelled **example** dataset (two
-releases, three scenarios, pass/fail/inconclusive across the five
-dimensions, both direct and simulated origins) by running the one-shot
-seeder:
-
-```bash
-docker compose --profile demo run --rm hotato-init
-```
-
-The seeder lives in the `demo` compose profile, so a plain
-`docker compose up -d` skips it; `--profile demo` above targets it
-directly. This data is labeled and scoped to itself -- it says nothing
-about any agent you run. Each conversation's `origin` (direct vs
-simulated) is tracked separately, so the two never mix.
-
-> `hotato start --demo` writes a separate *sweep report* (`hotato-sweep.json`
-> + HTML dashboard); this seeder instead populates the workspace itself,
-> through the same public API the CLI uses.
-
-Keep your own calls clear of the example rows by ingesting into a
-**different workspace id** (the demo lives in `default`), or reset the
-volume first:
-
-```bash
-# your own data in its own workspace, leaving the demo in `default`:
-docker compose exec hotato-workspace hotato fleet ingest --home /data -w acme ...
-# or wipe everything (demo + all data) and start clean:
-docker compose down -v
-```
-
-`python3 /opt/hotato-deploy/seed-demo.py --clear` prints the reset
-guidance -- a volume reset is the reliable way to clear it, since the
-registry resets at the volume level.
-
----
-
-## Connect your own data
-
-The workspace reads the registry + evidence store under `/data`. Your CLI
-runs inside the same container against the same `/data`, so everything it
-shows comes from calls you ingest.
-
-Score and register a two-channel recording (caller on channel 0, agent on
-channel 1): mount the folder holding your recordings, then run the CLI in
-the container:
-
-```bash
-# make your recordings available at /calls inside the container
-docker compose run --rm -v /path/to/your/recordings:/calls:ro \
-  hotato-workspace hotato fleet ingest --home /data -w default \
-  --agent support-bot /calls/one-call.wav
-```
-
-Open the workspace next: the conversation, its evidence, and any
-evaluations appear in the inspector and the health view. The full lifecycle
--- register an agent, run a suite, compare releases, review failures --
-uses the same `docker compose exec hotato-workspace hotato …` pattern:
-
-```bash
-docker compose exec hotato-workspace hotato fleet agent add \
-  --home /data -w default --agent-id support-bot --stack vapi
-docker compose exec hotato-workspace hotato fleet status --home /data -w default
-```
-
-`--home /data` points the CLI at the same registry the server serves with
-`--registry /data`. Reviews and labels stay CLI-driven; the workspace stays
-read-only, writing only to its own audit log.
-
-Fetching calls from a hosted voice provider (`hotato pull` / `capture`)
-reaches that provider's API with credentials you supply -- an opt-in path,
-separate from the default stack, listed in [`docs/EGRESS.md`](EGRESS.md).
-
----
-
-## Enable the local model judge (optional)
-
-The rubric lane scores a transcript against criteria with a local model.
-The default judge is an Ollama daemon; enable it with the `judge` profile:
-
-```bash
-docker compose --profile judge up -d
-```
-
-The Ollama service stays off any published port, reachable only on the
-private compose network via `HOTATO_JUDGE_ENDPOINT=http://ollama:11434`.
-Pull the pinned judge model once (`qwen2.5vl:3b`, `hotato rubric run`'s
-default, so no `--judge-model` flag needed later):
-
-```bash
-docker compose exec ollama ollama pull qwen2.5vl:3b
-```
-
-> **This pull downloads model weights from the internet** -- the one
-> documented download. It happens once, into the `ollama-models` volume;
-> after that, inference runs offline.
-
-Run the rubric lane in the container, pointing it at a rubrics file and
-transcript you supply (author one per [`docs/RUBRIC.md`](RUBRIC.md), then
-mount or copy both into `/data`). The judge hostname (`ollama`) isn't
-loopback, so hotato's endpoint gate asks for `--judge-egress-opt-in` --
-even though that traffic never leaves the private compose network, since
-the gate keys on hostname, not on where the packet travels:
-
-```bash
-docker compose exec hotato-workspace hotato rubric run \
-  --rubrics /data/rubric.json --transcript /data/transcript.json \
-  --judge-egress-opt-in --judge-endpoint http://ollama:11434
-```
-
-Advisory by default: a rubric FAIL is reported but the exit code stays `0`;
-add `--gate` to fail CI on a FAIL. The judge uses the pinned `qwen2.5vl:3b`
-model pulled above; pass `--judge-model <id>` for another. The result is
-model-judged (`deterministic: false`), on its own lane, apart from the
-deterministic assertion counts.
-
-### Pre-seed the judge model for an air-gapped deploy
-
-On a connected machine, pull the model into a named volume, then move that
-volume (or its backing directory) to the air-gapped host:
-
-```bash
-# on a connected machine
-docker volume create ollama-models
-docker run --rm -v ollama-models:/root/.ollama ollama/ollama:latest \
-  sh -c "ollama serve & sleep 5 && ollama pull qwen2.5vl:3b"
-# back up the volume and restore it as `hotato_ollama-models` on the target
-docker run --rm -v ollama-models:/data -v "$PWD":/backup alpine \
-  tar czf /backup/ollama-models.tgz -C /data .
-```
-
-With the model already in the volume, the air-gapped stack runs the judge
-with no download.
-
----
-
-## Credentials and the bearer token
-
-Every request to the workspace is authenticated against one shared bearer
-token, compared in constant time. Three ways to provide it (precedence high
-to low):
-
-1. **A Docker secret** (best): mount a secret file at
-   `/run/secrets/hotato_token`; the entrypoint passes it as `--token-file`,
-   keeping the token off the command line. Example `docker-compose.yml`
-   addition:
-
-   ```yaml
-   services:
-     hotato-workspace:
-       secrets:
-         - hotato_token
-   secrets:
-     hotato_token:
-       file: ./deploy/hotato_token.txt   # chmod 0600
-   ```
-
-2. **An env var**: set `HOTATO_SERVE_TOKEN` in `deploy/hotato.env` (copied
-   from `deploy/hotato.env.example`); the entrypoint writes it to a `0600`
-   file in the container and passes `--token-file`, keeping it off the
-   command line.
-
-3. **Generated**: set nothing and the server generates a token with
-   `secrets.token_urlsafe` on first start, stored `0600` at
-   `/data/serve/default/token`; read it with
-   `docker compose exec hotato-workspace cat /data/serve/default/token`.
-
-The token file and audit log are written owner-only (`0600`). Keep
-`deploy/hotato.env` and any token file `0600` on the host too, and out of
-version control.
-
----
-
-## Backup and restore
-
-Everything the workspace needs lives in the `/data` volume: the registry
-(SQLite), the content-addressed evidence store, the serve token, and the
-audit log. Back up that one volume:
-
-```bash
-# back up hotato_hotato-data to ./hotato-data-backup.tgz
-docker run --rm -v hotato_hotato-data:/data -v "$PWD":/backup alpine \
-  tar czf /backup/hotato-data-backup.tgz -C /data .
-
-# restore into a fresh volume
-docker volume create hotato_hotato-data
-docker run --rm -v hotato_hotato-data:/data -v "$PWD":/backup alpine \
-  sh -c "cd /data && tar xzf /backup/hotato-data-backup.tgz"
-```
-
-Because the evidence store is content-addressed (sha256), a restored
-artifact is the same bytes that produced the original verdict; any digest
-mismatch is caught and surfaced explicitly.
-
----
-
-## Upgrade
-
-The image installs hotato from the source in this repository, so upgrading
-is a rebuild:
-
-```bash
-git pull                       # or check out the release tag you want
-docker compose build --pull    # rebuild the image
-docker compose up -d           # recreate the workspace container
-```
-
-The `/data` volume is untouched by a rebuild, so your registry and evidence
-survive the upgrade; the registry re-asserts its (idempotent) schema on
-open. Back up `/data` before a major upgrade, like any stateful service.
-
----
-
-## Zero-migration promise
-
-The `/data` registry and content-addressed evidence store use hotato's own
-versioned schemas, so conversation artifacts, conversation tests, and
-dashboards move with the `/data` volume to a new host and open unchanged.
-Self-host is the whole QA platform, running on infrastructure you own.
-
----
-
-## Air-gapped deployment
-
-The default stack (the workspace alone) runs offline at run time, so it
-works on an air-gapped host once the image is present: bring the image over
-instead of pulling it on the target:
-
-```bash
-# on a connected machine
-docker compose build
-docker save hotato-selfhost:local | gzip > hotato-selfhost.tar.gz
-# move the tarball to the air-gapped host, then:
-gunzip -c hotato-selfhost.tar.gz | docker load
-docker compose up -d
-```
-
-This is air-gapped once its one-time steps are done: the judge profile
-needs the model pull above, unless you pre-seed the `ollama-models` volume.
-With the image loaded (and the model volume pre-seeded, if you use the
-judge), the whole stack runs fully offline.
-
----
-
-## What "stays offline" covers
-
-- This covers the default stack's run-time behaviour: the workspace server
-  binds a listening socket and stops there, imports nothing that phones
-  home, and keeps audio, traces, and evaluations on the machine. The
-  workspace's own writes stay local too: its append-only audit log, plus
-  the contract bundles and registry rows a pin-to-contract POST creates
-  through the fleet machinery.
-- The default workspace runs on a normal Docker bridge so its port can
-  publish; the guarantee rests on the server's own behaviour. Verify it
-  directly on your own machine, independent of any firewall:
-
-  ```bash
-  ./deploy/verify-zero-egress.sh
-  ```
-
-  It (1) confirms only `127.0.0.1:8321` is published, (2) runs the same
-  image on an `internal` Docker network with egress physically removed and
-  shows the workspace still answers a view with `200` -- proof the server
-  needs nothing external -- and (3) lists ESTABLISHED connections inside the
-  running container and confirms every one stays internal.
-
-- **Every opt-in path that reaches the network is named explicitly.** The
-  local judge talks to the in-stack Ollama over the private network (plus the
-  one-time model pull); `hotato pull` / `capture` fetch calls from a
-  provider you configure; a hosted judge or the pyannoteAI diarizer send
-  data off-box only behind an explicit `--judge-egress-opt-in` /
-  `--egress-opt-in` flag. All enumerated, command by command, in
-  [`docs/EGRESS.md`](EGRESS.md) and [`docs/THREAT-MODEL.md`](THREAT-MODEL.md).
-
-A capability that lacks its input for a given run returns INCONCLUSIVE --
-plain and consistent, whether you self-host or not.
-
----
-
-## See also
-
-- [`docs/WORKSPACE.md`](WORKSPACE.md): the five views, auth, and the audit log
-- [`docs/EGRESS.md`](EGRESS.md): every network call site, command by command
-- [`docs/THREAT-MODEL.md`](THREAT-MODEL.md): the offline / opt-in split and the
-  workspace's threat-model row
-- [`SECURITY.md`](../SECURITY.md): posture summary and reporting a vulnerability
+With the server's `HOTATO_CLOUD_SECRET` and `DATABASE_URL`, this creates the
+organisation `demo` (or fills an existing one with that id or name) and
+prints a summary. Set `HOTATO_CLOUD_DEMO_ORG=demo` on the server too.
+Re-running refreshes the data in place. Without `HOTATO_CLOUD_DEMO_ORG`,
+`/demo` answers 404.
+
+## Back up and upgrade
+
+Back up the database and the artifact directory together. To upgrade, stop the
+server, `pip install -U 'hotato[cloud]'`, and start it again.

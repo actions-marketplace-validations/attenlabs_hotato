@@ -21,6 +21,7 @@ from hotato.fixplan import (
     REQUIRED_VERIFICATION,
     build_plan,
 )
+from tests import _banned
 
 SCHEMA = json.loads(
     resources.files("hotato")
@@ -151,8 +152,8 @@ def test_refusal_pointer_text_has_no_digits_and_no_products():
     plan = _valid(build_plan(diagnosis=diagnose_envelope(_demo_envelope())))
     pointer_text = json.dumps(plan["recommended_fix"]) + plan["hypothesis"]
     assert not any(ch.isdigit() for ch in pointer_text)
-    for product in ("Vapi", "Retell", "LiveKit", "Pipecat", "Krisp",
-                    "Attention Labs", "SAA"):
+    assert not _banned.leaks(pointer_text)
+    for product in ("Vapi", "Retell", "LiveKit", "Pipecat", "Krisp"):
         assert product.lower() not in pointer_text.lower()
     # And the canonical pointer constant itself stays digit-free.
     assert not any(ch.isdigit() for ch in json.dumps(ENGAGEMENT_CONTROL_FIX))
@@ -308,7 +309,7 @@ def test_slow_yield_without_coverage_gets_a_checklist_never_a_knob():
     assert plan["config_only_safe"] is False
     assert len(plan["checklist"]) >= 3
     joined = " ".join(plan["checklist"])
-    assert "dump-frames" in joined
+    assert "frames.csv" in joined
     assert "loopback" in joined
 
 
@@ -328,7 +329,7 @@ def test_generic_plan_references_fixmap_knob_families():
     assert change["field"] == "interrupt_min_words"
     assert change["bounds"] == [None, None]
     # The reason names the generic knob family from fixmap's catalogue.
-    assert "min-words-to-interrupt" in change["reason"]
+    assert "minimum words before an interruption counts" in change["reason"]
 
 
 def test_clean_run_produces_no_change_plan():
@@ -387,7 +388,7 @@ def test_cli_plan_refusal_end_to_end(tmp_path, capsys):
     run_path = tmp_path / "demo.json"
     run_path.write_text(json.dumps(_demo_envelope()), encoding="utf-8")
     out_path = tmp_path / "plan.json"
-    assert cli.main(["plan", "--run", str(run_path),
+    assert cli._dispatch(["plan", "--run", str(run_path),
                      "--out", str(out_path)]) == 0
     plan = _valid(json.loads(out_path.read_text(encoding="utf-8")))
     assert plan["decision"] == "do_not_tune_single_threshold"
@@ -406,7 +407,7 @@ def test_cli_plan_with_livekit_config_uses_inspected_values(tmp_path):
         encoding="utf-8",
     )
     out_path = tmp_path / "plan.json"
-    assert cli.main(["plan", "--run", str(run_path), "--stack", "livekit",
+    assert cli._dispatch(["plan", "--run", str(run_path), "--stack", "livekit",
                      "--config", str(cfg), "--out", str(out_path)]) == 0
     plan = _valid(json.loads(out_path.read_text(encoding="utf-8")))
     (change,) = plan["changes"]
@@ -418,13 +419,13 @@ def test_cli_plan_with_livekit_config_uses_inspected_values(tmp_path):
 def test_cli_plan_exit_2_on_bad_inputs(tmp_path):
     junk = tmp_path / "junk.json"
     junk.write_text(json.dumps({"nope": 1}), encoding="utf-8")
-    assert cli.main(["plan", "--run", str(junk)]) == 2
-    assert cli.main(["plan", "--run", "/nonexistent.json"]) == 2
+    assert cli._dispatch(["plan", "--run", str(junk)]) == 2
+    assert cli._dispatch(["plan", "--run", "/nonexistent.json"]) == 2
     # A target flag without a concrete stack is a usage error.
     good = tmp_path / "good.json"
     good.write_text(json.dumps(_envelope([_event("a", **MISSED)])),
                     encoding="utf-8")
-    assert cli.main(["plan", "--run", str(good), "--config", "x.py"]) == 2
+    assert cli._dispatch(["plan", "--run", str(good), "--config", "x.py"]) == 2
 
 
 def test_cli_plan_json_format_prints_the_plan(tmp_path, capsys):
@@ -433,7 +434,7 @@ def test_cli_plan_json_format_prints_the_plan(tmp_path, capsys):
                                               _event("b", **PASS_HOLD)])),
                         encoding="utf-8")
     out_path = tmp_path / "plan.json"
-    assert cli.main(["plan", "--run", str(run_path), "--out", str(out_path),
+    assert cli._dispatch(["plan", "--run", str(run_path), "--out", str(out_path),
                      "--format", "json"]) == 0
     printed = json.loads(capsys.readouterr().out)
     on_disk = json.loads(out_path.read_text(encoding="utf-8"))

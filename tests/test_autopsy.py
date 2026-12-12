@@ -73,7 +73,7 @@ def _write_mono_wav(path: str, active_spans, duration_sec=14.0, sr=16000):
 
 def test_stereo_barge_in_example_end_to_end(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
-    assert cli.main(["autopsy", _example("autopsy-01-barge-in-say-do")]) == 0
+    assert cli._dispatch(["check", _example("autopsy-01-barge-in-say-do")]) == 0
     out = capsys.readouterr().out
     assert "2 channels, stereo" in out
     assert "[CRITICAL] BARGE-IN" in out
@@ -89,10 +89,10 @@ def test_stereo_barge_in_example_end_to_end(tmp_path, monkeypatch, capsys):
 
 def test_stereo_dead_air_and_talk_over_examples(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
-    assert cli.main(["autopsy", _example("autopsy-02-latency-dead-air")]) == 0
+    assert cli._dispatch(["check", _example("autopsy-02-latency-dead-air")]) == 0
     out = capsys.readouterr().out
     assert "[CRITICAL] DEAD AIR" in out and "gap=" in out
-    assert cli.main(["autopsy", _example("autopsy-03-talk-over")]) == 0
+    assert cli._dispatch(["check", _example("autopsy-03-talk-over")]) == 0
     out = capsys.readouterr().out
     assert "[CRITICAL] TALK-OVER" in out and "overlap=" in out
 
@@ -100,16 +100,37 @@ def test_stereo_dead_air_and_talk_over_examples(tmp_path, monkeypatch, capsys):
 def test_stereo_is_deterministic_byte_for_byte(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     src = _example("autopsy-01-barge-in-say-do")
-    assert cli.main(["autopsy", src]) == 0
+    assert cli._dispatch(["check", src]) == 0
     out1 = capsys.readouterr().out
     report = re.search(r"report: (\S+\.html)", out1).group(1)
     html1 = open(report, "rb").read()
     os.remove(report)
-    assert cli.main(["autopsy", src]) == 0
+    assert cli._dispatch(["check", src]) == 0
     out2 = capsys.readouterr().out
     html2 = open(report, "rb").read()
     assert out1 == out2
     assert html1 == html2
+
+
+def test_stereo_decodes_the_recording_once(tmp_path, monkeypatch, capsys):
+    """The health gate, the scan and the waveform share ONE streaming frame
+    pass: a long call is decoded once, not three times (the 65-minute
+    regression of 6 Dec 2026)."""
+    from hotato import scan as scan_mod
+
+    calls = []
+    real = scan_mod.windowed_frame_rms
+
+    def counting(*a, **k):
+        calls.append(a[0])
+        return real(*a, **k)
+
+    monkeypatch.setattr(scan_mod, "windowed_frame_rms", counting)
+    monkeypatch.chdir(tmp_path)
+    assert cli._dispatch(["check", _example("autopsy-01-barge-in-say-do"),
+                     "--format", "json"]) == 0
+    capsys.readouterr()
+    assert len(calls) == 1
 
 
 def test_autopsy_id_is_content_derived(tmp_path):
@@ -128,7 +149,7 @@ def test_mono_best_effort_confidence_and_scope(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     mono = tmp_path / "mono.wav"
     _write_mono_wav(str(mono), [(0.5, 2.0), (8.5, 10.0), (12.0, 13.5)])
-    assert cli.main(["autopsy", str(mono)]) == 0
+    assert cli._dispatch(["check", str(mono)]) == 0
     out = capsys.readouterr().out
     assert "1 channel, mono" in out
     # the one-line functional scope is stated
@@ -146,7 +167,7 @@ def test_mono_json_findings_carry_confidence(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     mono = tmp_path / "mono.wav"
     _write_mono_wav(str(mono), [(0.5, 2.0), (8.5, 10.0)])
-    assert cli.main(["autopsy", str(mono), "--format", "json"]) == 0
+    assert cli._dispatch(["check", str(mono), "--format", "json"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["kind"] == "autopsy"
     assert result["mode"] == "mono"
@@ -164,7 +185,7 @@ def test_garbage_input_is_refused_with_reason(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     bad = tmp_path / "not-audio.wav"
     bad.write_text("this is not a wav file")
-    assert cli.main(["autopsy", str(bad)]) == 2
+    assert cli._dispatch(["check", str(bad)]) == 2
     err = capsys.readouterr().err
     assert "error:" in err
     assert "not a readable PCM WAV" in err
@@ -172,7 +193,7 @@ def test_garbage_input_is_refused_with_reason(tmp_path, monkeypatch, capsys):
 
 def test_missing_file_is_refused(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
-    assert cli.main(["autopsy", str(tmp_path / "absent.wav")]) == 2
+    assert cli._dispatch(["check", str(tmp_path / "absent.wav")]) == 2
     assert "no such file" in capsys.readouterr().err
 
 
@@ -182,7 +203,7 @@ def test_mp3_without_ffmpeg_gets_the_actionable_message(
     fake = tmp_path / "call.mp3"
     fake.write_bytes(b"\xff\xfb\x90\x00" + b"\x00" * 64)
     monkeypatch.setattr(autopsy_mod.shutil, "which", lambda name: None)
-    assert cli.main(["autopsy", str(fake)]) == 2
+    assert cli._dispatch(["check", str(fake)]) == 2
     err = capsys.readouterr().err
     assert "ffmpeg" in err
     assert "install ffmpeg" in err
@@ -195,10 +216,10 @@ def test_no_args_prints_usage_and_quick_start(capsys):
     that is NOT in the wheel, so the tool's own suggestion failed for everyone
     who installed it. This test asserted that string and passed the whole
     time. It names a command that works from a bare pip install now."""
-    assert cli.main(["autopsy"]) == 0
+    assert cli._dispatch(["check"]) == 0
     out = capsys.readouterr().out
-    assert out.startswith("usage: hotato autopsy")
-    assert "hotato autopsy --demo" in out
+    assert out.startswith("usage: hotato check")
+    assert "hotato check --demo" in out
     assert "examples/" not in out
 
 
@@ -209,7 +230,7 @@ def test_demo_analyzes_the_call_bundled_in_the_wheel(tmp_path, monkeypatch,
     have no stereo recording to hand, so the documented path ended the session.
     --demo resolves the call shipped inside the package."""
     monkeypatch.chdir(tmp_path)
-    assert cli.main(["autopsy", "--demo"]) == 0
+    assert cli._dispatch(["check", "--demo"]) == 0
     out = capsys.readouterr().out
     assert "BARGE-IN" in out
     assert "report:" in out
@@ -219,10 +240,10 @@ def test_a_missing_recording_names_a_command_that_works(tmp_path, monkeypatch,
                                                         capsys):
     """A tool that says the file is missing and stops has ended the session."""
     monkeypatch.chdir(tmp_path)
-    assert cli.main(["autopsy", "./call.wav"]) == 2
+    assert cli._dispatch(["check", "./call.wav"]) == 2
     err = capsys.readouterr().err
     assert "no such file" in err
-    assert "hotato autopsy --demo" in err
+    assert "hotato check --demo" in err
 
 
 # --- est. cost: only with a config, never a default -------------------------
@@ -230,7 +251,7 @@ def test_a_missing_recording_names_a_command_that_works(tmp_path, monkeypatch,
 def test_no_cost_config_means_no_dollar_figure_anywhere(
         tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
-    assert cli.main(["autopsy", _example("autopsy-02-latency-dead-air")]) == 0
+    assert cli._dispatch(["check", _example("autopsy-02-latency-dead-air")]) == 0
     out = capsys.readouterr().out
     assert "est. cost" not in out
     assert "$" not in out
@@ -245,7 +266,7 @@ def test_cost_config_renders_est_cost_lines(tmp_path, monkeypatch, capsys):
     cfg = tmp_path / "costs.json"
     cfg.write_text(json.dumps(
         {"currency": "USD", "per_incident": {"dead-air": 3.5}}))
-    assert cli.main(["autopsy", _example("autopsy-02-latency-dead-air"),
+    assert cli._dispatch(["check", _example("autopsy-02-latency-dead-air"),
                      "--cost-config", str(cfg)]) == 0
     out = capsys.readouterr().out
     assert "est. cost: $3.50 (your figure for dead-air)" in out
@@ -259,11 +280,11 @@ def test_malformed_cost_config_is_a_usage_error(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     cfg = tmp_path / "costs.json"
     cfg.write_text(json.dumps({"per_incident": {"no-such-kind": 1.0}}))
-    assert cli.main(["autopsy", _example("autopsy-03-talk-over"),
+    assert cli._dispatch(["check", _example("autopsy-03-talk-over"),
                      "--cost-config", str(cfg)]) == 2
     assert "unknown incident kind" in capsys.readouterr().err
     cfg.write_text("not json")
-    assert cli.main(["autopsy", _example("autopsy-03-talk-over"),
+    assert cli._dispatch(["check", _example("autopsy-03-talk-over"),
                      "--cost-config", str(cfg)]) == 2
     assert "not readable JSON" in capsys.readouterr().err
 
@@ -277,21 +298,22 @@ def test_malformed_cost_config_is_a_usage_error(tmp_path, monkeypatch, capsys):
 ])
 def test_report_html_is_self_contained(example, tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
-    assert cli.main(["autopsy", _example(example)]) == 0
+    assert cli._dispatch(["check", _example(example)]) == 0
     out = capsys.readouterr().out
     report = re.search(r"report: (\S+\.html)", out).group(1)
     html = open(report, encoding="utf-8").read()
-    # zero external requests: no src/href pointing off this file
-    assert re.search(r'(src|href)\s*=\s*["\']https?://', html) is None
-    assert "<script" not in html
+    # zero external requests: nothing is loaded from off this file. Anchors
+    # (learn more, tell us) are links the reader may follow, not requests.
+    assert re.search(r'src\s*=\s*["\']https?://', html) is None
+    assert re.search(r'<link\b|@import|<script[^>]*\bsrc=', html) is None
     # the same measured numbers the CLI printed are on the page
-    assert "hotato autopsy" in html
-    assert re.search(r"apx-[0-9a-f]{12}#1", html)
+    assert "<h1>" in html
+    assert re.search(r'data-incidents="apx-[0-9a-f]{12}#', html)
 
 
 def test_report_json_shape_and_incident_ids(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
-    assert cli.main(["autopsy", _example("autopsy-01-barge-in-say-do"),
+    assert cli._dispatch(["check", _example("autopsy-01-barge-in-say-do"),
                      "--format", "json"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["tool"] == "hotato"
@@ -307,3 +329,145 @@ def test_report_json_shape_and_incident_ids(tmp_path, monkeypatch, capsys):
         assert inc["kind_key"] in autopsy_mod.COST_KIND_KEYS
     assert result["report_path"] == os.path.join(
         "hotato-output", f"autopsy-{result['id']}.html")
+
+
+# --- the report's reading order: verdict, timeline, next step, cards -------
+
+def _section_order(html: str, *needles: str):
+    idx = [html.index(n) for n in needles]
+    assert idx == sorted(idx), list(zip(needles, idx))
+
+
+def test_report_leads_with_the_verdict_scorecard_and_timeline(
+        tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    result, html = autopsy_mod.run_autopsy(
+        _example("autopsy-01-barge-in-say-do"))
+    n = len(result["problems"])
+    assert f'<h1>{n} problem{"" if n == 1 else "s"} a caller would notice</h1>' in html
+    # The worst problem is card 1 and its title names the second it began.
+    assert result["problems"][0]["severity"] == "CRITICAL"
+    assert 'id="p1"' in html
+    # Internal ids ride in data attributes only, never as visible text.
+    visible = re.sub(r"<[^>]*>", " ", html.split("<script>")[0])
+    assert "apx-" not in visible and "VFA-" not in visible
+    assert f'data-incidents="{result["id"]}#' in html
+    _section_order(html, "<h1>", 'class="tiles"', 'class="card tl"',
+                   'class="card pcard', 'Wrong verdict?', 'class="more"')
+    # Method and recording facts are folded away (a closed <details>).
+    assert '<details class="more"><summary>' in html
+    assert "<details open" not in html
+    assert html.index("<b>Method.</b>") > html.index('<details class="more">')
+
+
+def test_report_dead_air_card_uses_plain_words_and_the_atlas_link(
+        tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    result, html = autopsy_mod.run_autopsy(
+        _example("autopsy-02-latency-dead-air"))
+    top = result["incidents"][0]
+    assert top["kind_key"] == "dead-air"
+    gap = top["measurements"]["gap_sec"]
+    assert f'The caller waited {gap:.1f}\u00a0s for an answer' in html
+    assert "hotato pin" not in html
+    assert f'href="{top["atlas"]["url"]}"' in html
+    for banned in ("incident", "onset", "floor", "apx", "VFA"):
+        assert banned not in re.sub(r"<[^>]*>", " ", html.split("<script>")[0])
+
+
+def test_report_with_zero_incidents_says_so():
+    result = {
+        "id": "apx-000000000000", "source": "clean.wav",
+        "duration_sec": 9.0, "channels": 2, "mode": "stereo",
+        "total_incidents": 0, "summary": {"critical": 0, "warning": 0},
+        "incidents": [], "cost": None,
+    }
+    html = autopsy_mod.build_report_html(
+        result, [("caller", [0.1] * 50), ("agent", [0.1] * 50)])
+    assert '<h1>No turn-taking problems found</h1>' in html
+    assert 'class="card pcard' not in html
+
+
+# --- reply time is the scanner's gap; a yield is counted ----------------------
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_VAPI = os.path.join(_ROOT, "corpus", "vapi-defaults", "audio")
+
+
+@pytest.mark.parametrize("path", [
+    _example("autopsy-02-latency-dead-air"),
+    # the agent stopped with the caller, then 2.44 s of silence: measured from
+    # the agent's stop, as the scanner's gap is
+    os.path.join(_VAPI, "vapi-default-10-quiet-retry.example.wav"),
+    os.path.join(_VAPI, "vapi-default-08-rapid-1.example.wav"),
+    os.path.join(_VAPI, "vapi-default-09-pause-jump-in.example.wav"),
+    os.path.join(_VAPI, "vapi-default-12-greeting-overlap.example.wav"),
+])
+def test_reply_time_equals_the_listed_gap_for_the_same_silence(
+        path, tmp_path, monkeypatch):
+    """One definition of reply time: end of caller speech (its last frame of
+    energy, not the VAD's padded run end) to agent onset. The reply-time tile
+    and a listed wait over the same silence are the same number."""
+    from hotato import autopsy_view as V
+
+    if not os.path.isfile(path):
+        pytest.skip("corpus/vapi-defaults/audio not present (partial checkout / sdist)")
+    monkeypatch.chdir(tmp_path)
+    seen = {}
+    orig = V.turn_data
+
+    def spy(*a, **k):
+        seen["td"] = orig(*a, **k)
+        return seen["td"]
+
+    monkeypatch.setattr(V, "turn_data", spy)
+    result, _ = autopsy_mod.run_autopsy(path, embed_audio=False)
+    gaps = [i for i in result["incidents"]
+            if i["scan_kind"] == "long_response_gap"]
+    assert gaps, path
+    spans = seen["td"]["reply_spans_sec"]
+    replies = seen["td"]["reply_times_sec"]
+    for g in gaps:
+        onset = g["t_sec"] + g["measurements"]["gap_sec"]
+        match = [r for (s, e), r in zip(spans, replies) if abs(e - onset) <= 0.02]
+        assert len(match) == 1, (path, g, spans)
+        assert abs(match[0] - g["measurements"]["gap_sec"]) <= 0.02
+    slowest = max(g["measurements"]["gap_sec"] for g in gaps)
+    assert abs(result["scorecard"]["reply_time"]["slowest_sec"] - slowest) <= 0.02
+
+
+def test_agent_stopped_is_counted_when_the_agent_yields(tmp_path, monkeypatch):
+    """The incident carries the scanner's agent_reaction, so the tile counts
+    a barge-in the agent stopped for and the card says it stopped."""
+    from importlib import resources
+
+    monkeypatch.chdir(tmp_path)
+    path = str(resources.files("hotato").joinpath(
+        "data", "audio", "06-double-talk.example.wav"))
+    result, html = autopsy_mod.run_autopsy(path, embed_audio=False)
+    barge = [i for i in result["incidents"]
+             if i["scan_kind"] == "overlap_while_agent_talking"]
+    assert barge and barge[0]["agent_reaction"]["went_silent_within_search"]
+    it = result["scorecard"]["interruptions"]
+    assert it["caller_interruptions"] == 1 and it["agent_stopped"] == 1
+    assert ">1 of 1<" in html and "before stopping" in html
+
+
+def test_a_prompt_yield_is_not_described_as_an_agent_that_will_not_stop(
+        tmp_path, monkeypatch):
+    """fd-02: the agent stopped for a short caller sound within the scanner's
+    yield_ok_sec. The card says so, not "will not stop", and suggests no
+    slow-yield setting."""
+    from importlib import resources
+
+    monkeypatch.chdir(tmp_path)
+    path = str(resources.files("hotato").joinpath(
+        "data", "demo", "failing", "audio",
+        "fd-02-backchannel-yielded.example.wav"))
+    result, html = autopsy_mod.run_autopsy(path, embed_audio=False)
+    barge = [i for i in result["incidents"]
+             if i["scan_kind"] == "overlap_while_agent_talking"]
+    assert barge and barge[0]["agent_reaction"]["went_silent_within_search"]
+    assert "will not stop" not in html
+    assert "The agent stopped for a short caller sound" in html
+    assert "too slowly" not in html.lower()

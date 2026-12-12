@@ -216,7 +216,7 @@ self-contained file with inline CSS and SVG, per-event timelines, analytics,
 a frame inspector, and print CSS for PDF. `build_report_md` mirrors it as
 Markdown tables. `write_report` builds in `fmt` (`"html"` or `"md"`), writes
 to `path`, and returns the envelope. Pass `base` (a prior envelope, e.g.
-loaded from `hotato run --format json`) to render per-scenario regression
+loaded from `hotato check --onset 3 --format json`) to render per-scenario regression
 deltas; `base_label` names it on the page.
 
 ```python
@@ -420,31 +420,27 @@ The v1 source is the base scripted scenario at the selected seed. A
 `variation_matrix` is recorded as unapplied and may be removed during
 reduction; compile a concrete scenario when a specific expanded run matters.
 Full scope, artifacts, commands, and claim ceiling:
-[`COUNTEREXAMPLES.md`](COUNTEREXAMPLES.md).
+[`COUNTEREXAMPLES.md`](retired/COUNTEREXAMPLES.md).
 
-## MCP tool
+## MCP server
 
-`hotato-mcp` (or `python -m hotato.mcp_server`) speaks MCP over stdio: one
-scoring tool (`voice_eval_run`, returning the identical envelope the CLI
-emits), three counterexample tools, and eleven fleet tools -- full list and
-scope in [`MCP.md`](MCP.md). Install: `uvx --from "hotato[mcp]" hotato-mcp`.
+`hotato-mcp` (or `python -m hotato.mcp_server`) speaks MCP over stdio and
+serves one tool per job: `check`, `scan`, `pin`, `prove`, `init` (the core loop),
+then `simulate`, `scenario`, `judge`, `redteam`, `load`, `improve`, `monitor` and `ui`. A
+tool is listed only when its command is installed; a tool that spans several
+commands takes an `action` (or `mode`). Remote targets
+(`HOTATO_MCP_ALLOW_REMOTE_TARGET=1`), paid phone calls (`HOTATO_MCP_ALLOW_TELEPHONY=1`)
+and alerts (`send_alerts=true`) stay off until the operator turns them on, and long
+runs stop after `timeout_sec`.
+Install: `uvx hotato-mcp` (or `uvx --from hotato hotato-mcp`).
 
-The parameters below are `voice_eval_run`'s, all optional:
-
-| Parameter | Type | Default | Meaning |
-| --- | --- | --- | --- |
-| `stereo` | str | None | two-channel WAV path |
-| `caller` | str | None | mono caller WAV (with `agent`) |
-| `agent` | str | None | mono agent WAV (with `caller`) |
-| `suite` | str | None | `"barge-in"` to run the bundled battery |
-| `stack` | str | `"generic"` | livekit, pipecat, vapi, or generic |
-| `expect` | str | `"yield"` | `"yield"` or `"hold"` |
-| `onset_sec` | float | None | caller onset hint |
-| `caller_channel` | int | 0 | caller channel index |
-| `agent_channel` | int | 1 | agent channel index |
-| `max_talk_over_sec` | float | None | pass threshold |
-| `max_time_to_yield_sec` | float | None | pass threshold |
-| `report_path` | str | None | also write the HTML report here; the envelope then carries `report_path` (absolute) |
+Each tool takes the command's main flags as JSON properties (plus
+`extra_args`, a list of further CLI words), runs the command in-process with
+`--format json`, and returns `{ok, exit_code, command, result, stderr}`.
+`result` is the command's JSON output (keys in
+`src/hotato/schema/output.v1.json`); `ok` is false, and the call an MCP
+error, only on exit 2, where `result` is the error shape
+(`src/hotato/schema/error.v1.json`) naming the next command.
 
 ## Exit codes and errors
 

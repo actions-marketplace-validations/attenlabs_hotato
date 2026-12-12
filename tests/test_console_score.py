@@ -17,11 +17,10 @@ from __future__ import annotations
 import shutil
 import sqlite3
 import wave
-from importlib import resources
 
 import pytest
 
-from hotato import __version__, cli
+from hotato import __version__
 from hotato import console_worker as console_worker_mod
 from hotato.console_store import SCHEMA_VERSION, ConsoleStore, ConsoleStoreError
 from hotato.console_worker import (
@@ -34,10 +33,12 @@ from hotato.production import ProductionStore
 
 
 def _stereo_fixture() -> str:
-    return str(
-        resources.files("hotato").joinpath(
-            "data", "audio", "01-hard-interruption.example.wav"
-        )
+    # A caller cut-in the agent talks over for 1.8 s: a finding under the
+    # precision defaults (a barge-in the agent yields to is not listed).
+    import os
+    return os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "examples", "autopsy", "audio", "autopsy-01-barge-in-say-do.example.wav",
     )
 
 
@@ -405,25 +406,6 @@ def test_worker_prunes_rows_for_sessions_that_left_the_scorable_set(tmp_path):
 
 # --- CLI wiring ---------------------------------------------------------------
 
-def test_rebuild_scores_cli_regenerates_the_sidecar_and_exits(tmp_path, capsys):
-    evidence = _evidence_db(tmp_path)
-    _ingest_call(evidence, "call-a", audio_path=_stereo_fixture())
-    evidence.close()
-    db_path = str(tmp_path / "production.sqlite3")
-
-    assert cli.main(["serve", "--rebuild-scores", "--production-db", db_path]) == 0
-    out = capsys.readouterr().out
-    assert "scored: 1" in out
-
-    sidecar_path = default_console_path(db_path)
-    sidecar = ConsoleStore(sidecar_path)
-    assert sidecar.counts()["SCORED"] == 1
-    sidecar.close()
-
-    # Without the evidence source the rebuild is a usage error, not a server.
-    assert cli.main(["serve", "--rebuild-scores"]) == 2
-
-
 def test_run_rebuild_returns_the_summary(tmp_path):
     evidence = _evidence_db(tmp_path)
     _ingest_call(evidence, "call-a", audio_path=_stereo_fixture())
@@ -433,15 +415,3 @@ def test_run_rebuild_returns_the_summary(tmp_path):
     assert summary["sidecar"] == default_console_path(
         str(tmp_path / "production.sqlite3")
     )
-
-
-def test_score_production_requires_the_evidence_db(tmp_path):
-    from hotato.serve.app import run_serve
-
-    with pytest.raises(ValueError, match="--production-db"):
-        run_serve(
-            workspace="default",
-            registry=str(tmp_path / "registry"),
-            score_production=True,
-            open_browser=False,
-        )

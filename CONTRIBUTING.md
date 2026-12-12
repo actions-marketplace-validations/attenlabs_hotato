@@ -1,14 +1,22 @@
 # Contributing to hotato
 
-Thanks for being here. hotato finds what broke in your agent calls and pins
-it so it never ships again: it simulates, evaluates, reviews, and tracks
-calls across five dimensions (outcome, policy, conversation, speech,
-reliability), with the evidence behind every result. Deterministic checks
-stay separate from the model-judged rubric, and no output is ever a single
-blended score.
+Thanks for being here. hotato is the open-source test suite for voice agents:
+it finds talk-over, missed barge-in, dead air and slow replies in call audio,
+and keeps CI red until the fix holds.
 
 Every kind of contribution is welcome. This guide gets your first one merged with
 the least friction, then points you at the contribution that helps most.
+
+## Start here: a good first issue
+
+1. **Pick one** from the
+   [open `good first issue` tickets](https://github.com/attenlabs/hotato/issues?q=is%3Aopen+label%3A%22good+first+issue%22).
+   Each names the file to change and what done looks like. The same tasks are listed in
+   [`docs/good-first-issues.md`](docs/good-first-issues.md).
+2. **Claim it** with a comment, so two people do not collide.
+3. **Open a pull request.** CI runs the full suite and tells you anything left to fix.
+
+Setup takes one install: [your first contribution in five minutes](#your-first-contribution-in-five-minutes).
 
 ## The 30-second contribution
 
@@ -28,14 +36,16 @@ read on.
 
 Pick whatever fits the time you have:
 
-- **Good first issues.** Small, well-scoped, reviewed quickly:
+- **Good first issues.** Small, well-scoped, reviewed quickly: the
+  [task list](docs/good-first-issues.md) and the
   [open `good first issue` tickets](https://github.com/attenlabs/hotato/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
 - **Fix a bug or sharpen the docs.** Open an issue with a copy-paste repro, or send
   a doc fix straight as a PR.
 - **Add a synthetic scenario** that stresses a timing edge the suites miss. Start
   from [`corpus/README.md`](corpus/README.md).
-- **Write a stack adapter or a fix-map entry.** Adapters live in
-  [`adapters/`](adapters/README.md).
+- **Add a stack or a fix-map entry.** Which stacks hotato pulls from is in
+  [`docs/ADAPTER-STATUS.md`](docs/ADAPTER-STATUS.md); the setting each incident
+  points to is in [`docs/FIX.md`](docs/FIX.md) and `src/hotato/fixmap.py`.
 - **Contribute a labeled call recording.** The highest-value contribution, and the
   one this guide spends the most words on. Jump to
   [the corpus](#the-highest-value-contribution-a-labeled-call-recording).
@@ -56,33 +66,56 @@ interpreters install and are best-effort until they join the CI matrix.
 Run the checks the way CI does, before you open a PR:
 
 ```bash
-python -m pytest -q               # the full suite (bounded to tests/)
-python scripts/copy_lint.py       # the copy gate: plain, declarative, no overclaims
+pip install -r ci/requirements-ci.txt   # once: pytest-xdist, ruff, mypy, build, ...
+make ready                              # exactly the CI fast lane, in parallel
 ```
+
+## From branch to main
+
+1. **Branch** from `main`; keep it to one change.
+2. **`make ready`**: lint, generated files, the whole suite in parallel, and a clean
+   install of the built wheel. On success it stamps the commit it passed at. Commit
+   first: it refuses a tree with uncommitted changes.
+3. **Open the PR** with a conventional title, `type: summary` (`feat`, `fix`, `perf`,
+   `docs`, `test`, `ci`, `build`, `chore`, `refactor`). The title becomes the commit
+   message. Do not edit any version number; the release pull request sets it.
+4. **Merge**: maintainers queue the branch (our ship queue checks the `make ready`
+   stamp at the branch tip) and it lands as one squash commit once the required
+   `fast-lane` check is green.
+
+Generated files (`docs/CLI.md`, `llms-full.txt`, `docs/RETIRED.md`, `README.pypi.md`,
+the metric pages and the rest) are never merged by hand: after a merge from `main`, run
+`make gen` and commit the result. A test that fails and then passes on CI's one retry is
+a flake: it goes into [`tests/QUARANTINE.md`](tests/QUARANTINE.md) with an owner and is
+fixed, never deleted.
+
+**How a release happens.** A maintainer opens a `chore: release X.Y.Z` pull request:
+the new version in `pyproject.toml`, a dated `CHANGELOG.md` section, and
+`make release-sync` to carry the version to every file that names it. The maintainer
+tags its tip `vX.Y.Z` and pushes the tag before queueing it; the tag push builds and
+smoke-tests both packages and creates the GitHub Release. Publishing to PyPI is a
+manual dispatch of `publish-pypi-oidc.yml`. The steps:
+[`docs/RELEASE-CHECKLIST.md`](docs/RELEASE-CHECKLIST.md).
 
 Try the tool end to end with no account, keys, or network:
 
 ```bash
-hotato start --demo               # sweep two bundled calls, write a dashboard, verify a contract
-hotato --help                     # the public surface
-hotato lab --help                 # the deep toolkit behind it
+hotato check --demo               # score the bundled call and write its report
+hotato --help                     # the five public commands
 ```
 
 Then keep the diff small: one scenario, one fix, or one recording per PR.
 
+Not sure what to pick? [`docs/good-first-issues.md`](docs/good-first-issues.md)
+lists small tasks, each with the file to change, what done looks like.
+
 ## Surface stability and release cadence
 
-The CLI has two surfaces, and they carry different stability promises:
-
-- **Public** (everything `hotato --help` lists: `autopsy`, `scan`, `pin`,
-  `prove`, `connect`, the `<stack> health` commands, `start`, `demo`,
-  `doctor`, `console`, `production`, `serve`, `contract`, `describe`).
-  These commands, their flags, and their exit codes are durable: a script
-  or CI job written against them keeps working across releases.
-- **Lab** (everything `hotato lab --help` lists). `hotato lab` moves faster
-  between releases. Every command name that worked before 1.17 still runs
-  unchanged as a compat alias, and `hotato describe` records both
-  spellings for every command.
+The public surface is the five commands `hotato --help` lists: `check`,
+`scan`, `pin`, `prove` and `init`. These commands, their flags, and their exit
+codes are durable: a script or CI job written against them keeps working
+across releases. Removed commands print one line naming what replaced them.
+The list: [`docs/RETIRED.md`](docs/RETIRED.md).
 
 Releases follow a **monthly-stable cadence**: a versioned release ships
 about once a month, carries the full CHANGELOG entry for everything that
@@ -128,10 +161,7 @@ Audio of people carries obligations. These are non-negotiable, and
 - **No PHI**, ever, regardless of consent.
 
 Synthetic and role-played clips need no caller release, but must still carry no
-identifier of any person. For the repeatable role-play recipe -- script shape,
-the consent/PII/attestation checklist mapped to the schema, dual-channel
-capture, and the defect-performed-on-purpose labeling -- follow
-[`docs/RFC-ROLEPLAY-FIXTURES.md`](docs/RFC-ROLEPLAY-FIXTURES.md).
+identifier of any person.
 
 ## Ground rules (these bind code and copy)
 
@@ -147,10 +177,10 @@ A change that violates one gets sent back, however good the rest is.
 - **Energy is not intent.** The timing scorer sees energy over time. No output
   claims speaker identity, emotion, or intent. Optional transcription and
   diarization extras are context layers that never feed the reference score.
-- **The open core stays MIT, forever.** Contributions are accepted under MIT (see
-  [`LICENSE`](LICENSE)). The core is not relicensed.
+- **The open core stays MIT, forever.** Contributions are accepted under MIT, as
+  in [`LICENSE`](LICENSE). The core is not relicensed.
 - **The vendored `_engine` stays byte-identical to upstream.** New behavior goes in
-  the hotato layer around it; `python sync_engine.py --check` stays green.
+  the hotato layer around it; `python scripts/sync_engine.py --check` stays green.
 - **The engagement-control pointer stays vendor-neutral.** The fix map names the
   kind of fix a failing call needs, never a product or vendor, and invents no
   numbers for it. Audio-only is its weaker modality; keep the pointer to the kind

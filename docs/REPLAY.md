@@ -1,0 +1,400 @@
+# Replay: the pull request stays red until the call passes
+
+A pinned contract is a bad call frozen as a test. `hotato contract verify`
+on its own re-scores that frozen recording, so it stays red forever: the
+recording can never change, whatever you fix. Replay is the lane that turns
+green when the agent is fixed.
+
+```bash
+hotato contract verify contracts/ --replay --agent 'cmd:python agent.py --replay'
+```
+
+For every two-channel contract, replay:
+
+1. reads the caller side of the incident: channel 0 of the bundle's
+   `audio/event.wav`, with the onset, label and policy from `contract.json`;
+2. streams that caller audio, one fixed-size frame at a time, into the
+   agent under test (`--agent`);
+3. collects the audio the agent produces for each frame and writes a new
+   two-channel recording: the pinned caller channel, byte for byte, and the
+   agent's new channel (`hotato-replay/<id>.wav`, or `--replay-out DIR`);
+4. scores that new recording with the same scorer, onset, label and
+   policy `contract verify` uses.
+
+An agent that still talks over the caller stays red. Fix the agent, and the
+same command goes green. Exit codes are unchanged: `0` every replayed call
+passed, `1` a replayed call failed, was not scorable, or could not be
+completed, `2` a usage error (a bad `--agent`, a flag without `--replay`).
+
+Without `--replay`, nothing changes: the frozen recording is re-scored,
+exactly as before.
+
+## Try it with the bundled stand-in agent
+
+`hotato.demo_agent` ships in the package: a tiny agent that speaks
+`hotato.replay.v1` (the source is `src/hotato/demo_agent.py`, about 60 lines,
+a working example to copy). It "talks" from 0.3 s to 5.5 s of the call.
+
+```bash
+hotato check --demo
+hotato pin apx-6b6440627a76
+hotato prove --contracts contracts --replay-agent 'cmd:python -m hotato.demo_agent --fixed'
+```
+
+`--fixed` stops talking once it has heard 60 ms of the caller, so the contract
+passes (exit 0). `--buggy` keeps talking whatever the caller does, so the same
+contract stays red (exit 1). It is a stand-in, not your agent: to test your own,
+put the command that runs it in place of `python -m hotato.demo_agent --fixed`.
+If `python` is not found, use `python3`, or the interpreter you installed hotato
+with.
+
+`--replay-agent demo` is the short form: it runs the same stand-in (`--fixed`)
+with the interpreter running hotato, so no `python` path is needed.
+`demo:buggy` runs the version that keeps talking.
+
+## Agent targets
+
+| `--agent` | What it is |
+|---|---|
+| `demo`, `demo:buggy` | The bundled stand-in agent above, run with hotato's own interpreter. For trying the loop, not for testing your agent. |
+| `cmd:<command line>` | A local agent process. Hotato writes caller frames to its stdin and reads one frame of agent audio back from its stdout per caller frame. No shell: the command line is split with `shlex`. |
+| `livekit:ws://127.0.0.1:7880` | A LiveKit Agents worker. Hotato joins a room as the caller, plays the caller audio into it and records the agent's audio track. Needs `pip install 'hotato[livekit]'`. See [LiveKit Agents](#livekit-agents). |
+| `pipecat:ws://127.0.0.1:8765` | A Pipecat bot on a WebSocket transport with `ProtobufFrameSerializer`. Needs `pip install 'hotato[pipecat]'`. See [Pipecat](#pipecat). |
+| `ws://127.0.0.1:PORT/PATH` | A bridge speaking `hotato.replay.v1` over WebSocket: the seam for a SIP leg, a hosted agent or any other stack. Loopback only by default. |
+| `wss://host/PATH` + `--replay-allow-remote` | A remote bridge, LiveKit server or Pipecat bot. The pinned caller audio leaves the machine, so it needs the explicit flag, and plaintext `ws://` is refused off loopback. |
+
+Anything else (`sip:`, `https:`, a phone number) is refused with exit 2:
+reach those agents through a bridge. A `livekit:` or `pipecat:` target whose
+extra is not installed is also exit 2, before any contract is read.
+
+## The protocol: `hotato.replay.v1`
+
+Audio is 16-bit little-endian mono PCM at the contract's sample rate, in
+frames of `--replay-frame-ms` (default 20 ms). For every caller frame the
+agent receives, it returns exactly one frame of the same size: the agent
+audio heard during that frame, silence if none. The agent only ever hears
+caller audio up to the current frame, so it cannot react to what comes
+later.
+
+**Local process (`cmd:`).** Parameters arrive in the environment:
+
+| Variable | Meaning |
+|---|---|
+| `HOTATO_REPLAY_SCHEMA` | `hotato.replay.v1` |
+| `HOTATO_REPLAY_SAMPLE_RATE` | samples per second |
+| `HOTATO_REPLAY_FRAME_MS` / `HOTATO_REPLAY_FRAME_BYTES` | frame length |
+| `HOTATO_REPLAY_FRAMES` | frames in the call |
+| `HOTATO_REPLAY_SEED` | seed for anything random in the agent |
+| `HOTATO_REPLAY_ONSET_SEC` | when the caller took the floor in the pinned call |
+| `HOTATO_REPLAY_CONTRACT_ID` / `HOTATO_REPLAY_EXPECT` | which contract, and its label |
+
+Read `FRAME_BYTES` from stdin, write `FRAME_BYTES` to stdout and flush,
+until stdin closes. Anything on stderr is kept and shown if the call fails.
+
+A minimal agent loop:
+
+```python
+import os, sys
+n = int(os.environ["HOTATO_REPLAY_FRAME_BYTES"])
+while frame := sys.stdin.buffer.read(n):
+    sys.stdout.buffer.write(my_agent.step(frame))  # exactly n bytes back
+    sys.stdout.buffer.flush()
+```
+
+**WebSocket bridge (`ws://`, subprotocol `hotato.replay.v1`).** Hotato sends a
+JSON hello carrying the same parameters:
+
+```json
+{"schema": "hotato.replay.v1", "type": "hello", "encoding": "pcm16le",
+ "channels": 1, "sample_rate": 16000, "frame_ms": 20, "frame_bytes": 640,
+ "frames": 400, "seed": 1234, "onset_sec": 2.0,
+ "contract_id": "refund-cutoff-001", "expect": "yield"}
+```
+
+The bridge answers `{"schema": "hotato.replay.v1", "type": "ready"}`. Then
+each caller frame is one binary message, answered by exactly one binary
+message of the same size. Hotato ends with `{"schema": "hotato.replay.v1",
+"type": "end"}` and closes. The bridge can send `{"type": "error",
+"message": "..."}` at any point to stop the call.
+
+## LiveKit Agents
+
+```bash
+pip install 'hotato[livekit]'
+export LIVEKIT_API_KEY=devkey LIVEKIT_API_SECRET=secret   # the keys your agent uses
+hotato contract verify contracts/ --replay --agent livekit:ws://127.0.0.1:7880
+```
+
+For each contract, hotato:
+
+1. creates a fresh room, `hotato-replay-<contract id>-<random>`, and joins it
+   as the participant `hotato-caller`, with a 15-minute token it signs from
+   `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` (the same variables a LiveKit
+   agent reads; the secret never appears in the result);
+2. waits for the agent to join and to subscribe to the caller's audio. A
+   worker with automatic dispatch gets a job for every new room and joins as
+   `agent-<job id>`, which the default `agent=agent-*` matches, so the agent
+   code needs no change;
+3. publishes the pinned caller channel as a microphone track, in real time,
+   in `--replay-frame-ms` frames;
+4. records the agent's audio track at the contract's sample rate, placed on
+   the caller's timeline by when it arrived, and scores that.
+
+Options go in the query:
+
+| Option | Meaning |
+|---|---|
+| `room=NAME` | Use this room instead of a fresh one per contract. |
+| `agent=IDENTITY` | The agent's participant identity. A trailing `*` matches a prefix. Default `agent-*`. |
+| `agent_name=NAME` | For a worker registered with an `agent_name` (explicit dispatch): the token asks LiveKit to dispatch that agent into the room. |
+
+`livekit:` with no URL uses `LIVEKIT_URL`. LiveKit Cloud is a remote target:
+`--agent livekit:wss://<project>.livekit.cloud --replay-allow-remote`.
+
+`--replay-timeout` (default 10 s) bounds the connection, the agent joining
+and its subscription. A worker that starts cold can need 30 s. If any of those
+does not happen, the agent leaves before the caller audio ends, or the agent
+sends no sound at all, the contract is reported not scorable (exit 1), with
+the reason.
+
+In CI, run LiveKit's dev server and your worker next to the check:
+
+```yaml
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    env:
+      LIVEKIT_URL: ws://127.0.0.1:7880
+      LIVEKIT_API_KEY: devkey
+      LIVEKIT_API_SECRET: secret
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install 'hotato[livekit]' -r requirements.txt
+      - run: docker run -d --network host livekit/livekit-server --dev
+      - run: python agent.py start &
+      - run: hotato contract verify contracts/ --replay --agent livekit:ws://127.0.0.1:7880 --replay-timeout 30
+```
+
+`livekit-server --dev` accepts the key `devkey` with the secret `secret`.
+Your agent's own keys (for the speech and model services it calls) go in the
+job's secrets as usual.
+
+## Pipecat
+
+```bash
+pip install 'hotato[pipecat]'
+hotato contract verify contracts/ --replay --agent pipecat:ws://127.0.0.1:8765
+```
+
+Hotato connects to the bot's WebSocket transport as the client, sends the
+pinned caller channel in real time as Pipecat audio frames, and records the
+audio frames the bot sends back, placed on the caller's timeline by when they
+arrived.
+
+The bot needs a WebSocket transport with Pipecat's protobuf serializer. If it
+already uses `WebsocketServerTransport` or `FastAPIWebsocketTransport` with
+`ProtobufFrameSerializer` (the serializer Pipecat's own web client uses),
+point hotato at it as it is. Otherwise, swap the transport for the test run
+and keep the rest of the pipeline:
+
+```python
+from pipecat.serializers.protobuf import ProtobufFrameSerializer
+from pipecat.transports.websocket.server import (
+    WebsocketServerParams,
+    WebsocketServerTransport,
+)
+
+transport = WebsocketServerTransport(
+    host="127.0.0.1",
+    port=8765,
+    params=WebsocketServerParams(
+        serializer=ProtobufFrameSerializer(),
+        audio_in_enabled=True,
+        audio_out_enabled=True,
+    ),
+)
+```
+
+Why this path: it is Pipecat's own transport and wire format, so the bot runs
+the same pipeline it runs in production (speech-to-text, model,
+text-to-speech, voice activity detection, interruptions, output pacing), and
+the change is at most one transport. Two other paths were considered. A shim
+that runs the pipeline inside hotato's process would need hotato to import
+the bot's code and Pipecat, and would still replace the transport. A
+telephony serializer (Twilio and the like) carries 8 kHz mu-law audio and
+expects a provider's call session. The protobuf serializer carries plain
+16-bit audio at the pipeline's rate.
+
+Options go in the query:
+
+| Option | Meaning |
+|---|---|
+| `rate=HZ` | The sample rate the bot's pipeline expects. Caller audio is resampled to it, and the bot's audio back to the contract's rate. Default: the contract's rate. |
+
+Other query parameters stay on the URL the bot receives.
+
+If the bot cannot be reached, closes the connection before the caller audio
+ends, sends something that is not a Pipecat frame, or sends no sound at all,
+the contract is reported not scorable (exit 1), with the reason.
+
+In CI, start the bot next to the check:
+
+```yaml
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install 'hotato[pipecat]' -r requirements.txt
+      - run: python bot.py &
+      - run: for i in $(seq 30); do nc -z 127.0.0.1 8765 && break; sleep 1; done
+      - run: hotato contract verify contracts/ --replay --agent pipecat:ws://127.0.0.1:8765
+```
+
+## From Python
+
+`hotato.sdk.replay` runs the same replay in-process and returns the scored
+result:
+
+```python
+from hotato.sdk import replay
+
+result = replay("contracts/", "livekit:ws://127.0.0.1:7880", timeout=30)
+print(result.passed)
+for c in result.results:
+    print(c.id, c.passed, c.not_scorable_reason, (c.replay or {}).get("recording"))
+```
+
+Its arguments are the CLI's: `agent` is `--agent`, and `out_dir`, `seed`,
+`pace`, `frame_ms`, `timeout` and `allow_remote` are the `--replay-*` flags.
+
+## Determinism
+
+- The caller side is fixed: the pinned caller channel, in fixed frames, on a
+  fixed timeline.
+- `--replay-pace lockstep` (default) exchanges frames as fast as the agent
+  answers, so wall-clock jitter never reaches the recording.
+  `--replay-pace realtime` sends frame N no earlier than N x frame length
+  after the start, for an agent that runs on a wall clock.
+- The seed defaults to a value derived from the contract id, the same on
+  every run; `--replay-seed N` overrides it. It is recorded in the result.
+- A deterministic agent produces a byte-identical recording on every run.
+- LiveKit and Pipecat targets run in real time: the agent runs on a wall
+  clock, so `--replay-pace` does not apply to them. Their recordings carry
+  the transport's real timing and are not byte-identical from run to run.
+
+Each replayed result carries a `replay` block: target, pace, frame length,
+seed, the new recording's path, the sha256 of the caller and agent channels,
+and whether the agent channel differs from the pinned one.
+
+## In CI
+
+The root Action takes a `replay-agent` input on a contracts run:
+
+```yaml
+      - uses: attenlabs/hotato@<full-commit-sha>
+        with:
+          contracts: contracts
+          replay-agent: "cmd:python agent.py --replay"
+```
+
+The step starts your agent as built from the pull request, replays every
+pinned caller against it, and gates on the result. An installed hotato
+without `--replay` refuses the input (exit 2) rather than silently falling
+back to the frozen re-score.
+
+The Action's default install carries no optional extras. For a `livekit:` or
+`pipecat:` target, use the job steps under [LiveKit Agents](#livekit-agents)
+or [Pipecat](#pipecat), which install the extra.
+
+`hotato prove --contracts DIR --replay-agent TARGET` runs the contracts lane
+the same way; its claim scope is then `test_suite` (a test executed against
+the agent), not `captured_evidence`.
+
+This is how a setting change from `hotato check --platform` is proven: pin
+the incident, change the setting [FIX.md](FIX.md) names, and run
+`prove --replay-agent` against the changed agent. It stays red until the
+change works.
+
+## Variants: does the fix hold beyond one call
+
+One replay shows the fix works on one exact recording. `--variants N` builds
+N simulated callers from the pinned real call and runs the agent against each:
+
+```bash
+hotato prove --contracts contracts/ --replay-agent 'cmd:python agent.py --replay' --variants 8
+```
+
+Each variant changes only the caller's timing, and the label and limits stay
+the pinned ones:
+
+| kind | what changes |
+|---|---|
+| `onset_shift` | the caller starts 100-400 ms earlier or later |
+| `turn_shorter` | the caller's turn is cut short (a shorter "mm-hm") |
+| `turn_longer` | the caller talks on for 0.5-1.5 s more, over the agent |
+| `mid_pause` | a 150-500 ms pause inside the caller's turn |
+| `line_noise` | white or pink noise at 10-25 dB SNR |
+
+The kinds cycle in that order. The same contract and `--variants-seed` give
+the same variants and a byte-identical proof.json. Variant audio is synthetic
+stimulus built from the real caller channel (no new voice engine), never
+evidence about a caller.
+
+Worked example, the bundled demo call pinned and replayed against a fixed agent:
+
+```
+  lane       verdict  counts
+  contracts  pass     contracts=1 passed=1 failed=0 tampered=0 refused=0 assertions_failed=0
+  variants   pass     variants=8 scored=7 held=7 failed=0 not_scorable=1
+variants: held on 7 of 7 scored variants (1 not scorable: v05 line_noise, agent not talking at caller onset)
+```
+
+A variant the scorer cannot judge is `not_scorable`, listed in the headline
+and never counted as a failure. The lane fails (exit 1) only on a scored
+variant that did not hold; each is listed with its reason (for example
+`agent talked over the caller for 2.49 s, limit 1.5 s`). A run where no
+variant could be scored is inconclusive (exit 2). `--variants` needs
+`--contracts` and `--replay-agent`. The lane sits in proof.json as
+`lanes[].lane == "variants"` with `counts` (`variants`, `scored`, `held`,
+`failed`, `not_scorable`), `mode: "replay"`, and a `variants` array of rows
+(`contract`, `id`, `kind`, `params`, `onset_sec`, `caller_sha256`, `held`,
+`scored`, `why`, `measurement`).
+
+## What replay proves, and what it does not
+
+- **It proves** that the agent you pointed `--agent` at, given this
+  incident's caller audio on this timeline, now meets the contract's label
+  and policy, measured on a recording made in this run.
+- **The agent must start in the incident's state.** The bundle holds the
+  clipped window around the moment (a few seconds before the onset, and
+  after). An agent that needs earlier conversation to reach that state
+  (mid-answer when the caller barges in) has to be set up for it, for
+  example by starting its reply on the first frame. The hello and the
+  environment carry the onset to help. On a `livekit:` or `pipecat:` target
+  the recording starts with the first caller frame: anything the agent says
+  before it (a greeting as it joins) is not in the recording.
+- **Replay feeds audio, not a network.** A bridge decides how faithfully it
+  reproduces the carrier, codec and latency of the real call. A
+  `cmd:` agent runs without them. A `livekit:` or `pipecat:` target goes
+  through the stack's own transport, so that transport's latency is in the
+  recording; the telephone carrier is not.
+- **One replay is one data point** for a non-deterministic agent. Run it more
+  than once, or fold it into `hotato prove --before --after` for a rate.
+- **Diarized-mono contracts cannot be replayed**: there is no separate caller
+  channel. They report not scorable under `--replay`.
+- **The stimulus is still media-bound.** If the bundle's audio was replaced
+  after the contract was created, the contract is reported tampered and
+  fails, whatever the agent does.
+
+## Read more
+
+- [`docs/CONTRACTS.md`](CONTRACTS.md#two-lanes-same-command-two-different-proofs): the frozen lane and the fresh lanes
+- [`docs/RECAPTURE.md`](RECAPTURE.md): a fresh recording by hand, for stacks replay does not reach
+- [`docs/CI.md`](CI.md): the root Action

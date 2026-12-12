@@ -23,21 +23,21 @@ reports pass/fail.
 
 ## Two lanes: same command, two different proofs
 
-| | Lane A -- frozen recording | Lane B -- fresh recapture |
-| --- | --- | --- |
-| **Re-scores** | the SAME `audio/event.wav` the contract was created from | a new recording of the SAME stimulus against your CURRENT agent |
-| **A pass proves** | the evidence, policy, and scorer are still intact and still agree with the human label | the CURRENT agent's behavior on that stimulus still matches the label |
-| **Leaves open** | whether the deployed agent's behavior has changed since | nothing extra -- this lane speaks to the live agent |
-| **Runs** | every push, in the shipped `ci/github_action.yml` (`contract verify contracts/`) | only when you recapture by hand or on a schedule -- see [`docs/RECAPTURE.md`](RECAPTURE.md) |
+| | Lane A -- frozen recording | Lane B -- replay | Lane C -- fresh recapture |
+| --- | --- | --- | --- |
+| **Re-scores** | the SAME `audio/event.wav` the contract was created from | a new call: the pinned caller channel replayed against the agent under test, recorded in this run | a new recording of the SAME stimulus against your live agent |
+| **A pass proves** | the evidence, policy, and scorer are still intact and still agree with the human label | the agent under test, given this incident's caller audio, now meets the label | the live agent's behavior on that stimulus still matches the label |
+| **Leaves open** | whether the agent's behavior has changed since | how faithfully the bridge reproduces the real carrier and earlier conversation ([`docs/REPLAY.md`](REPLAY.md)) | nothing extra -- this lane speaks to the live agent |
+| **Runs** | every push: `contract verify contracts/` | every push: `contract verify contracts/ --replay --agent TARGET` | when you recapture by hand or on a schedule -- see [`docs/RECAPTURE.md`](RECAPTURE.md) |
 
 A frozen-recording pass is necessary but not sufficient: the recording
 never changes, so it can only fail if someone edits the bundle's audio
-or policy. Confirming the CURRENT agent still yields correctly takes
-re-running the same stimulus and re-verifying the fresh capture, by
-hand ([`docs/RECAPTURE.md`](RECAPTURE.md)). Run the frozen gate on
-every push to catch evidence/policy drift for free, and recapture
-periodically (or after an agent change) to catch what the frozen
-recording cannot.
+or policy, and a pinned bad call stays red whatever you fix. Replay
+([`docs/REPLAY.md`](REPLAY.md)) is the lane that turns green when the
+agent is fixed: it runs the pinned caller against the agent built from
+the pull request and scores the new call. A recapture
+([`docs/RECAPTURE.md`](RECAPTURE.md)) checks the deployed agent over its
+real phone or WebRTC path.
 
 ## The bundle
 
@@ -52,11 +52,11 @@ refund-cutoff-001.hotato/
     timeline.html                    # the to-scale caller/agent timeline, self-contained
     trust.json                       # the input-health (trust doctor) report
     card.svg                         # a self-contained 1200x630 SVG card (redacted by default)
-  traces/                            # empty until `hotato trace attach` (see docs/TRACE.md)
+  traces/                            # holds traces/voice_trace.jsonl when a voice trace is attached
   source/
     call_metadata.json               # redacted-by-default: stack, category, expect
     stack_config_snapshot.json       # placeholder until populated by hand
-  policy/verify.yaml                 # the SAME subset `hotato verify --policy` reads
+  policy/verify.yaml                 # the SAME subset `hotato prove --policy` reads
   reports/
     initial.html                     # the full scored report at creation time
     after.html                       # placeholder until a fix is re-captured and verified
@@ -74,8 +74,8 @@ Every path above is also recorded, machine-readable, in
 From a candidate a sweep or scan already surfaced:
 
 ```bash
-hotato sweep --demo --format json > hotato-sweep.json
-hotato contract create --from-candidate hotato-sweep.json#1 \
+hotato scan --stereo call.wav --format json --out candidates.json
+hotato pin --promote candidates.json#1 \
     --expect yield --id refund-cutoff-001 --out contracts
 ```
 
@@ -87,7 +87,7 @@ hotato contract create --stereo bad-call.wav --onset 42.18 \
     --max-talk-over 0.6 --max-time-to-yield 1.0
 ```
 
-Both forms wrap the SAME round-trip guarantee `hotato fixture create`
+Both forms wrap the SAME round-trip guarantee `hotato pin`
 gives: the moment is scored immediately, and a not-scorable input (the
 agent silent at the onset, an unreadable file, a bad channel map) is
 refused with a clear reason and exit code 2 -- no bundle is written. A
@@ -107,7 +107,7 @@ recording's basename. Pass `--include-identifiers` to show them (in
 ### The opt-in diarized-mono path
 
 A single-channel recording can still become a contract, through the
-SAME quality-gated diarizer front-end `hotato run --mono --diarize`
+SAME quality-gated diarizer front-end the diarized-mono score
 uses:
 
 ```bash
@@ -148,9 +148,9 @@ Exit codes are the CI contract:
 | `1` | at least one regressed (or is no longer scorable), or an embedded assertion deterministically FAILed (below -- it still counts toward this exit) |
 | `2` | usage error, empty directory, or corrupt `contract.json` |
 
-`--junit` writes one `<testcase>` per contract; the shipped
-`ci/github_action.yml` scaffold runs this on push, on PR, and weekly,
-and publishes the JUnit file as an artifact.
+`--junit` writes one `<testcase>` per contract; the workflow
+`hotato init starter` writes runs this on push, on PR, and weekly, and
+publishes the JUnit file as an artifact.
 
 Every text and HTML render of `verify` also prints, verbatim: *"This
 result re-measures stored evidence. It does not test the current
@@ -164,15 +164,14 @@ for exactly what each kind of evidence lets you claim.
 
 A contract can carry its own `assertions` block (schema
 `hotato.contract.v1`; see `schema/contract.v1.json`) -- the same
-`{version, assertions}` document `hotato assert` reads from
-`assertions.yaml`. When present, `contract verify` evaluates it through
+`{version, assertions}` document as an `assertions.yaml`. When present, `contract verify` evaluates it through
 the SAME `assert.v1` engine and reports it as a per-contract
 `assertions` field, separate from the timing pass/fail in
 `summary`/`passed`. Pass `--transcript FILE` (a plain JSON array of
 `{role, text, start, end}` turns, or hotato's own `{"segments": [...]}`
 shape) to give transcript context to `phrase`/`pii`/`policy`
 assertions; `tool_call` assertions read the bundle's own attached trace
-(`hotato trace attach`) if one exists. Missing context reports
+(`traces/voice_trace.jsonl`) if one exists. Missing context reports
 `INCONCLUSIVE`. A deterministic FAIL contributes to the batch's nonzero
 exit code exactly like a timing regression; the batch result also
 carries a separate `assertions_failed` count. See
@@ -182,8 +181,8 @@ result shape and `hotato.assert_` for the five deterministic kinds.
 ## Inspect
 
 ```bash
-hotato contract inspect contracts/refund-cutoff-001.hotato
-hotato contract inspect contracts/refund-cutoff-001.hotato/contract.json --format json
+hotato pin --inspect contracts/refund-cutoff-001.hotato
+hotato pin --inspect contracts/refund-cutoff-001.hotato/contract.json --format json
 ```
 
 ## Pack / unpack
@@ -191,11 +190,11 @@ hotato contract inspect contracts/refund-cutoff-001.hotato/contract.json --forma
 A bundle directory travels as one file:
 
 ```bash
-hotato contract pack contracts/refund-cutoff-001.hotato
+hotato pin --pack contracts/refund-cutoff-001.hotato
 # -> contracts/refund-cutoff-001.hotato.pack (deterministic; a MANIFEST.sha256.json
 #    of every member travels inside it)
 
-hotato contract unpack contracts/refund-cutoff-001.hotato.pack \
+hotato pin --unpack contracts/refund-cutoff-001.hotato.pack \
     --out contracts/refund-cutoff-001.hotato
 # every member is verified against the packed sha256 manifest; any mismatch
 # (a corrupt or tampered archive) is refused (exit 2) and nothing partial is
@@ -238,7 +237,9 @@ matching the packed manifest.
 
 ## CI
 
-The shipped `ci/github_action.yml` is the minimal wiring:
+The minimal wiring (the workflow `hotato init starter` writes runs it; the
+drop-in [`ci/github_action.yml`](../ci/github_action.yml) runs the same
+check through `hotato prove --contracts`):
 
 ```bash
 uvx hotato contract verify contracts/ --junit contracts-junit.xml \
@@ -262,11 +263,11 @@ coincides with the change, distinct from a controlled experiment. See
   [`docs/RECAPTURE.md`](RECAPTURE.md)
 - The underlying regression-fixture primitive `contract create` wraps:
   [`docs/BAD-CALL-TO-CI.md`](BAD-CALL-TO-CI.md)
-- Battery-scale before/after proof: [`docs/FIX-LOOP.md`](FIX-LOOP.md)
+- Battery-scale before/after proof: [`docs/FIX-LOOP.md`](retired/FIX-LOOP.md)
 - Input-health (trust doctor): [`docs/TRUST.md`](TRUST.md) ·
   [`docs/TRUST-MATRIX.md`](TRUST-MATRIX.md)
 - Diarized-mono scoring: [`docs/DIARIZE.md`](DIARIZE.md)
-- PR cards (one measured moment as an image): [`docs/CARDS.md`](CARDS.md)
+- PR cards (one measured moment as an image): [`docs/CARDS.md`](retired/CARDS.md)
 - Attaching a voice trace (observability bridge): [`docs/TRACE.md`](TRACE.md) ·
   [`docs/OTEL.md`](OTEL.md)
 - Audio-handling rules (what raw audio may contain, redaction limits,

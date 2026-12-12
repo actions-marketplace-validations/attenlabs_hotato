@@ -1,7 +1,7 @@
 """Tests for hotato.sdk: the typed facade over the CLI's JSON contract.
 
 Every test runs offline and deterministically on the bundled package fixtures
-(the same ones tests/test_core.py, test_contract_cli.py, test_counterexample.py,
+(the same ones tests/test_core.py, test_contract_cli.py
 and test_investigate.py use). The round-trip tests assert the dataclass fields
 carry the JSON values under the JSON key names and add no field of their own.
 """
@@ -21,11 +21,8 @@ from hotato import contract as _contract
 from hotato import core as _core
 from hotato import investigate as _investigate
 from hotato import transcribe as _transcribe
-from hotato.counterexample import compile_counterexample as _compile
-from hotato.counterexample import verify_counterexample as _verify
 
 ROOT = Path(__file__).resolve().parent.parent
-CE_FIXTURES = ROOT / "tests" / "fixtures" / "counterexample"
 
 
 def _bundled_audio(scenario_id):
@@ -72,7 +69,7 @@ def test_run_suite_is_faithful_to_the_internal_envelope():
 
 def test_run_single_happy_path():
     result = sdk.run_single(
-        stereo=_bundled_audio("01-hard-interruption"), expect="yield", onset_sec=0.3
+        stereo=_bundled_audio("06-double-talk"), expect="yield", onset_sec=0.3
     )
     assert isinstance(result, sdk.SuiteResult)
     assert result.mode == "single"
@@ -123,7 +120,7 @@ def test_suite_result_fields_match_json_keys():
 def _create_contract(out_dir, cid, *extra):
     rc = cli.main(
         [
-            "contract", "create", "--stereo", _bundled_audio("01-hard-interruption"),
+            "contract", "create", "--stereo", _bundled_audio("06-double-talk"),
             "--id", cid, "--onset", "2.40", "--expect", "yield",
             "--out", str(out_dir), *extra,
         ]
@@ -168,8 +165,10 @@ def test_contract_result_fields_match_json_keys(tmp_path):
     _create_contract(d, "ct-rt-001")
     raw = _contract.verify_contracts(str(d))
     result = sdk.ContractVerifyResult.from_json(raw)
-    _assert_no_invented_fields(result, raw)
-    _assert_no_invented_fields(result.results[0], raw["results"][0])
+    # lane / replay are replay-lane keys, absent from the frozen-lane JSON.
+    _assert_no_invented_fields(result, raw, optional={"lane", "replay"})
+    _assert_no_invented_fields(result.results[0], raw["results"][0], optional={"replay"})
+    assert result.lane is None and result.results[0].replay is None
     assert result == sdk.verify_contracts(d)
     assert result.results[0].authenticity == raw["results"][0]["authenticity"]
 
@@ -181,7 +180,7 @@ def test_contract_result_fields_match_json_keys(tmp_path):
 
 def test_investigate_offline_on_bundled_call(tmp_path):
     call = tmp_path / "call.wav"
-    shutil.copyfile(_bundled_audio("01-hard-interruption"), call)
+    shutil.copyfile(_bundled_audio("06-double-talk"), call)
     state = tmp_path / "state.json"
     result = sdk.investigate(call, state_path=state)
     assert isinstance(result, sdk.InvestigateResult)
@@ -193,75 +192,13 @@ def test_investigate_offline_on_bundled_call(tmp_path):
 
 def test_investigate_result_fields_match_json_keys(tmp_path):
     call = tmp_path / "call.wav"
-    shutil.copyfile(_bundled_audio("01-hard-interruption"), call)
+    shutil.copyfile(_bundled_audio("06-double-talk"), call)
     state = tmp_path / "state.json"
     raw, _code = _investigate.run_investigate(str(call), state_path=str(state))
     result = sdk.InvestigateResult.from_json(raw)
     _assert_no_invented_fields(result, raw)
     assert result.total_candidates == raw["total_candidates"]
     assert result.exit_code == raw["exit_code"]
-
-
-# ---------------------------------------------------------------------------
-# compile_counterexample / verify_counterexample
-# ---------------------------------------------------------------------------
-
-
-def test_compile_and_verify_counterexample(tmp_path):
-    out = tmp_path / "case.hotato-repro"
-    compiled = sdk.compile_counterexample(
-        CE_FIXTURES / "pii.scenario.json",
-        CE_FIXTURES / "pii.test.json",
-        target="pii-email",
-        out=out,
-        workspace=CE_FIXTURES,
-        budget=512,
-    )
-    assert isinstance(compiled, sdk.CounterexampleResult)
-    assert compiled.passed is True
-    assert compiled.exit_code == 0
-    assert compiled.minimality == "one_minimal"
-
-    verified = sdk.verify_counterexample(out)
-    assert isinstance(verified, sdk.CounterexampleVerifyResult)
-    assert verified.ok is True
-    assert verified.passed is True
-    assert verified.status == "verified"
-
-
-def test_counterexample_refusal_is_typed(tmp_path):
-    out = tmp_path / "x.hotato-repro"
-    with pytest.raises(sdk.CounterexampleRefusal) as excinfo:
-        sdk.compile_counterexample(
-            CE_FIXTURES / "pii.scenario.json",
-            CE_FIXTURES / "pii.test.json",
-            target="not-a-real-assertion-id",
-            out=out,
-            workspace=CE_FIXTURES,
-        )
-    # a deterministic refusal carries a stable machine-readable code
-    assert isinstance(excinfo.value, ValueError)
-    assert isinstance(excinfo.value.code, str) and excinfo.value.code
-
-
-def test_counterexample_fields_match_json_keys(tmp_path):
-    out = tmp_path / "case.hotato-repro"
-    raw = _compile(
-        str(CE_FIXTURES / "pii.scenario.json"),
-        str(CE_FIXTURES / "pii.test.json"),
-        target="pii-email",
-        out_dir=str(out),
-        workspace=str(CE_FIXTURES),
-        budget=512,
-    )
-    compiled = sdk.CounterexampleResult.from_json(raw)
-    _assert_no_invented_fields(compiled, raw)
-    assert compiled.counterexample_id == raw["counterexample_id"]
-
-    raw_v = _verify(str(out))
-    verified = sdk.CounterexampleVerifyResult.from_json(raw_v)
-    _assert_no_invented_fields(verified, raw_v, optional={"preserved_deletions"})
-    assert verified.status == raw_v["status"]
 
 
 # ---------------------------------------------------------------------------
@@ -326,15 +263,12 @@ def test_error_types_are_the_shared_ones_inside_handled():
     # No parallel hierarchy: the SDK re-exports the existing types, all of which
     # the CLI/MCP error contract already handles.
     from hotato._engine.vad import BackendUnavailable as _BU
-    from hotato.counterexample import CounterexampleRefusal as _CR
     from hotato.errors import HANDLED
     from hotato.errors import ChannelRangeError as _CRE
 
     assert sdk.BackendUnavailable is _BU
-    assert sdk.CounterexampleRefusal is _CR
     assert sdk.ChannelRangeError is _CRE
     assert sdk.HANDLED is HANDLED
-    assert issubclass(sdk.CounterexampleRefusal, ValueError)
     assert issubclass(sdk.ChannelRangeError, ValueError)
 
 

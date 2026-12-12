@@ -26,9 +26,11 @@ managed platform is the stronger fit.
 
 ## Where hotato is the clear pick
 
-- **Your data stays yours.** Recordings, traces, prompts, and backend state
-  never leave your machine, and a contract or proof stays verifiable if you
-  stop using hotato, if the vendor changes, or if the service is down.
+- **Your data stays yours.** Scoring runs on your machine, so recordings,
+  traces and prompts go only where you send them (the voice platform you pull
+  from, an alert channel you set; [EGRESS.md](EGRESS.md)). A contract or proof
+  stays verifiable if you stop using hotato, if the vendor changes, or if the
+  service is down.
 - **Verdicts you can gate on.** The deterministic lanes score the same input
   the same way on every machine, byte for byte, so an exit code can block a
   merge. A model-judged score that varies run to run cannot.
@@ -40,8 +42,8 @@ A hosted platform is often the faster path if you need mature multi-user
 collaboration, a persistent searchable trace explorer with saved views,
 built-in dataset and prompt management, or vendor-operated execution at high
 concurrency. hotato is deliberately local and CLI-first; those surfaces are
-limited today. The two compose: point a hosted platform's OTel export at
-`hotato trace ingest` and keep the deterministic test and release-evidence
+limited today. The two compose: pass a hosted platform's OTel export to
+`hotato check --otel` and keep the deterministic test and release-evidence
 layer on your own machine.
 
 ## The layer hotato is not
@@ -52,7 +54,7 @@ from the recording and the trace: it measures what happened, pins what must not
 happen again, and proves a candidate against it. Run the runtime layer that
 makes your median call good; run hotato so the failure a caller hit last week
 stays fixed on every push. The frozen moment a runtime layer got wrong is
-exactly what `hotato investigate label` pins and `hotato prove` re-verifies.
+exactly what `hotato pin` pins and `hotato prove` re-verifies.
 
 ## What the scoring claims, precisely
 

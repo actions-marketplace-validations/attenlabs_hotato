@@ -1,6 +1,7 @@
-# Root composite Action: run a committed hotato suite, conversation test, or
-# contract verification in a consumer repository and gate the job on hotato's
-# own exit status.
+# Root composite Action: verify the committed hotato contracts in a consumer
+# repository and gate the job on hotato's own exit status. (The suite and
+# conversation-test modes left with hotato 2.0.0; pin attenlabs/hotato@v1 for
+# them.)
 #
 # Consumer contract (docs/CI.md has the copy-paste workflow):
 #   - permissions: contents: read is sufficient by default; no secret is read
@@ -11,14 +12,18 @@
 #     exactly the revision the consumer pinned; hotato-version accepts an
 #     exact PyPI pin instead, never a range and never latest.
 #   - the default run installs no model, no ASR, no Node tool, and calls no
-#     external judge; the model-judged rubric lane is advisory and reports
-#     as ERROR or INCONCLUSIVE when no local judge is reachable.
+#     external judge.
 #   - the step exit IS hotato's exit code: 0 pass, 1 fail, 2 refuse or usage
-#     error. A rubric verdict changes the exit only when the consumer opted
-#     in with gate-advisory: true (hotato's own --gate-judge flag).
+#     error.
 #   - artifact upload stays a consumer step (actions/upload-artifact pinned
 #     by full commit SHA); this Action never uploads or notifies, and by
 #     default posts no comment.
+#   - a contracts run executes `hotato prove --contracts` (proof.json in the
+#     output folder; `replay-agent` becomes `--replay-agent`), says in its
+#     first line whether the agent was tested or only the frozen clip was
+#     re-scored, and prints one `::error file=<bundle>/contract.json,line=1`
+#     annotation per failing contract so it shows on the pull request. An
+#     exact older hotato pin without prove's outputs runs `contract verify`.
 #   - a contracts run also appends hotato's own tight verify Markdown
 #     (verdict line, pass/fail counts, top failing contracts with measured
 #     timing; `hotato contract verify --step-summary`) to the job summary,
@@ -27,41 +32,30 @@
 #     without the flag runs with its unchanged argv.
 #   - a contracts run also renders a share-safe PR-comment block (verdict, the
 #     one caught moment, the measured number, and an ASCII barge-in timeline;
-#     `hotato contract verify --pr-comment`) into an output leaf. Posting it to
-#     a pull request is OPT-IN (comment-pr: true) and fail-open: the poster
-#     exits 0 on every path, so a comment failure never changes the gate.
+#     `hotato contract verify --pr-comment`) into an output leaf.
+#   - every run also renders the one-comment PR report (`hotato pr comment`:
+#     verdict, a table of the cases that did not pass with their evidence, the
+#     red-to-green comparison against the `baseline` result when given, and
+#     the Failure Record and evidence-card paths) into the `pr-report` leaf.
+#     Posting it to a pull request is OPT-IN (comment-pr: true) and
+#     fail-open: the poster updates ONE comment in place, mirrors the body to
+#     the job summary, falls back to the job summary alone on a fork or a
+#     token without write access, and exits 0 on every path, so a comment
+#     failure never changes the gate.
 #   - every input is passed to python through the environment and used as an
 #     argv token; no input string is ever shell evaluated.
-name: hotato conversation QA
-description: "Gate CI on your voice agent's conversations: run hotato suites, tests, or contracts offline."
+name: hotato voice agent tests
+description: "Re-scores your pinned voice agent calls offline. The pull request stays red while any still fails."
 author: Attention Labs
 branding:
   icon: check-circle
   color: yellow
 
 inputs:
-  suite:
-    description: >-
-      Workspace-relative path to a committed hotato suite file. Exactly one
-      of suite, test, contracts is required.
-    required: false
-    default: ""
-  test:
-    description: >-
-      Workspace-relative path to a committed conversation-test file. Exactly
-      one of suite, test, contracts is required.
-    required: false
-    default: ""
   contracts:
     description: >-
       Workspace-relative directory of hotato contract bundles to verify.
-      Exactly one of suite, test, contracts is required.
-    required: false
-    default: ""
-  agent:
-    description: >-
-      Agent id under test (required for suite and test runs); a safe
-      identifier recorded on the results.
+      Required.
     required: false
     default: ""
   release:
@@ -74,34 +68,10 @@ inputs:
     description: Workspace-relative results directory.
     required: false
     default: ".hotato/results"
-  parallel:
-    description: >-
-      Max worker threads for a suite run (1 to 64); the default is hotato's
-      own CPU-based cap. The worker count never changes the result bytes.
-    required: false
-    default: ""
-  gate-advisory:
-    description: >-
-      Set true on a test run to pass hotato's --gate-judge flag, opting the
-      exit code into the model-judged rubric lane. Default false; the
-      advisory lane then reports without gating.
-    required: false
-    default: "false"
   transcript:
     description: >-
-      Workspace-relative transcript JSON used as evidence for a test run, or
-      as embedded-assertion context for a contracts run.
-    required: false
-    default: ""
-  trace:
-    description: >-
-      Workspace-relative voice-trace JSONL used as evidence for a test run.
-    required: false
-    default: ""
-  state:
-    description: >-
-      Workspace-relative state-adapter sandbox used as evidence for a test
-      run.
+      Workspace-relative transcript JSON used as embedded-assertion context
+      for the contracts run.
     required: false
     default: ""
   hotato-version:
@@ -132,13 +102,44 @@ inputs:
     default: "3.12"
   comment-pr:
     description: >-
-      Opt in to posting the share-safe contract-verify PR-comment block onto
-      one sticky pull-request comment (applies to a contracts run). Default
+      Opt in to posting the PR report (`hotato pr comment`; on an older
+      pinned hotato without it, the contract-verify block) onto ONE sticky
+      pull-request comment, and to mirroring it on the job summary. Default
       false: the Action then reads no token and posts nothing. When true, the
       comment step is fail-open and token-gated -- it updates one comment in
-      place and can never change the gate exit code.
+      place (found by a hidden marker), writes only the job summary on a fork
+      pull request or a token without write access, and can never change the
+      gate exit code.
     required: false
     default: "false"
+  replay-agent:
+    description: >-
+      Replay each contract's pinned caller audio against
+      the agent under test and score the NEW recording instead of the frozen
+      one, so fixing the agent turns the gate green: cmd:<command> starts a
+      local agent process, livekit:ws://host:port joins a LiveKit Agents room,
+      pipecat:ws://host:port reaches a Pipecat bot, ws://host:port/path
+      reaches a hotato.replay.v1 bridge (docs/REPLAY.md). Empty (default)
+      keeps the frozen re-score.
+    required: false
+    default: ""
+  baseline:
+    description: >-
+      Workspace-relative path to the base branch's machine result of the same
+      kind (contract-verify.json) for the PR
+      report's red-to-green comparison. Optional; a path that does not exist
+      yet is reported in the comment, never an error.
+    required: false
+    default: ""
+  badge:
+    description: >-
+      Workspace-relative path to write a README badge to (a shields.io
+      endpoint JSON: "voice tested | hotato 12/12 pass", green or red), e.g.
+      .github/badges/hotato.json. Empty (default) writes nothing. Fail-open
+      and offline; the README Markdown is printed and added to the job
+      summary. Committing the file is the workflow's choice.
+    required: false
+    default: ""
   github-token:
     description: >-
       Token used ONLY by the opt-in PR-comment step (comment-pr: true); the
@@ -153,8 +154,8 @@ outputs:
     value: ${{ steps.gate.outputs.output }}
   suite-result:
     description: >-
-      Workspace-relative path of the machine result JSON (suite-run.json,
-      test-run.json, or contract-verify.json).
+      Workspace-relative path of the machine result JSON
+      (contract-verify.json).
     value: ${{ steps.gate.outputs.suite-result }}
   summary:
     description: Workspace-relative path of the rendered Markdown summary.
@@ -184,6 +185,11 @@ outputs:
       pass, fail, inconclusive, or error, read from the machine result
       (presentation only; the exit code owns the gate).
     value: ${{ steps.gate.outputs.status }}
+  badge:
+    description: >-
+      Workspace-relative path of the badge JSON when the badge input was set
+      and the badge was written, else empty.
+    value: ${{ steps.badge.outputs.badge }}
   hotato-version:
     description: The executed hotato package version.
     value: ${{ steps.gate.outputs.hotato-version }}
@@ -193,43 +199,57 @@ outputs:
       contracts run (else empty). Presentation only; posting it is the opt-in
       comment step.
     value: ${{ steps.gate.outputs.pr-comment }}
+  pr-report:
+    description: >-
+      Workspace-relative path of the rendered PR report (the sticky comment
+      body) when the run produced a usable result, else empty. Presentation
+      only; posting it is the opt-in comment step.
+    value: ${{ steps.gate.outputs.pr-report }}
 
 runs:
   using: composite
   steps:
-    - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: ${{ inputs.python-version }}
     - id: gate
       shell: bash
       env:
-        HOTATO_ACTION_SUITE: ${{ inputs.suite }}
-        HOTATO_ACTION_TEST: ${{ inputs.test }}
         HOTATO_ACTION_CONTRACTS: ${{ inputs.contracts }}
-        HOTATO_ACTION_AGENT: ${{ inputs.agent }}
         HOTATO_ACTION_RELEASE: ${{ inputs.release }}
         HOTATO_ACTION_OUTPUT: ${{ inputs.output }}
-        HOTATO_ACTION_PARALLEL: ${{ inputs.parallel }}
-        HOTATO_ACTION_GATE_ADVISORY: ${{ inputs.gate-advisory }}
         HOTATO_ACTION_TRANSCRIPT: ${{ inputs.transcript }}
-        HOTATO_ACTION_TRACE: ${{ inputs.trace }}
-        HOTATO_ACTION_STATE: ${{ inputs.state }}
         HOTATO_ACTION_VERSION: ${{ inputs.hotato-version }}
         HOTATO_ACTION_RENDER_RECORDS: ${{ inputs.render-records }}
         HOTATO_ACTION_RECORD_LIMIT: ${{ inputs.record-limit }}
+        HOTATO_ACTION_BASELINE: ${{ inputs.baseline }}
+        HOTATO_ACTION_REPLAY_AGENT: ${{ inputs.replay-agent }}
         HOTATO_ACTION_PATH: ${{ github.action_path }}
       run: python "${GITHUB_ACTION_PATH}/ci/action/gate.py"
-    # Opt-in, fail-open PR comment (contracts run). Skipped entirely by default
-    # (comment-pr: false), so the default Action reads no token and posts
-    # nothing. When enabled, this mirrors the rendered block onto one sticky
-    # comment; the poster exits 0 on every path, so it can never change the
-    # gate exit code the step above already established.
-    - id: comment
-      if: ${{ inputs.comment-pr == 'true' && steps.gate.outputs.pr-comment != '' }}
+    # Opt-in, fail-open README badge (badge: <path>). Runs on pass and on
+    # failure (a failing run makes a red badge); never changes the exit code.
+    - id: badge
+      if: ${{ always() && inputs.badge != '' && steps.gate.outputs.suite-result != '' }}
       shell: bash
       env:
-        HOTATO_PR_COMMENT_FILE: ${{ steps.gate.outputs.pr-comment }}
+        HOTATO_BADGE_OUT: ${{ inputs.badge }}
+        HOTATO_BADGE_RESULT: ${{ steps.gate.outputs.suite-result }}
+        HOTATO_BADGE_BRANCH: ${{ github.event.repository.default_branch }}
+        HOTATO_ACTION_PATH: ${{ github.action_path }}
+      run: python "${GITHUB_ACTION_PATH}/ci/action/badge_write.py"
+    # Opt-in, fail-open PR comment. Skipped entirely by default
+    # (comment-pr: false), so the default Action reads no token and posts
+    # nothing. When enabled, this mirrors the rendered PR report (or, on an
+    # older pin, the contract-verify block) onto one sticky comment and onto
+    # the job summary; the poster exits 0 on every path, so it can never
+    # change the gate exit code the step above already established.
+    - id: comment
+      if: ${{ inputs.comment-pr == 'true' && (steps.gate.outputs.pr-report != '' || steps.gate.outputs.pr-comment != '') }}
+      shell: bash
+      env:
+        HOTATO_PR_COMMENT_FILE: ${{ steps.gate.outputs.pr-report || steps.gate.outputs.pr-comment }}
         HOTATO_PR_COMMENT_TOKEN: ${{ inputs.github-token }}
+        HOTATO_PR_COMMENT_SUMMARY: "true"
         GITHUB_REPOSITORY: ${{ github.repository }}
         GITHUB_EVENT_PATH: ${{ github.event_path }}
         GITHUB_API_URL: ${{ github.api_url }}

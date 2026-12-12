@@ -85,7 +85,7 @@ HMAC-SHA256 (`hotato.attest.sign`); an unsigned bundle is always reported
 
 ## 4. The packed bundle manifest
 
-`hotato contract pack` (`hotato.contract.pack_contract`,
+`hotato pin --pack` (`hotato.contract.pack_contract`,
 `src/hotato/contract.py`) writes `MANIFEST.sha256.json` as the first member
 of the `.hotato` archive: a JSON object mapping every member's
 forward-slash relative path to its raw-bytes sha256 (section 3), serialized
@@ -94,23 +94,7 @@ newline. The archive itself is deterministic: members are added in sorted
 order with a fixed timestamp (`date_time=(1980, 1, 1, 0, 0, 0)`), mode
 0644, `create_system=3` (Unix), `ZIP_DEFLATED` at `compresslevel=6`.
 Symlinks are refused before packing (`hotato.contract._iter_bundle_files`).
-`hotato contract unpack` re-verifies every extracted member against the
+`hotato pin --unpack` re-verifies every extracted member against the
 manifest and refuses undeclared, duplicate, traversing, or oversized
 members; the manifest proves internal consistency, and the semantic digest
 of section 2 proves the body was not rewritten around it.
-
-## 5. Bench content addresses
-
-`hotato bench` (`src/hotato/bench.py`) applies the same rules to the frozen
-batteries and their results:
-
-- **Suite content hash** (`hotato.bench.suite_content_hash`): one line per
-  consumed file, `<relative_name>\0<file_sha256_hex>\n`, over the sorted
-  scenario JSONs and their `<id>.example.wav` recordings, hashed with
-  sha256 and prefixed `"sha256:"`. This is the pin that freezes a battery.
-- **Result content hash** (`hotato.bench.result_content_hash`): the
-  canonical JSON of section 1 (`hotato.manifest.canonical_json`) over the
-  result body with the `content_hash` field removed, hashed as UTF-8 and
-  prefixed `"sha256:"`. `hotato bench verify` re-executes the pinned
-  battery and compares the two addresses; the verdict is the hash
-  comparison.

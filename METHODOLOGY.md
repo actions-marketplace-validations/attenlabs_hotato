@@ -36,7 +36,7 @@ The limits come first because they bound everything below.
  reference input is separated caller and agent tracks: one two-channel WAV or
  two aligned mono WAVs, where each channel is one party and overlap is a fact of
  the recording (both tracks active at once, by construction). A single mixed
- mono call is scorable via the opt-in `[diarize]` front-end (`hotato run --mono
+ mono call is scorable via the opt-in `[diarize]` front-end (`--mono
  call.wav --diarize`): a diarizer separates the mix into caller/agent activity,
  which is reconstructed and scored through the same path. It is quality-gated --
  above the confidence bar the verdict is labeled `diarized-mono`; below it, the
@@ -94,6 +94,64 @@ clear, applied by `first_active_sec`) and `agent_onset_lookback_sec` (the
 Neither affects the per-frame active/threshold decision the frame dump records.
 Every threshold the scorer uses is a named, overridable parameter -- there are
 no hidden constants in the scoring path.
+
+### `hotato scan` defaults (`ScanConfig`, separate from the scorer)
+
+`hotato scan` and `hotato check` decide which candidate moments to list with
+`ScanConfig` (`src/hotato/scan.py`). It sits above the scorer: `hotato check`,
+`run`, `--expect` and the goldens read `ScoreConfig` / `VADParams` only, so the
+scorer defaults above (`turn_end_silence_sec` 0.20 s, no `speech_range_db`) do
+not change with the scan listing. `ScanConfig.legacy()` is the listing before
+these rules (every onset, every gap, every tail).
+
+| Parameter | Default | Meaning | Source |
+|---------------------------|---------|---------|--------|
+| `turn_end_silence_sec` | 0.70 s | caller must stay quiet this long for the turn to count as ended in the scan walk | inside LiveKit 0.5 s, Pipecat 0.8 s, Vapi 0.4-0.8 s; value tuned on the dev set |
+| `speech_range_db` | 30 dB | a frame further than this below the channel's own speech peak (99.5th percentile) is not speech; `None` turns it off | tuned on the dev set |
+| `min_overlap_sec` | 0.25 s | a talk-over or agent start with less overlap is not listed | bracketed by Vapi 0.2 s and LiveKit 0.5 s; value tuned on the dev set |
+| `backchannel_max_sec` | 1.0 s | a caller burst this short that the agent talks through is a backchannel, not listed; a caller sound this short inside a wait ("hello?", a cough, a click) does not end the wait | Ward and Tsukahara 2000; Gravano and Hirschberg 2011 |
+| `overyield_max_sec` | 0.5 s | the agent stopping for a burst this short is listed as an over-yield | tuned on the dev set |
+| `yield_ok_sec` | 0.75 s | the agent stopping within this long of a longer burst is a barge-in working, not listed | tuned on the dev set |
+| `slow_yield_max_sec` | 1.5 s | the agent stopping later than `yield_ok_sec` and within this is a slow yield, listed whatever the burst length | tuned on the dev set |
+| `slow_yield_min_quiet_sec` | 0.5 s | the agent must stay quiet this long for that stop to count | tuned on the dev set |
+| `burst_bridge_sec` | 0.25 s | caller fragments closer than this are one burst; a pause this short in either voice (a breath, a comma) neither ends a talk-over nor starts a new one, and a talk-over is measured across it | tuned on the dev set; Brady 1968 fills pauses under 200 ms, NIST speaker-segmentation scoring merges same-speaker segments under 0.3 s |
+| `min_burst_sec` | 0.05 s | a caller burst shorter than this is a click | the engine's `onset_min_run_sec` |
+| `merge_sec` | 1.0 s | overlap-kind candidates this close are one event | tuned on the dev set |
+| `unbounded_tail_min_sec` | 15 s | silence that runs to the end of the recording and is shorter than this is not listed as an agent that stopped | tuned on the dev set; Vapi's silence timeout default is 30 s, which does not give 15 |
+
+A response gap ends when the caller speaks again for longer than
+`backchannel_max_sec`, not only when the agent replies. Gap, yield and stop
+times are read from the last frame of energy, without the detector's tail pad
+(about 0.15 s), so a reported gap or time-to-yield is not inflated by it.
+
+Moments the walk finds but does not list (a cut-in the agent yielded to
+promptly, a backchannel it talked through) are returned in the scan result
+under `unlisted`, each marked `"listed": false` and not counted in
+`total_candidates`: the evidence a did-it-yield or did-it-hold check reads.
+
+"Tuned on the dev set" means chosen on the development data: the 24 calls in
+`bench/precision` (12 real Vapi calls, 12 generated calls), which
+`bench/precision_eval.py` scores, and the development half of the labelled
+TurnFault-2ch synthetic sets that `bench/precision_heldout.py` scores (even call
+numbers, `--part validation`). Every figure quoted is read on the held-out half
+(odd call numbers, `--part test`), which no value was chosen on. One exception
+is stated in `docs/VALIDATION.md`: between two versions of the rule that keeps
+a caller's resumed sentence one talk-over, the one kept was picked after both
+halves were read. Both sets are reported side by side in the changelog and in
+`docs/VALIDATION.md`. Results on those sets are measured on speech from one family of
+voices and one generator, so read them as a check against over-fitting the 24
+calls, not as a field accuracy.
+
+What `scan` does not list on purpose: a brief caller burst the agent talks
+through. It is acoustically the same as a backchannel, and also as a quiet
+interruption (`corpus/vapi-defaults` script 10, "half-volume interrupt", is
+one). Two cues were measured and neither was adopted: a re-attempt (the caller
+starts again within a few seconds with no agent pause between) recovers that
+call but multiplies false alarms on clean calls, because backchannels also come
+in runs; and the optional transcript layer (`--transcribe`) is documented never
+to change a timing result and needs `faster-whisper`, so it is not used. Where
+a missed quiet interruption matters, score the moment with `hotato check`
+or `--expect yield`, which does not use the scan listing.
 
 ### Step 1, per-frame RMS
 
@@ -222,10 +280,10 @@ recording.
  `echo_suspected` is `coherence >= DEFAULT_COHERENCE_THRESHOLD` (0.7) with at
  least `_MIN_OVERLAP_FRAMES` (8) of overlap. Independent speech (real
  turn-taking, backchannels) does not correlate with the agent's own envelope
- at any lag, so it scores low. `--echo-gate` (opt-in, `hotato run`) holds an
+ at any lag, so it scores low. `--echo-gate` (opt-in) holds an
  echo-suspected yield out of the verdict (`scorable: false`) instead of
  counting it as a clean pass; without the flag the primary verdict is
- unchanged and `signals.echo` is still reported. `hotato diagnose` and the
+ unchanged and `signals.echo` is still reported. `hotato check --diagnose` and the
  single-run text output print a WARNING for every echo-suspected yield.
 - **`signals.resume`** (`resume.py`), present only on events where the agent
  yielded. From the agent's own VAD track, look for a fresh onset within
@@ -244,7 +302,7 @@ recording.
  `caller_proximity_sec` on either side, so nothing on the caller channel
  explains the drop. It is a candidate for self-truncation, endpointing
  mis-fire, or an upstream (LLM/TTS) cutoff, not a verdict; label it with
- `hotato fixture create --expect hold` (or `yield`, if that silence was in
+ `hotato pin --expect hold` (or `yield`, if that silence was in
  fact correct) to turn it into a scored fixture.
 
 ## Why it is reproducible
@@ -318,7 +376,7 @@ shape already used for talk-over and time-to-yield. `--max-response-gap`
 turns the pooled p95 into a latency SLA gate: the run exits 1 exactly when the
 pooled p95 exceeds the bound, the same pass/fail contract as
 `--max-talk-over` and `--max-time-to-yield`, just pooled instead of
-per-event. A plain `hotato export` (no `--max-response-gap`) still writes a
+per-event. A plain export (no `--max-response-gap`) still writes a
 byte-identical `envelope.json` to a run with none of this stage's work
 applied; the p95 and gate live only in the printed summary and the returned
 manifest.
@@ -332,7 +390,7 @@ turn-taking timing math over a learned speech track and compare, a direct answer
 to "this is just energy VAD, rebuildable in a weekend."
 
 - **How to use it.** Install the extra and pass the flag on your *own* recording:
- `pip install 'hotato[neural]'` then `hotato run --stereo call.wav --backend neural`.
+ `pip install 'hotato[neural]'` then `hotato check call.wav --backend neural`.
  The default is `--backend energy`. The `--suite` self-test **always** scores
  with energy (it is the reference), so `--backend neural` is ignored there.
 - **What it is.** Silero VAD (MIT), run locally/offline. The engine itself keeps
@@ -373,7 +431,9 @@ to "this is just energy VAD, rebuildable in a weekend."
    probability (identical through the ONNX and torch paths), so at Silero's
    default threshold the neural track is empty there and the timing math
    reports no yield on any of the 48. This measures the fixtures, not any
-   agent. Point the neural cross-check at real recordings.
+   agent. Point the neural cross-check at real recordings. (Measured on the
+   earlier shaped-noise renders; the bundled and example clips are now
+   text-to-speech, see `examples/speech/README.md`.)
  - **On a real-speech recording** (a dual-channel barge-in fixture assembled
    from a recorded human utterance) both backends returned the same yield
    verdict; the measured yield timing differed (energy 0.65 s including its
@@ -389,11 +449,13 @@ to "this is just energy VAD, rebuildable in a weekend."
 
 ## How validity is measured, not claimed
 
-The bundled fixtures are synthetic: band-limited, syllable-modulated noise
-rendered from exact segment boundaries declared in each scenario's
-`reference_render` block (`caller_segments_sec`, `agent_segments_sec`, and an
-optional `continuous` flag that renders one unbroken run per segment so the
-active track equals the rendered boundaries to within one hop). Because the true
+The bundled fixtures are synthetic: two text-to-speech voices (a caller and an
+agent, Kokoro-82M; see `examples/speech/README.md`) placed on the exact segment
+boundaries declared in each scenario's `reference_render` block
+(`caller_segments_sec`, `agent_segments_sec`, and an optional `continuous` flag
+whose lines keep no inner pause, so the active track equals the rendered
+boundaries to within one hop). The generated suites and classes under `corpus/`
+are band-limited, syllable-modulated noise rendered from the same kind of block. Because the true
 boundaries are known exactly, the scorer's **own measurement error** is
 computable, and that is what to report, rather than an accuracy score:
 
@@ -418,7 +480,7 @@ end-to-end and catches regressions (a threshold change that moves a number shows
 up immediately against the frozen golden output). It is **not** production audio
 , no real accents, codecs, packet loss, or room acoustics. For validity on your
 system, bring **10-15 of your own labelled calls** (two-channel where you can
-get it) and run them through the same `run` / `--dump-frames` path; see
+get it) and run them through the same `hotato check --onset ... --dump-frames` path; see
 `CONTRIBUTING.md` and `docs/CORPUS-GOVERNANCE.md`.
 
 ## Say-do verification methodology
@@ -430,7 +492,7 @@ artifacts, never audio energy.
 
 - **Authority 1 is the trace.** `tool_call`, `tool_result`, `tool_error`, and
  `http_result` assertions read only the ingested `hotato.voice_trace.v1`
- spans (`hotato trace ingest`, `docs/TRACE.md`). A span is the evidence a
+ spans. A span is the evidence a
  tool ran or an HTTP exchange happened; an agent's own words claiming it
  happened can never satisfy these kinds. `outcome` combines span
  sub-predicates with transcript phrases into the say-do check itself: the
@@ -471,7 +533,7 @@ reference-agent suite above. Reliability aggregates repeated runs as
 
 ## How to verify a score on your own recordings
 
-1. Run `--dump-frames out.json` on the recording. Read the per-channel
+1. Run `hotato check call.wav --onset SECONDS --expect yield --dump-frames out.json`. Read the per-channel
  `*_threshold_db` and `*_noise_floor_db` from the header, and confirm
  `threshold = noise_floor + 15 dB` (or the dynamic-margin cap, or the -60 dBFS
  gate) matches your levels.

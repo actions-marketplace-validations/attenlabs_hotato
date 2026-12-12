@@ -72,7 +72,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, cast
 
 from ._engine.audio import frame_rms
 from ._engine.score import ScoreConfig
@@ -657,8 +657,8 @@ def _yield_boundary_confidence(result: DiarizationResult, speaker_map: dict,
     can never be ``high``. ``robust`` is the high-tier gate; ``score`` in [0, 1]
     folds into ``separation_confidence`` (1.0 for a boundary-robust verdict,
     graded down by the yield's gap margin, capped low when fragile)."""
-    caller = result.speaker_active.get(speaker_map.get("caller"), [])
-    agent = result.speaker_active.get(speaker_map.get("agent"), [])
+    caller = result.speaker_active.get(cast(str, speaker_map.get("caller")), [])
+    agent = result.speaker_active.get(cast(str, speaker_map.get("agent")), [])
     hop = result.hop_sec or 0.01
     P = max(1, int(round(YIELD_BOUNDARY_PERTURB_SEC / hop)))
 
@@ -786,14 +786,14 @@ def separation_confidence(
     labels = result.labels
     caller_label = speaker_map.get("caller")
     agent_label = speaker_map.get("agent")
-    caller_sec = result.label_duration.get(caller_label, 0.0)
-    agent_sec = result.label_duration.get(agent_label, 0.0)
+    caller_sec = result.label_duration.get(cast(str, caller_label), 0.0)
+    agent_sec = result.label_duration.get(cast(str, agent_label), 0.0)
     mean_post = _mean_posterior(result)
     margin = result.embedding_margin
     overlap_ratio = _overlap_ratio(result)
     churn = _segment_churn_per_sec(result)
 
-    signals = {
+    signals: Dict[str, Any] = {
         "speaker_count": result.num_speakers,
         "speaker_count_ok": result.num_speakers == 2,
         "caller_activity_sec": round(caller_sec, 3),
@@ -1349,6 +1349,12 @@ def build_pyannote_backend() -> BackendFn:
     model_id = os.environ.get(
         "HOTATO_DIARIZE_MODEL", "pyannote/speaker-diarization-community-1"
     )
+    from .setup_doctor import require_weights
+
+    try:
+        require_weights(model_id, "download it once with huggingface_hub")
+    except ValueError as exc:
+        raise BackendUnavailable(str(exc)) from exc
     try:
         try:
             pipeline = Pipeline.from_pretrained(model_id, token=token)
@@ -1513,6 +1519,12 @@ def build_sortformer_backend() -> BackendFn:
     ckpt = os.environ.get(
         "HOTATO_SORTFORMER_MODEL", "nvidia/diar_streaming_sortformer_4spk-v2"
     )
+    from .setup_doctor import require_weights
+
+    try:
+        require_weights(ckpt, "download it once with huggingface_hub")
+    except ValueError as exc:
+        raise BackendUnavailable(str(exc)) from exc
     try:
         model = SortformerEncLabelModel.from_pretrained(ckpt)
         model.eval()

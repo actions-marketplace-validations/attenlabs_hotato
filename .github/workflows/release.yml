@@ -1,39 +1,18 @@
 # hotato release workflow.
 #
 # Two jobs:
-#   1. sanity ..................... build sdist + wheel from a clean checkout,
-#      confirm server.json's version matches pyproject.toml, install the built
-#      wheel into a fresh venv, and smoke-test it (`hotato run --suite barge-in`).
-#      Runs on every version tag push and on manual dispatch. PURELY A CHECK:
-#      it does not publish anything anywhere.
-#   2. publish-mcp-registry ....... OPERATOR-GATED, see the block below. Wires
-#      `mcp-publisher publish` against the root server.json so hotato becomes
-#      discoverable in the official MCP registry
-#      (https://registry.modelcontextprotocol.io). This job does NOT touch
-#      PyPI: PyPI publish stays the manual step in docs/RELEASE-CHECKLIST.md.
-#
-# ============================================================================
-# OPERATOR GATE -- READ BEFORE TOUCHING THIS FILE
-# ============================================================================
-# The FIRST publish of "io.github.attenlabs/hotato" to the MCP registry is a
-# one-way, human-owned action: once the name is claimed there, it is public
-# and effectively permanent. `publish-mcp-registry` below is therefore gated
-# TWICE, on purpose:
-#
-#   (a) it only runs on `workflow_dispatch`, never on a tag push, AND
-#   (b) the dispatch must set confirm_registry_publish=true; the job's `if:`
-#       checks that input, so a tag push or a default dispatch never fires it.
-#
-# To publish a new version to the registry:
-#   1. An operator reviews server.json (name, description, package block,
-#      version) against the release being cut.
-#   2. The workflow is dispatched manually with confirm_registry_publish set
-#      to true, and the run is watched to completion.
-#
-# History: the first publish (one-way name claim) happened under a hardcoded
-# `if: false` lifted for that run; since 2026-07-16 the gate is the dispatch
-# input itself. Do not remove this comment block when editing the gate.
-# ============================================================================
+#   1. sanity ..................... build hotato's and hotato-mcp's sdist + wheel
+#      from a clean checkout, leak-scan them, install both wheels into a fresh
+#      venv, and smoke-test them (`hotato check --demo`, one MCP handshake
+#      through `hotato-mcp`). Runs on every version tag push and on manual
+#      dispatch. PURELY A CHECK: it does not publish anything anywhere.
+#   2. github-release ............. on a version tag push only: creates the GitHub
+#      Release for the tag, its notes the release template around that version's
+#      CHANGELOG.md section (scripts/release_notes.py --release: tagline, demo
+#      line, upgrade lines, highlights, changelog), and attaches the wheels and
+#      sdists `sanity` built plus its SBOMs zipped into one file. Re-running it on an existing Release only
+#      re-uploads the files. PyPI publishing (both packages) is the dispatch of
+#      publish-pypi-oidc.yml; the MCP registry follows it (mcp-registry.yml).
 
 name: release
 
@@ -41,16 +20,8 @@ on:
   push:
     tags: ["v*.*.*"]
   workflow_dispatch:
-    inputs:
-      confirm_registry_publish:
-        description: >-
-          Publish server.json to the MCP registry. Has no effect until an
-          operator lifts the hardcoded `if: false` gate on the
-          publish-mcp-registry job (see the header comment in release.yml).
-        type: boolean
-        default: false
 
-# Least privilege default; the registry job elevates id-token on itself.
+# Least privilege default.
 permissions:
   contents: read
 
@@ -60,33 +31,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-
-      - name: server.json version matches pyproject.toml
-        run: |
-          python - <<'PY'
-          import json
-          import re
-
-          pyproject = open("pyproject.toml").read()
-          m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject)
-          if not m:
-              raise SystemExit("could not find version in pyproject.toml")
-          pv = m.group(1)
-
-          server = json.load(open("server.json"))
-          if server["name"] != "io.github.attenlabs/hotato":
-              raise SystemExit(f"server.json name {server['name']!r} != io.github.attenlabs/hotato")
-          if server["version"] != pv:
-              raise SystemExit(f"server.json version {server['version']!r} != pyproject.toml {pv!r}")
-          for pkg in server.get("packages", []):
-              if pkg.get("version") != pv:
-                  raise SystemExit(f"package version {pkg.get('version')!r} != pyproject.toml {pv!r}")
-
-          print(f"server.json version {pv} matches pyproject.toml (name: {server['name']})")
-          PY
 
       # Canonical build through the repository-owned composite action: one
       # pinned toolchain (pip/build/setuptools/wheel/twine), a commit-derived
@@ -98,12 +45,27 @@ jobs:
         with:
           output-directory: dist
 
-      - name: Install the built wheel into a fresh venv and smoke test
+      # hotato-mcp (packages/hotato-mcp), the launcher `uvx hotato-mcp` runs, built
+      # with the same pinned toolchain and SOURCE_DATE_EPOCH the action exported.
+      - name: Build hotato-mcp's sdist and wheel
+        run: |
+          python -m build --no-isolation --outdir dist-mcp packages/hotato-mcp
+          python -m twine check --strict dist-mcp/*
+
+      - name: Refuse a distribution that leaks internal files (fail closed)
+        run: |
+          python scripts/check_dist_no_leak.py dist/*.tar.gz dist/*.whl
+          python scripts/check_dist_no_leak.py --root packages/hotato-mcp dist-mcp/*
+          mv dist-mcp/* dist/
+
+      - name: Install the built wheels into a fresh venv and smoke test
         run: |
           python -m venv /tmp/release-venv
           /tmp/release-venv/bin/pip install dist/*.whl
-          /tmp/release-venv/bin/hotato run --suite barge-in --format json > /dev/null
+          (cd /tmp && /tmp/release-venv/bin/hotato check --demo > /dev/null)
           /tmp/release-venv/bin/hotato --version
+          echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}' \
+            | /tmp/release-venv/bin/hotato-mcp | grep -q '"serverInfo"'
 
       # CycloneDX SBOM(s), generated offline straight from pyproject.toml (no
       # network, no pip) by scripts/gen_sbom.py: one whole-surface document plus
@@ -122,7 +84,7 @@ jobs:
       # Publish the built artifacts + SBOMs so an operator can attach them to the
       # GitHub release (see docs/RELEASE-CHECKLIST.md). Upload-only: this does
       # not publish to PyPI or anywhere else.
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hotato-release-dist
           path: |
@@ -131,29 +93,47 @@ jobs:
             dist/*.cdx.json
           if-no-files-found: error
 
-  # OPERATOR-GATED. Read the block at the top of this file before touching
-  # the `if:` line. Left in place, intentionally inert, so the registry
-  # publish wiring exists and is reviewable ahead of the first real publish.
-  publish-mcp-registry:
+  # The GitHub Release for the tag: the release template around CHANGELOG.md,
+  # the sanity job's wheels and sdists attached, its SBOMs as one zip. Tag pushes only; idempotent on re-run.
+  github-release:
     needs: sanity
-    # Dispatch-gated (2026-07-16): runs ONLY on a manual workflow_dispatch with
-    # confirm_registry_publish=true, never on a tag push. Re-publishes
-    # server.json so the registry tracks the released version.
-    if: ${{ inputs.confirm_registry_publish == true }}
+    if: ${{ github.repository == 'attenlabs/hotato' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     permissions:
-      id-token: write # required for GitHub OIDC auth to the MCP registry
-      contents: read
+      contents: write # create the Release and upload its files
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install mcp-publisher
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hotato-release-dist
+          path: dist
+
+      - name: Release notes from CHANGELOG.md
+        run: python3 scripts/release_notes.py "$GITHUB_REF_NAME" --release > release-notes.md
+
+      # One SBOM zip instead of one file per dependency profile, so the wheels
+      # are what the Release's asset list shows first.
+      - name: Zip the SBOMs
         run: |
-          curl -L "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz" \
-            | tar xz mcp-publisher
+          sbom_zip="hotato-${GITHUB_REF_NAME#v}-sbom.zip"
+          (cd dist && python3 -m zipfile -c "$sbom_zip" *.cdx.json)
+          python3 -m zipfile -t "dist/$sbom_zip"
+          echo "SBOM_ZIP=dist/$sbom_zip" >> "$GITHUB_ENV"
 
-      - name: Authenticate to the MCP registry (GitHub OIDC)
-        run: ./mcp-publisher login github-oidc
-
-      - name: Publish server.json to the MCP registry
-        run: ./mcp-publisher publish
+      - name: Create or update the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "release $GITHUB_REF_NAME exists; re-uploading its files"
+          else
+            # Only the highest version tag becomes "Latest" (a backport does not).
+            git fetch --tags --quiet origin
+            newest=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | sort -V | tail -1)
+            latest=--latest=false
+            [ "$GITHUB_REF_NAME" = "$newest" ] && latest=--latest
+            gh release create "$GITHUB_REF_NAME" --verify-tag "$latest" \
+              --title "hotato ${GITHUB_REF_NAME#v}" --notes-file release-notes.md
+          fi
+          gh release upload "$GITHUB_REF_NAME" dist/*.whl dist/*.tar.gz "$SBOM_ZIP" --clobber

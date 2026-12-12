@@ -11,6 +11,13 @@ gauntlet`` (the bundled stress suite, via
 same module functions those commands dispatch to; it never recomputes or
 re-implements a verdict.
 
+The optional ``variants`` lane (``--variants N``, with ``--contracts`` and
+``--replay-agent``) replays N caller-timing variants built from each pinned
+call (:mod:`hotato.variants`). Its counts are ``variants``, ``scored``,
+``held``, ``failed`` and ``not_scorable``; it fails only on a scored variant
+that did not hold, and a variant the scorer could not judge is not a failure
+(docs/REPLAY.md).
+
 The verdict is FAIL-CLOSED:
 
 * ``pass`` -- EVERY activated lane passed. This is the only exit-0 outcome.
@@ -35,9 +42,11 @@ import hashlib
 import json
 import os
 import re
+import shlex
 from typing import Any, Dict, List, Optional
 
 from . import __version__
+from .demo_agent import demo_replay_target
 from .errors import open_regular
 
 __all__ = [
@@ -54,7 +63,7 @@ __all__ = [
 SCHEMA_VERSION = "hotato.proof.v1"
 
 # The fixed lane order (activated lanes appear in this order in ``lanes``).
-LANES = ("contracts", "suite", "verify", "gauntlet")
+LANES = ("contracts", "variants", "suite", "verify", "gauntlet")
 
 VERDICT_PASS = "pass"
 VERDICT_FAIL = "fail"
@@ -87,6 +96,7 @@ CLAIM_SCOPES = (
 # grounds the candidate identity (see :func:`_lane_claim_scope`).
 _LANE_BASE_SCOPE = {
     "contracts": SCOPE_CAPTURED_EVIDENCE,
+    "variants": SCOPE_TEST_SUITE,
     "suite": SCOPE_TEST_SUITE,
     "verify": SCOPE_TEST_SUITE,
     "gauntlet": SCOPE_TEST_SUITE,
@@ -137,7 +147,7 @@ _SCOPE_PASS_SUBLINE = {
 
 
 def _lane_claim_scope(lane_name: str, *, candidate_bound: bool,
-                      deployment_bound: bool) -> str:
+                      deployment_bound: bool, replayed: bool = False) -> str:
     """The scope a single activated lane supports, given whether the caller
     grounded a candidate revision (config hash + provider) and, on top of
     that, a deployment id. Only the before/after lane can be elevated; every
@@ -145,6 +155,10 @@ def _lane_claim_scope(lane_name: str, *, candidate_bound: bool,
     if lane_name == "verify" and candidate_bound:
         return SCOPE_DEPLOYED_REVISION if deployment_bound \
             else SCOPE_CANDIDATE_REVISION
+    if lane_name == "contracts" and replayed:
+        # The replay lane ran the pinned caller against the agent under test:
+        # an executed test, not a re-measure of stored evidence.
+        return SCOPE_TEST_SUITE
     return _LANE_BASE_SCOPE[lane_name]
 
 
@@ -158,7 +172,8 @@ def _derive_claim_scope(lanes: List[Dict[str, Any]], *,
     reaches a candidate or deployed revision only with the identity bound."""
     scopes = [
         _lane_claim_scope(entry["lane"], candidate_bound=candidate_bound,
-                          deployment_bound=deployment_bound)
+                          deployment_bound=deployment_bound,
+                          replayed=entry.get("mode") == "replay")
         for entry in lanes
     ]
     return max(scopes, key=CLAIM_SCOPES.index)
@@ -273,12 +288,13 @@ def _lane(lane: str, verdict: str, counts: Dict[str, Any],
     return entry
 
 
-def _lane_contracts(path: str) -> Dict[str, Any]:
+def _lane_contracts(path: str, replay: Optional[Dict[str, Any]] = None,
+                    sink: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     from . import contract as _contract
 
     evidence = [_input_evidence(path)]
     try:
-        res = _contract.verify_contracts(path)
+        res = _contract.verify_contracts(path, replay=replay)
     except ValueError:
         # verify_contracts raises for a missing/corrupt contract or a
         # directory with no contracts. The message can carry the caller's
@@ -286,7 +302,12 @@ def _lane_contracts(path: str) -> Dict[str, Any]:
         return _lane("contracts", VERDICT_REFUSED, {}, evidence,
                      refusal="contract verify refused the input: no usable "
                              "contracts (missing, corrupt, or an empty "
-                             "directory)")
+                             "directory). Pin one first: hotato check "
+                             "RECORDING, then hotato pin apx-<id>")
+    if sink is not None:
+        # The full contract-verify result, for callers (the CI Action) that
+        # also want the per-contract rows. Never part of the proof itself.
+        sink["contracts"] = res
     counts = {
         "contracts": res["count"],
         "passed": res["summary"]["passed"],
@@ -296,7 +317,41 @@ def _lane_contracts(path: str) -> Dict[str, Any]:
         "assertions_failed": res["assertions_failed"],
     }
     verdict = VERDICT_PASS if res["exit_code"] == 0 else VERDICT_FAIL
-    return _lane("contracts", verdict, counts, evidence)
+    entry = _lane("contracts", verdict, counts, evidence)
+    # "frozen": the stored clip was re-scored, the agent was not tested.
+    entry["mode"] = "replay" if replay is not None else "frozen"
+    return entry
+
+
+def _lane_variants(path: str, replay: Dict[str, Any], n: int,
+                   seed: Optional[int]) -> Dict[str, Any]:
+    from . import variants as _variants
+
+    evidence = [_input_evidence(path)]
+    try:
+        res = _variants.run_variants(path, replay, n, seed=seed)
+    except ValueError:
+        return _lane("variants", VERDICT_REFUSED, {}, evidence,
+                     refusal="the variants lane refused the input: no usable "
+                             "two-channel contract to build callers from")
+    if not res["variants"]:
+        return _lane("variants", VERDICT_REFUSED, {}, evidence,
+                     refusal="no two-channel contract to build variants from")
+    s = _variants.summarize(res)
+    if s["failed"]:
+        verdict = VERDICT_FAIL
+    elif s["scored"] == 0:
+        verdict = VERDICT_INCONCLUSIVE  # nothing could be scored: not a pass
+    else:
+        verdict = VERDICT_PASS
+    entry = _lane("variants", verdict,
+                  {"variants": s["total"], "scored": s["scored"],
+                   "held": s["held"], "failed": len(s["failed"]),
+                   "not_scorable": len(s["not_scorable"])}, evidence)
+    entry["mode"] = "replay"
+    entry["variants"] = res["variants"]
+    entry["skipped"] = res["skipped"]
+    return entry
 
 
 def _lane_suite(suite_path: str, agent: str) -> Dict[str, Any]:
@@ -412,6 +467,10 @@ def run_prove(
     candidate_config_hash: Optional[str] = None,
     provider: Optional[str] = None,
     deployment_id: Optional[str] = None,
+    replay: Optional[Dict[str, Any]] = None,
+    variants: Optional[int] = None,
+    variants_seed: Optional[int] = None,
+    sink: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run every activated evidence lane through its existing module function
     and compose the results into one ``hotato.proof.v1`` dict (including
@@ -427,12 +486,19 @@ def run_prove(
         raise ValueError("the before/after lane needs BOTH --before and "
                          "--after (each a run envelope JSON or a directory "
                          "of them)")
+    if replay is not None and contracts is None:
+        raise ValueError("--replay-agent only accompanies --contracts DIR")
+    if variants is not None and (contracts is None or replay is None):
+        raise ValueError("--variants N needs --contracts DIR and --replay-agent "
+                         "TARGET: variants are new callers built from the "
+                         "pinned call, run against the agent")
     if contracts is None and suite is None and before is None and not gauntlet:
         raise ValueError(
             "no evidence lane activated. hotato prove composes lanes you "
             "already have: --contracts DIR, --suite SUITE.json --agent NAME, "
             "--before RUN --after RUN, and/or --gauntlet. A proof of nothing "
-            "is refused, not an empty pass."
+            "is refused, not an empty pass. Run: hotato prove --contracts "
+            "contracts"
         )
     proof_name = name if name is not None else "proof"
     if not _SAFE_NAME_RE.match(proof_name):
@@ -444,7 +510,9 @@ def run_prove(
 
     lanes: List[Dict[str, Any]] = []
     if contracts is not None:
-        lanes.append(_lane_contracts(contracts))
+        lanes.append(_lane_contracts(contracts, replay, sink))
+    if variants is not None:
+        lanes.append(_lane_variants(contracts, replay, variants, variants_seed))
     if suite is not None:
         lanes.append(_lane_suite(suite, agent))
     if before is not None:
@@ -536,35 +604,53 @@ def _scope_subline(proof: Dict[str, Any]) -> str:
 # verify`. The contracts lane re-scores each bundle's own stored recording, so
 # a reader has to be told what a green (or red) contracts lane speaks to.
 STORED_EVIDENCE_NOTE = (
-    "The contracts lane re-measures stored evidence. It does not test the "
-    "current agent: a fresh recording of the same moment, scored against the "
+    "FROZEN CLIP: the contracts lane re-scored the stored clip. It did not "
+    "test the current agent: a fresh recording of the same moment, scored against the "
     "same policy, is what clears a pinned bug (docs/RECAPTURE.md)."
 )
 
 
+REPLAY_NOTE = (
+    "The contracts lane replayed each contract's pinned caller audio against "
+    "the agent under test and scored the new recording (docs/REPLAY.md)."
+)
+
+
 def _contracts_note(proof: Dict[str, Any]) -> Optional[str]:
-    """The stored-evidence boundary, whenever the contracts lane ran."""
-    if any(entry["lane"] == "contracts" for entry in proof["lanes"]):
-        return STORED_EVIDENCE_NOTE
+    """The lane boundary, whenever the contracts lane ran."""
+    for entry in proof["lanes"]:
+        if entry["lane"] == "contracts":
+            return REPLAY_NOTE if entry.get("mode") == "replay" else STORED_EVIDENCE_NOTE
+    return None
+
+
+def _contracts_headline(proof: Dict[str, Any]) -> Optional[str]:
+    """The one plain sentence that opens a contracts run: did this test the
+    agent, or re-score the frozen clip. ``None`` when no contracts lane ran
+    (the claim-scope title then headlines, as before)."""
+    for entry in proof["lanes"]:
+        if entry["lane"] == "contracts":
+            overall = proof["overall"].upper()
+            if entry.get("mode") == "replay":
+                return (f"{overall}: this tested your agent (the pinned "
+                        "caller was replayed against it and the new "
+                        "recording scored).")
+            return (f"{overall} (FROZEN CLIP): this re-scored the frozen "
+                    "clip; it did not test your agent.")
     return None
 
 
 def render_text(proof: Dict[str, Any],
                 proof_path: Optional[str] = None) -> str:
-    """The claim-scope headline + one-line subhead, then the tight per-lane
-    table + overall verdict + content address (+ where the proof landed, when
-    the caller wrote it). The headline states exactly what the proof
-    establishes -- e.g. ``Captured Evidence: PASS`` for a contracts-only run,
-    never a bare 'release proof'."""
-    title = SCOPE_TITLE[proof["claim_scope"]]
-    lines = [
-        f"{title}: {proof['overall'].upper()}",
-        f"  {_scope_subline(proof)}",
-        f"hotato prove: {proof['name']} -- overall "
-        f"{proof['overall'].upper()} (exit {proof['exit_code']})",
-        f"  claim_scope: {proof['claim_scope']}  "
-        f"evidence_authority: {proof['evidence_authority']}",
-    ]
+    """First line: whether the agent was tested (contracts runs) or the
+    claim-scope headline (``Test Suite: PASS`` ...). Then the per-lane table,
+    the content address and where the proof landed. claim_scope and
+    evidence_authority stay in proof.json / proof.md."""
+    lines = [_contracts_headline(proof)
+             or f"{SCOPE_TITLE[proof['claim_scope']]}: "
+                f"{proof['overall'].upper()}"]
+    if _contracts_headline(proof) is None:
+        lines.append(f"  {_scope_subline(proof)}")
     rows = _table_rows(proof)
     lane_w = max(len("lane"), *(len(r["lane"]) for r in rows))
     verdict_w = max(len("verdict"), *(len(r["verdict"]) for r in rows))
@@ -574,12 +660,49 @@ def render_text(proof: Dict[str, Any],
             f"  {r['lane']:<{lane_w}}  {r['verdict']:<{verdict_w}}  "
             f"{r['counts']}"
         )
-    lines.append(f"content_id: {proof['content_id']}")
+    for entry in proof["lanes"]:
+        if entry.get("refusal"):
+            lines.append(f"  {entry['lane']} refused: {entry['refusal']}")
     if proof_path:
         lines.append(f"proof: {proof_path}")
-    note = _contracts_note(proof)
-    if note:
-        lines.append(f"  {note}")
+    lines.append(f"content_id: {proof['content_id']}")
+    for entry in proof["lanes"]:
+        if entry["lane"] == "variants" and "variants" in entry:
+            from . import variants as _variants
+            lines.extend(_variants.render_lines(entry))
+    for entry in proof["lanes"]:
+        if entry["lane"] == "contracts" and entry.get("mode") != "replay":
+            lines.append(
+                "to test the agent itself: add --replay-agent "
+                "'livekit:ws://HOST:PORT', 'pipecat:ws://HOST:PORT' or "
+                "'cmd:<command that runs your agent>' (docs/REPLAY.md)")
+            lines.append(
+                "to see it go green first, use the bundled stand-in agent: "
+                "--replay-agent " + shlex.quote(demo_replay_target("--fixed")))
+    return "\n".join(lines) + "\n"
+
+
+def render_brief(proof: Dict[str, Any]) -> str:
+    """``prove --brief``: one line per lane, verdict first. A contracts lane
+    says how many contracts pass and whether the agent was run; a refused
+    lane says why. The full table, the content address and the proof path
+    stay in the default output and in proof.json."""
+    overall = proof["overall"].upper()
+    lines = []
+    for entry in proof["lanes"]:
+        counts = entry.get("counts") or {}
+        if entry["lane"] == "contracts" and "contracts" in counts:
+            how = ("pinned caller replayed against the agent"
+                   if entry.get("mode") == "replay"
+                   else "frozen clip re-scored; agent not run")
+            lines.append(f"{overall}  {counts.get('passed', 0)} of "
+                         f"{counts['contracts']} contracts pass  ({how})")
+        else:
+            lines.append(f"{overall}  {entry['lane']}: {entry['verdict']}")
+        if entry.get("refusal"):
+            lines.append(f"  {entry['lane']} refused: {entry['refusal']}")
+    if not lines:
+        lines.append(overall)
     return "\n".join(lines) + "\n"
 
 
@@ -587,6 +710,9 @@ def render_md(proof: Dict[str, Any]) -> str:
     """proof.md: the same per-lane table, overall verdict, and content
     address as the text rendering, in markdown."""
     title = SCOPE_TITLE[proof["claim_scope"]]
+    if any(e["lane"] == "contracts" and e.get("mode") == "frozen"
+           for e in proof["lanes"]):
+        title += " (FROZEN CLIP)"
     lines = [
         f"# hotato proof: {proof['name']}",
         "",

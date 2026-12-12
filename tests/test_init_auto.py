@@ -28,9 +28,6 @@ STARTER_FILES = {
     "HOTATO.md",
     ".gitignore",
     ".github/workflows/hotato-contracts.yml",
-    "fixtures/README.md",
-    "fixtures/scenarios/.gitkeep",
-    "fixtures/audio/.gitkeep",
     "contracts/README.md",
     "contracts/.gitkeep",
     "reports/README.md",
@@ -226,7 +223,7 @@ def test_scaffold_auto_generates_tuned_starter_kit(tmp_path):
     assert "stack: vapi" in cfg
 
     # The baseline next step points at the recording it found.
-    assert result["next"][0] == "hotato investigate recordings/first.wav"
+    assert result["next"][0] == "hotato check recordings/first.wav"
     # The CI-gate step carries the real verify command, GUARDED so it is a
     # clean no-op on the freshly scaffolded (empty) contracts/ instead of the
     # exit-2 "no contracts" usage error a bare command would hit (M3). out != "."
@@ -257,7 +254,7 @@ def test_scaffold_auto_recordings_only_falls_back_to_generic(tmp_path):
     assert result["stack"] == "generic"
     assert result["detected"]["framework"] is None
     assert result["recordings"]["total"] == 1
-    assert result["next"][0] == "hotato investigate calls/a.wav"
+    assert result["next"][0] == "hotato check calls/a.wav"
     cfg = (tmp_path / "hotato.yaml").read_text(encoding="utf-8")
     assert "stack: generic" in cfg
 
@@ -265,7 +262,7 @@ def test_scaffold_auto_recordings_only_falls_back_to_generic(tmp_path):
 def test_scaffold_auto_no_recording_uses_demo_baseline(tmp_path):
     _write(tmp_path / "requirements.txt", "vapi\n")
     result = initcmd.scaffold_auto(str(tmp_path), str(tmp_path))
-    assert result["next"][0] == "hotato start --demo"
+    assert result["next"][0] == "hotato check --demo"
 
 
 @pytest.mark.skipif(
@@ -381,10 +378,12 @@ def test_cli_auto_refusal_json_is_structured_error(tmp_path, monkeypatch, capsys
     assert "could not auto-detect" in err["message"]
 
 
-def test_cli_init_bare_still_needs_a_mode(tmp_path, monkeypatch):
-    # `hotato init` with no subcommand and no mode is still a usage error.
+def test_cli_init_bare_does_not_run_auto(tmp_path, monkeypatch):
+    # `hotato init` with no subcommand wires the checks (generic stack); it
+    # never runs the --auto starter kit, which refuses on an empty repo.
     monkeypatch.chdir(tmp_path)
-    assert cli.main(["init"]) == 2
+    assert cli.main(["init"]) == 0
+    assert not (tmp_path / "HOTATO.md").exists()
 
 
 def test_existing_init_starter_still_works(tmp_path):

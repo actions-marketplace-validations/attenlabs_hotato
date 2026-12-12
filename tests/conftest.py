@@ -10,6 +10,38 @@ if _SRC not in sys.path:
 import pathlib
 import subprocess
 
+import pytest
+
+# The "made with hotato" footer link (hotato.attribution) is switched off for
+# the suite so the many self-containment and byte-stable HTML checks read the
+# report body alone. tests/test_attribution.py clears this per test and checks
+# the footer on real rendered pages.
+os.environ["HOTATO_NO_ATTRIBUTION"] = "1"
+
+# The one-line retirement notice (hotato.retire) goes to stderr when a retired
+# command runs; the suite switches it off so tests that read stderr see only the
+# command's own output. tests/test_retire.py clears this where it tests the notice.
+os.environ["HOTATO_NO_RETIRE_NOTICE"] = "1"
+
+
+@pytest.fixture(autouse=True)
+def _results_store_in_tmp(monkeypatch, tmp_path_factory):
+    """Commands that record into the shared results store (hotato.store) never
+    touch the real ~/.hotato/hotato.db during the suite."""
+    if "HOTATO_STORE" not in os.environ:
+        monkeypatch.setenv("HOTATO_STORE",
+                           str(tmp_path_factory.mktemp("results-store") / "hotato.db"))
+
+
+@pytest.fixture(autouse=True)
+def _cloud_artifacts_in_tmp(monkeypatch, tmp_path_factory):
+    """A cloud app built without an artifact dir keeps the call recordings it
+    stores (cloud/evidence.py) in a temporary folder, never in the checkout."""
+    if "HOTATO_CLOUD_ARTIFACT_DIR" not in os.environ:
+        monkeypatch.setenv("HOTATO_CLOUD_ARTIFACT_DIR",
+                           str(tmp_path_factory.mktemp("cloud-artifacts")))
+
+
 _SUITES = pathlib.Path(_ROOT) / "corpus" / "suites"
 _CLASSES = pathlib.Path(_ROOT) / "corpus" / "classes"
 _EXAMPLES = pathlib.Path(_ROOT) / "examples"
@@ -43,3 +75,28 @@ def pytest_sessionstart(session):
         if any(s.is_dir() and not (s.parent / "audio").is_dir()
                for s in example_scen_dirs):
             subprocess.run([sys.executable, str(_RENDER)], check=True, cwd=_ROOT)
+
+
+def pytest_terminal_summary(terminalreporter):
+    """Flake record. CI runs with one rerun (pytest-rerunfailures); a test that
+    failed and then passed on its rerun is a flake. Its node id is appended to
+    $HOTATO_FLAKE_LOG, which CI uploads and annotates, and the test goes into
+    tests/QUARANTINE.md with an owner. A flake does not fail the run; it is
+    named on every run until it is fixed."""
+    path = os.environ.get("HOTATO_FLAKE_LOG")
+    reruns = terminalreporter.stats.get("rerun", [])
+    if not path or not reruns or os.environ.get("PYTEST_XDIST_WORKER"):
+        return
+    failed = {r.nodeid for r in terminalreporter.stats.get("failed", [])}
+    flakes = sorted({r.nodeid for r in reruns} - failed)
+    if flakes:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.writelines(n + "\n" for n in flakes)
+
+
+@pytest.fixture(autouse=True)
+def _drive_opt_in(monkeypatch):
+    """The drive module places a billable call only when HOTATO_DRIVE_OPT_IN=1.
+    Tests that use its fake providers run with the opt-in set; the test that
+    checks the refusal removes it."""
+    monkeypatch.setenv("HOTATO_DRIVE_OPT_IN", "1")

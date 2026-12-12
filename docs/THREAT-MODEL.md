@@ -11,8 +11,8 @@ reach the network, and what holds true either way.
    clone. No command pushes to production on its own.
 2. **Recordings stay on your machine.** Audio moves only from your stack to
    your disk, only when you run `pull`/`capture`/`sweep`. The one opt-in
-   exception: the hosted `--diarizer pyannoteai` backend, gated by
-   `--egress-opt-in`.
+   exception: the hosted pyannoteai diarizer, library use only, which
+   refuses to run unless the caller passes `egress_opt_in=True`.
 3. **A webhook payload is data, never code.** `ingest` reads a
    completed-call notification, extracts a recording reference, and scans
    it. Payload fields are read, never executed or used to choose what
@@ -133,7 +133,7 @@ you configured.
 | `issue` | GitHub, via your local `gh` | file a sweep's candidates as an issue. Uses your existing `gh` auth |
 | `pr` | GitHub, via your local `gh` | open a PR adding promoted fixtures. Uses your existing `gh` auth |
 | `apply` | a git clone you point it at | applies a patch to a fresh **staging** clone only, never the source. Dry-run by default; refuses a both-axes threshold funnel |
-| `--diarizer pyannoteai` | hosted diarizer backend | the only audio path that can send audio off-box, and only with `--egress-opt-in`. The default diarizer is local |
+| the pyannoteai diarizer (library use: `egress_opt_in=True`; no 2.0 command exposes it) | hosted diarizer backend | an audio path that can send audio off-box, and only with `egress_opt_in=True`. The default diarizer is local |
 | `--judge-provider hosted` / non-local `--judge-endpoint` (any rubric command) | a hosted or remote model host you name | sends the transcript + rubric criterion off-box for judging. Refused (exit 2) unless `--judge-egress-opt-in`. The default judge is a local Ollama model that stays on the box. See [`docs/EGRESS.md`](EGRESS.md) and [`docs/RUBRIC.md`](RUBRIC.md) |
 | `test run --state` http adapter | your system-of-record's REST API | only when the state-config names `adapter: http`, and only with `egress_opt_in: true` in that config. Sends the mapped filter VALUES for one `state`/`state_change` query -- audio, transcript, and the config itself stay local. See [`docs/STATE-ADAPTERS.md`](STATE-ADAPTERS.md) |
 | `test run --state` sql adapter over a `dsn` | your database, over the network | only when the state-config names `adapter: sql` with a `dsn`, and only with `egress_opt_in: true`. A parameterized, read-only SELECT with the mapped filter values bound as data. A local `sqlite_path` opens no socket |
@@ -206,9 +206,9 @@ Confirm the posture yourself, without trusting this page:
   with owner-only permissions; check with `ls -l` on your credentials path.
 - **Local-only retention.** Reports, envelopes, and exports exist exactly
   where you wrote them.
-- **Egress is opt-in.** The only off-box audio path is `--diarizer
-  pyannoteai`, gated by `--egress-opt-in` -- audio stays on the machine
-  until you set it.
+- **Egress is opt-in.** The hosted pyannoteai diarizer (library use,
+  refused without `egress_opt_in=True`) can send audio off-box; audio stays on
+  the machine until you set it.
 
 ## Drive-a-call (`run_scenario`): placing a live call
 
@@ -242,58 +242,5 @@ recording. Its threat surface, and the controls on it:
   redirect, and atomic write. The API key is never attached to a
   pre-signed media URL from the vendor's JSON response.
 
-See [`docs/DRIVE-A-CALL.md`](DRIVE-A-CALL.md) and the drive-a-call rows in
+See [`docs/DRIVE-A-CALL.md`](retired/DRIVE-A-CALL.md) and the drive-a-call rows in
 [`docs/EGRESS.md`](EGRESS.md).
-
-## Team workspace (`hotato serve`): a new local listening socket
-
-`hotato serve` (`src/hotato/serve/`, wired into the CLI) opens a new local
-HTTP listening socket to serve the conversation-QA views over the
-fleet registry and evidence store. Its threat surface, and the controls on
-it:
-
-- **Localhost-default bind.** The server binds `127.0.0.1` unless you
-  explicitly pass `--host`. A non-loopback bind (e.g. `--host 0.0.0.0`)
-  always prints a prominent warning at start, and always requires that
-  explicit flag.
-- **Token auth on every request.** A shared bearer token authenticates
-  every request, compared in constant time (`hmac.compare_digest`). It's
-  either operator-supplied (`--token` / `--token-file`) or generated with
-  `secrets.token_urlsafe` and stored `0600` under the per-workspace state
-  dir. Browsers bootstrap an in-memory, HttpOnly session cookie from the
-  printed `/?token=…` URL, then the token is stripped from the address bar
-  via a redirect; it stays out of every response body. An unauthenticated
-  request gets `401` before it's routed anywhere.
-- **Reads everywhere; one fenced write route.** Every view issues only
-  `SELECT`s against the registry and reads evidence blobs by digest. The
-  single write endpoint, `POST /calls/<id>/pin`, delegates to the same
-  fleet label/contract machinery the CLI drives, and is fenced beyond the
-  bearer/cookie auth above: the session cookie is `SameSite=Strict`, and a
-  cookie-authenticated POST must carry a same-origin `Origin`/`Referer`
-  header matching the request's own `Host` -- a forged cross-site form is
-  refused `403` before any handler runs (a bearer-authenticated request
-  needs no origin header; a cross-site attacker cannot set one). The
-  delegated mint is atomic, so a refused pin (4xx with reason) leaves no
-  artifact. The serve layer's own file stays the append-only audit log
-  (`…/serve/<workspace>/audit.jsonl`, `0600`), recording who
-  (token/session prefix, the secret stays out of it), what (method + path,
-  token stripped from the query), when, and the response status of every
-  request -- pin attempts included, accepted or refused.
-- **Zero egress.** The server only binds a listening socket: no outbound
-  connection, nothing that phones home. Audio, traces, and evaluations
-  stay on the machine. A test allowlists loopback and fails if any view
-  attempts an external connection.
-- **Evidence renders as data, never as executable content.** The raw
-  evidence endpoint (`/evidence/<digest>`) serves blobs as `text/plain`
-  with `X-Content-Type-Options: nosniff` (pages also set
-  `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`), keeping a
-  crafted evidence blob inert in the viewer. Redacted transcript/trace
-  content is scrubbed at the data layer, so both the HTML and the JSON
-  mirror render only the `[redacted]` placeholder.
-- **Workspace id sanitized against path traversal.** The workspace id is
-  used verbatim only in parameterized SQL; as a state-directory name it is
-  sanitized to stay inside the registry home.
-
-See [`docs/WORKSPACE.md`](WORKSPACE.md).
-
-Security policy and reporting: [SECURITY.md](../SECURITY.md).

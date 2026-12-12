@@ -7,9 +7,9 @@ vendor's own API documentation on the date shown.
 Terms:
 
 - **auto-pull**: Hotato fetches the recording itself with your API key
-  (`hotato capture` / `hotato pull` / `hotato sweep`).
+  (`hotato scan --from`).
 - **capture-in-your-infra**: there is no vendor recording API; Hotato prints
-  the recording config (`hotato setup`) and scores the file your deployment
+  the recording config (`hotato connect --setup STACK`) and scores the file your deployment
   writes.
 - **mono / mixed**: a single combined channel. Attributing overlap to
   caller or agent needs separated tracks, so Hotato scores a combined
@@ -29,23 +29,28 @@ separated turn-taking without `--allow-mono`.
 
 - **Vapi**
   - List recent calls: `GET https://api.vapi.ai/call` (params `limit`, `createdAtGt/Lt`) → JSON array of Call objects (`id`, `createdAt`)
-  - Fetch recording: `GET /call/{id}` → `artifact.recording.stereoUrl` (current); deprecated fallbacks `artifact.stereoRecordingUrl`, `call.stereoRecordingUrl`
-  - Channel basis: `stereoUrl` is a distinct 2-channel file (customer ch0, assistant ch1)
+  - Fetch recording: `GET /call/{id}` → the separate customer and assistant recordings (`artifact.recording.mono.customerUrl` and `assistantUrl`, else `artifact.presignedCustomerUrl` and `presignedAssistantUrl`) merged with the customer on channel 0; else `artifact.recording.stereoUrl` (then `artifact.presignedStereoUrl`); deprecated fallbacks `artifact.stereoRecordingUrl`, `call.stereoRecordingUrl`
+  - Channel basis: Vapi documents the stereo file as customer and assistant on separate channels and does not name the order. The merged file has a known order; the stereo fallback is checked by the report's swap warning
 - **Twilio**
   - List recent calls: `GET .../Accounts/{Sid}/Recordings.json` (params `PageSize`, `DateCreated>`/`DateCreated<`, `CallSid`) → `recordings[].sid`
   - Fetch recording: `GET .../Recordings/{RE...}.wav?RequestedChannels=2` (HTTP Basic)
-  - Channel basis: two-party recordings are stored dual-channel by default, so `RequestedChannels=2` returns per-leg audio (ch0 = caller, ch1 = agent); the download format with the parameter omitted follows what was requested at creation. 400 → clean stop or `--allow-mono` → `RequestedChannels=1`. Accounts on Encryption with Public Key or External Storage receive mono regardless. Conference recordings are NOT per-party: ch0 is the first participant that joined with recording enabled and ch1 mixes everyone else, so a conference pull carries two channels without carrying two parties
+  - Channel basis: two-party recordings are stored dual-channel by default, so `RequestedChannels=2` returns per-leg audio (each call leg on its own channel; Twilio's recording page, twilio.com/docs/voice/api/recording, gives the channel order only for conferences, so caller = ch0, agent = ch1 is Hotato's assumption for two-party calls, remapped with `--caller-channel` / `--agent-channel`); the download format with the parameter omitted follows what was requested at creation. 400 → clean stop or `--allow-mono` → `RequestedChannels=1`. Accounts on Encryption with Public Key or External Storage receive mono regardless. Conference recordings are NOT per-party: ch0 is the first participant that joined with recording enabled and ch1 mixes everyone else, so a conference pull carries two channels without carrying two parties
 - **Retell**
-  - List recent calls: Retell documents `POST https://api.retellai.com/v3/list-calls` (Bearer, body `limit`/`pagination_key`/`filter_criteria`, items carry `call_id`); hotato pulls from an explicit `--call-id` until that lister is wired (issue #58)
+  - List recent calls: Retell documents `POST https://api.retellai.com/v3/list-calls` (Bearer, body `limit`/`pagination_key`/`filter_criteria`, items carry `call_id`); hotato lists through it with cursor paging (`pagination_key`/`has_more`); `get-call` stays on v2
   - Fetch recording: `GET https://api.retellai.com/v2/get-call/{id}` (Bearer) → `scrubbed_recording_multi_channel_url` preferred, then `recording_multi_channel_url`; plain mono `recording_url` rejected unless `--allow-mono`
   - Channel basis: per-party channels on the `*_multi_channel_url` fields
+- **Telnyx** (read 2026-11-30 from Telnyx's public API reference)
+  - List recent calls: `GET https://api.telnyx.com/v2/recordings` (Bearer `TELNYX_API_KEY`; params `page[number]`, `page[size]`, `filter[created_at][gte]`) → `data[].id`, paged by `meta.total_pages`
+  - Fetch recording: `GET /v2/recordings/{id}` → `data.download_urls.wav` (pre-signed; the API key is not sent to it); `channels: "single"` refused unless `--allow-mono`
+  - Channel basis: recordings made with `RecordingChannels=dual` (TeXML) or `record_channels=dual` (Call Control) are 2-channel; the downloaded WAV is checked for 2 channels. Which party lands on which channel is not documented for every call shape; swap with `--caller-channel 1 --agent-channel 0` if needed
+  - Recording setup: `hotato connect --setup telnyx` prints the dual-channel WAV options (`record_start` with `channels: dual`, `format: wav`; TeXML `<Record channels="dual" format="wav"/>`)
 - **LiveKit**
-  - List recent calls: **capture-in-your-infra** -- `ListEgress` is an RPC method name only; no REST list. `hotato setup --stack livekit`
-  - Fetch recording: two audio-only Track egresses (one per party); recording location in `egress_info.file_results[].location`
+  - List recent calls: **capture-in-your-infra** -- `ListEgress` is an RPC method name only; no REST list. `hotato connect --setup livekit` (prints the `HotatoReporter` one-liner)
+  - Fetch recording: `HotatoReporter` writes the decoded two-channel session recording; or two audio-only Track egresses (one per party); recording location in `egress_info.file_results[].location`
   - Channel basis: separated by running one Track egress per participant
 - **Pipecat**
   - List recent calls: **capture-in-your-infra** -- Pipecat Cloud session-list has no recording field; OSS has no list at all
-  - Fetch recording: `AudioBufferProcessor(num_channels=2)` in-pipeline (user left, bot right); you write the WAV
+  - Fetch recording: `HotatoObserver` writes `session.wav` (user left, bot right); or `AudioBufferProcessor(num_channels=2)` in-pipeline, where you write the WAV
   - Channel basis: 2-channel in-pipeline
 
 ## Mono / mixed: auto-pull, `--allow-mono`, indicative only
@@ -59,9 +64,10 @@ indicative-only, behind `--allow-mono`. One entry per stack, verified
   - List recent calls: `GET https://api.bland.ai/v1/calls` → `calls[].call_id`
   - Fetch recording: `GET /v1/calls/{id}` → `recording_url`
   - Mono basis (verbatim): no stereo/channel field in the recording or call-details schema
-- **ElevenLabs Conversational AI**
-  - List recent calls: `GET https://api.elevenlabs.io/v1/convai/conversations` (params `page_size`, `call_start_after_unix`) → `conversations[].conversation_id`
-  - Fetch recording: `GET /v1/convai/conversations/{id}/audio` → combined audio
+- **ElevenLabs Agents (Conversational AI)**
+  - List recent calls: `GET https://api.elevenlabs.io/v1/convai/conversations` (params `agent_id`, `page_size`, `cursor`, `call_start_after_unix`) → `conversations[].conversation_id`, paged by `next_cursor` while `has_more`
+  - Fetch recording: `GET /v1/convai/conversations/{id}/audio` → combined audio, saved as `.mp3` when the bytes are MP3
+  - Transcript and metadata: `GET /v1/convai/conversations/{id}` → written beside the audio as `<audio>.call.json` (`hotato.call-record.v1`)
   - Mono basis (verbatim): docs state the audio "does not include separate caller/agent channels, only a combined full conversation MP3"
 - **Synthflow**
   - List recent calls: `GET https://api.synthflow.ai/v2/calls?model_id=…` (params `limit`, `from_date` epoch-ms) → `response.response.calls[].call_id`
@@ -78,15 +84,43 @@ indicative-only, behind `--allow-mono`. One entry per stack, verified
 
 `--stack synthflow` needs `--model-id` (its list endpoint requires `model_id`);
 `--stack cartesia` needs `--agent-id`; `--stack millis` accepts `--base-url` for
-the EU region. Single-call `capture`/`pull` by explicit id needs none of these.
+the EU region. A single call by explicit id (`scan --from STACK --call-id ID`) needs none of these.
+
+## One-command health
+
+Every auto-pull stack above with a list endpoint works with `hotato scan --from`:
+
+| Stack | `hotato scan --from STACK` | Needs |
+| --- | --- | --- |
+| Vapi | yes | API key |
+| Retell | yes | API key |
+| Twilio | yes | account SID and auth token |
+| Telnyx | yes | API key |
+| ElevenLabs | yes, mono block | API key (`--agent-id` optional) |
+| Cartesia | yes, mono block | API key and `--agent-id` (or `--call-id`) |
+| Bland | yes, mono block | API key |
+| Synthflow | yes, mono block | API key and model id |
+| Millis | yes, mono block | API key |
+
+`scan --from` pulls the recent calls and writes the folder health report:
+the Voice Stability Score over the dual-channel calls, and the best-effort mono
+observations block, with its own counts, for one-channel calls.
 
 ## No vendor recording to pull
+
+- **OpenAI Realtime** -- a live WebSocket with no stored recording. Hand each
+  client and server message to `hotato.realtime_hooks.RealtimeRecorder(
+  "openai-realtime")`; it records caller and agent audio from the messages
+  your client already handles and scores the session. The xAI Grok Voice Agent
+  API uses the same events (`xai-realtime`), and Gemini Live has its own
+  (`gemini-live`). See [`INTEGRATIONS.md`](INTEGRATIONS.md).
 
 - **Deepgram Voice Agent API** (2026-07-07, confirmed absent) -- real-time
   WebSocket (`wss://agent.deepgram.com/v1/agent/converse`), no REST
   list-calls, fetch-recording endpoint, or recording-ready webhook: the call
-  is never stored vendor-side. Capture it in your own infra instead (the
-  LiveKit/Pipecat pattern above).
+  is never stored vendor-side. Record it in the agent process instead as a
+  two-channel WAV and score it with `hotato check call.wav` (see
+  [`INTEGRATIONS.md`](INTEGRATIONS.md)).
 - **PlayAI (formerly Play.ht)** (2026-07-07, dead endpoints verified) -- the
   conversational-agent product is retired: `play.ai` DNS does not resolve,
   `docs.play.ai` returns `DEPLOYMENT_NOT_FOUND`. The only live domain,
@@ -123,7 +157,7 @@ All of it is listed here so the supported set stays exact.
   a live account.
 
 Also researched, login-gated or SPA-only docs or transcript-only APIs: Daily,
-Ultravox, Hume EVI, Telnyx, Infobip, OpenAI Realtime, Amazon Connect, Parloa,
+Ultravox, Hume EVI, Infobip, Amazon Connect, Parloa,
 Sierra, Decagon, PolyAI, Voiceflow, Cognigy, Dialogflow CX, Genesys Cloud,
 NICE CXone. The integration spec carries the per-platform facts and gaps.
 

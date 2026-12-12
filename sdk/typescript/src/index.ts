@@ -3,19 +3,14 @@
  *
  * The CLI's `--format json` output is the contract; these functions spawn
  * `hotato`, decode its exit code, and return that JSON typed. Start with
- * `runSuite`, `verifyContracts`, `compileCounterexample`,
- * `verifyCounterexample`, and `predicate`.
+ * `runSuite` and `verifyContracts`.
  */
 
 export {
-  compileCounterexample,
   decodeCliJson,
   execHotato,
-  predicate,
   runSuite,
   verifyContracts,
-  verifyCounterexample,
-  type CompileCounterexampleOptions,
   type HotatoOptions,
   type RunSuiteOptions,
   type VerifyContractsOptions,
@@ -31,23 +26,15 @@ export type {
   ContractResult,
   ContractVerifyReport,
   ContractVerifyResult,
-  CounterexampleCompileResult,
-  CounterexampleMinimality,
-  CounterexampleReduction,
-  CounterexampleTarget,
-  CounterexampleVerifyResult,
   EchoSignal,
   EngineInfo,
   ErrorEnvelope,
   EventFix,
-  FailureAtom,
   FixKnob,
   FixMapEntry,
   FixPointer,
   HotatoStack,
   LatencySignal,
-  PredicateResult,
-  ReductionCounts,
   SuiteEvent,
   SuiteFunnel,
   SuiteLimits,

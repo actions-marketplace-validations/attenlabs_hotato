@@ -3,7 +3,7 @@
 One flag on the existing ``init`` group that writes the same core-loop
 registration into every agent config surface present in the project:
 AGENTS.md (always), a Claude Code skill or CLAUDE.md section, a Cursor rule
-or .cursorrules block, and the ``.mcp.json`` server entry. The contract under
+or .cursorrules block. The contract under
 test: created when absent, appended/refreshed idempotently when present,
 never a destroyed byte of user content, and a second run changes nothing.
 
@@ -17,7 +17,7 @@ import os
 import pytest
 
 from hotato import cli, initcmd
-from hotato.cli import _CORE_LOOP_STEPS
+from hotato.cli import _START_HERE_STEPS
 
 
 def _read(path):
@@ -41,10 +41,11 @@ def test_agents_md_created_when_absent_with_the_core_loop(tmp_path):
     assert initcmd.AGENTS_BLOCK_BEGIN in text
     assert initcmd.AGENTS_BLOCK_END in text
     # The registration reuses the CLI's own core loop, byte-congruent.
-    for cmd, _blurb in _CORE_LOOP_STEPS:
+    for cmd, _blurb in _START_HERE_STEPS:
         assert cmd in text
     assert "hotato describe --format json" in text
-    assert initcmd.MCP_COMMAND in text
+    assert "### Beyond the core loop" in text
+    assert text.index("### Beyond the core loop") < text.index("Machine contract")
 
 
 def test_agents_md_appended_when_present_never_destroys_user_content(tmp_path):
@@ -107,7 +108,7 @@ def test_claude_skill_written_when_claude_dir_exists(tmp_path):
     text = _read(skill)
     assert text.startswith("---\nname: hotato\n")
     assert "description:" in text
-    for cmd, _blurb in _CORE_LOOP_STEPS:
+    for cmd, _blurb in _START_HERE_STEPS:
         assert cmd in text
     # idempotent
     second = initcmd.register_agents(str(tmp_path))
@@ -157,7 +158,7 @@ def test_cursor_rule_written_when_cursor_dir_exists(tmp_path):
     text = _read(rule)
     assert text.startswith("---\ndescription:")
     assert "alwaysApply: false" in text
-    for cmd, _blurb in _CORE_LOOP_STEPS:
+    for cmd, _blurb in _START_HERE_STEPS:
         assert cmd in text
     second = initcmd.register_agents(str(tmp_path))
     assert _by_surface(second)["cursor-rule"]["action"] == "unchanged"
@@ -172,40 +173,6 @@ def test_cursorrules_file_gains_a_delimited_block(tmp_path):
     assert text.startswith("use tabs\n")
     assert initcmd.AGENTS_BLOCK_BEGIN in text
     assert not (tmp_path / ".cursor").exists()
-
-
-# ---------------------------------------------------------------------------
-# MCP: .mcp.json entry merged when the file exists; the one-liner always
-# ---------------------------------------------------------------------------
-
-
-def test_mcp_json_entry_added_preserving_other_servers(tmp_path):
-    (tmp_path / ".mcp.json").write_text(json.dumps({
-        "mcpServers": {"other": {"command": "npx", "args": ["-y", "other-mcp"]}}
-    }), encoding="utf-8")
-    result = initcmd.register_agents(str(tmp_path))
-    assert _by_surface(result)["mcp"]["action"] == "created"
-    doc = json.loads(_read(tmp_path / ".mcp.json"))
-    assert doc["mcpServers"]["other"] == {"command": "npx",
-                                          "args": ["-y", "other-mcp"]}
-    assert doc["mcpServers"]["hotato"] == {
-        "command": "uvx", "args": ["--from", "hotato[mcp]", "hotato-mcp"]}
-    second = initcmd.register_agents(str(tmp_path))
-    assert _by_surface(second)["mcp"]["action"] == "unchanged"
-
-
-def test_mcp_json_absent_is_not_created_but_command_is_reported(tmp_path):
-    result = initcmd.register_agents(str(tmp_path))
-    assert _by_surface(result)["mcp"]["action"] == "absent"
-    assert not (tmp_path / ".mcp.json").exists()
-    assert result["mcp_command"] == 'uvx --from "hotato[mcp]" hotato-mcp'
-
-
-def test_mcp_json_unparseable_is_kept_byte_for_byte(tmp_path):
-    (tmp_path / ".mcp.json").write_text("{not json", encoding="utf-8")
-    result = initcmd.register_agents(str(tmp_path))
-    assert _by_surface(result)["mcp"]["action"] == "kept"
-    assert _read(tmp_path / ".mcp.json") == "{not json"
 
 
 # ---------------------------------------------------------------------------
@@ -258,9 +225,9 @@ def test_cli_init_agents_runs_in_cwd(tmp_path, monkeypatch, capsys):
     assert cli.main(["init", "--agents"]) == 0
     out = capsys.readouterr().out
     assert "AGENTS.md" in out
-    assert 'uvx --from "hotato[mcp]" hotato-mcp' in out
+    assert "hotato-mcp" not in out
     # exactly one next step, and it is step 1 of the core loop
-    assert out.rstrip().endswith("hotato start --demo")
+    assert out.rstrip().endswith("hotato check --demo")
     assert (tmp_path / "AGENTS.md").exists()
 
 
@@ -269,15 +236,20 @@ def test_cli_init_agents_format_json(tmp_path, monkeypatch, capsys):
     assert cli.main(["init", "--agents", "--format", "json"]) == 0
     doc = json.loads(capsys.readouterr().out)
     assert doc["kind"] == "init-agents"
-    assert doc["next"] == ["hotato start --demo"]
-    assert {s["surface"] for s in doc["surfaces"]} == {"agents-md", "mcp"}
+    assert doc["next"] == ["hotato check --demo"]
+    assert {s["surface"] for s in doc["surfaces"]} == {"agents-md"}
 
 
-def test_cli_bare_init_is_still_a_usage_error(tmp_path, monkeypatch, capsys):
+def test_cli_bare_init_wires_checks_and_only_its_agents_section(tmp_path, monkeypatch, capsys):
+    # Bare `hotato init` wires the turn-taking checks plus its own AGENTS.md
+    # section (tests/test_init_wire.py); the registration block, the skill and
+    # the Cursor rule stay behind --agents on its own.
     monkeypatch.chdir(tmp_path)
-    assert cli.main(["init"]) == 2
-    assert "subcommand" in capsys.readouterr().err
-    assert not (tmp_path / "AGENTS.md").exists()
+    (tmp_path / ".claude").mkdir()
+    assert cli.main(["init"]) == 0
+    assert (tmp_path / "hotato.checks.json").exists()
+    assert initcmd.AGENTS_BLOCK_BEGIN not in _read(tmp_path / "AGENTS.md")
+    assert not (tmp_path / ".claude" / "skills").exists()
 
 
 def test_cli_init_subcommands_still_dispatch(tmp_path, monkeypatch, capsys):
@@ -285,3 +257,57 @@ def test_cli_init_subcommands_still_dispatch(tmp_path, monkeypatch, capsys):
     assert cli.main(["init", "starter", "--stack", "generic",
                      "--out", str(tmp_path / "kit")]) == 0
     assert (tmp_path / "kit" / "HOTATO.md").exists()
+
+
+# ---------------------------------------------------------------------------
+# The beyond-the-core-loop block: one text on every surface, only for installed commands
+# ---------------------------------------------------------------------------
+
+
+def test_every_registration_surface_carries_the_same_block(tmp_path):
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".cursor").mkdir()
+    initcmd.register_agents(str(tmp_path))
+    block = initcmd.agent_surface_markdown(None)
+    assert block.startswith("### Beyond the core loop")
+    for path in ("AGENTS.md", ".claude/skills/hotato/SKILL.md", ".cursor/rules/hotato.mdc"):
+        assert block in _read(tmp_path / path), path
+
+
+def test_a_block_line_is_dropped_when_its_command_is_not_installed(monkeypatch):
+    from hotato import commands
+
+    everything = frozenset({"scenario", "simulate", "judge", "redteam", "ab", "load", "monitor", "ui"})
+    monkeypatch.setattr(commands, "registered_names", lambda: everything)
+    full = initcmd.agent_surface_markdown(None)
+    assert "hotato ab --contracts" in full and "Console for a person: `hotato ui`" in full
+    monkeypatch.setattr(commands, "registered_names", lambda: everything - {"judge"})
+    cut = initcmd.agent_surface_markdown(None)
+    assert "Skill: simulate-before-release" not in cut and "Model-judged results" not in cut
+    assert "hotato ab --contracts" in cut and "watch-production-calls" in cut
+    monkeypatch.setattr(commands, "registered_names", lambda: frozenset({"check"}))
+    assert initcmd.agent_surface_markdown(None) == ""
+    assert "Beyond the core loop" not in initcmd._registration_body()
+
+
+def test_registration_block_carries_the_stable_marker_once(tmp_path):
+    initcmd.register_agents(str(tmp_path))
+    text = _read(tmp_path / "AGENTS.md")
+    assert (initcmd.AGENTS_BLOCK_BEGIN + "\n" + initcmd.AGENTS_MARKER + "\n") in text
+    assert text.count(initcmd.AGENTS_MARKER) == 1
+    result = initcmd.register_agents(str(tmp_path))
+    assert _by_surface(result)["agents-md"]["action"] == "unchanged"
+    assert _read(tmp_path / "AGENTS.md") == text
+
+
+def test_both_blocks_in_one_file_each_carry_the_marker(tmp_path, monkeypatch):
+    # `hotato init --agents` writes the registration block; `hotato init
+    # --stack S` adds its own section beside it. Each carries the marker.
+    monkeypatch.chdir(tmp_path)
+    assert cli._dispatch(["init", "--agents"]) == 0
+    assert cli._dispatch(["init", "--stack", "livekit"]) == 0
+    text = _read(tmp_path / "AGENTS.md")
+    assert text.count(initcmd.AGENTS_MARKER) == 2
+    assert cli._dispatch(["init", "--agents"]) == 0
+    assert cli._dispatch(["init", "--stack", "livekit"]) == 0
+    assert _read(tmp_path / "AGENTS.md") == text

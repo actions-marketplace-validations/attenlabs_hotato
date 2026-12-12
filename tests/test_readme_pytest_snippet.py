@@ -1,0 +1,111 @@
+"""The README quickstart is the five-step first run: install, the bundled-sample
+check, then Find / Pin / Prove (check -> pin -> prove on it); its pytest example follows. Both run exactly as printed, from the repo
+root, against the sample recording the repo ships."""
+import os
+import re
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _first_python_block():
+    text = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
+    return re.search(r"```python\n(.*?)```", text, re.S).group(1)
+
+
+def test_readme_first_example_is_five_lines():
+    code = _first_python_block().strip().splitlines()
+    assert len(code) == 5, code
+
+
+def test_readme_snippet_runs_and_passes(tmp_path):
+    code = _first_python_block()
+    test_file = tmp_path / "test_call.py"
+    test_file.write_text(code, encoding="utf-8")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.path.join(ROOT, "src")
+    # The plugin loads through its pytest11 entry point, as for a user.
+    # cwd is the repo root: the snippet's sample path is relative to it.
+    r = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", str(test_file), "-q"],
+        cwd=ROOT, env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "1 passed" in r.stdout
+
+
+def _bash_blocks():
+    text = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
+    # the first screen above "## Quickstart" carries its own one-line demo
+    # command; the five-step first run starts at the Quickstart heading
+    text = text[text.index("## Quickstart"):]
+    first_fence = re.search(r"```(\w*)\n", text)
+    assert first_fence.group(1) == "bash", "the first code block in README.md is the quickstart"
+    return re.findall(r"```bash\n(.*?)```", text, re.S)
+
+
+def _hotato_cmds(block):
+    cmds = [ln.split("#")[0].split() for ln in block.strip().splitlines()]
+    return [c for c in cmds if c and c[0] == "hotato"]
+
+
+def _run(args, cwd):
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.path.join(ROOT, "src")
+    return subprocess.run(
+        [sys.executable, "-c", "import sys; from hotato.cli import main; sys.exit(main(sys.argv[1:]))"] + args,
+        cwd=cwd, env=env, capture_output=True, text=True)
+
+
+def test_readme_quickstart_installs_then_runs_the_bundled_demo(tmp_path):
+    blocks = _bash_blocks()
+    quick = blocks[0].strip().splitlines()
+    assert quick[0].split("#")[0].split() == ["uv", "tool", "install", "hotato"], quick
+    cmds = _hotato_cmds(blocks[1])
+    assert cmds[0][1:] == ["check", "--demo", "--platform", "vapi"], cmds
+    r = _run(cmds[0][1:], tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    # the demo shows a finding AND its "change this" line, as the README pastes it
+    assert "change vapi: " in r.stdout, r.stdout
+
+
+def test_readme_loop_is_check_pin_prove_on_the_bundled_sample(tmp_path):
+    # the five quickstart steps: install, the demo, find (own call or pull), pin, prove
+    cmds = [c for b in _bash_blocks()[:5] for c in _hotato_cmds(b)]
+    heads = [c[1] for c in cmds]
+    assert heads == ["check", "check", "scan", "pin", "prove"], heads
+    demo, pin, prove = cmds[0], cmds[3], cmds[4]
+    assert demo[2:] == ["--demo", "--platform", "vapi"]
+    r = _run(demo[1:], tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    # the id printed in the README is the one the bundled sample produces
+    assert pin[2] in r.stdout, (pin[2], r.stdout)
+    r = _run(pin[1:], tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    r = _run(prove[1:], tmp_path)
+    assert r.returncode == 1, r.stdout + r.stderr
+
+
+def test_readme_names_the_measured_edge():
+    text = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
+    assert text.index("## Quickstart") < text.index("## Measured, not guessed")
+    assert "median error between measured caller-onset and the human word-alignment label is **20 ms**" in text
+
+
+def test_readme_pasted_output_matches_a_real_run(tmp_path):
+    # every line in the quickstart's ```text output blocks is a line the
+    # command prints on the bundled call: pasted output, never invented
+    text = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
+    quick = text[text.index("## Quickstart"):text.index("\n## ", text.index("## Quickstart") + 1)]
+    pasted = [ln.strip() for b in re.findall(r"```text\n(.*?)```", quick, re.S)
+              for ln in b.splitlines() if ln.strip()]
+    assert pasted
+    cmds = [c for b in _bash_blocks()[:5] for c in _hotato_cmds(b)]
+    demo, pin, prove = cmds[0], cmds[3], cmds[4]
+    out = ""
+    for c in (demo, pin, prove):
+        out += _run(c[1:], tmp_path).stdout
+    # Windows prints native paths; the README pastes the POSIX form
+    real = {ln.strip().replace("\\", "/") for ln in out.splitlines()}
+    missing = [ln for ln in pasted if ln not in real]
+    assert not missing, missing

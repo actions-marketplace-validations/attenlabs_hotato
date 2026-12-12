@@ -53,6 +53,8 @@ benchmark-report/
 corpus/suites/*/audio/
 # rendered class-corpus audio regenerates byte-identically: python3 corpus/classes/build_classes.py
 corpus/classes/*/audio/
+# auto-mined AMI clips: built on demand by corpus/expand/fetch_and_label.py, never committed
+corpus/expand/build/
 
 # reference-agent runtime output (regenerates via `make reference`)
 examples/reference-agent/.workspace/
@@ -65,7 +67,7 @@ _atlas_site/
 # local QA/scratch artifacts
 .hotato/
 hotato-output/
-# the CLI's default report filename: `hotato report` with no --out drops these
+# the CLI's default report filename: `hotato check` with no --out drops these
 # in the working directory, so a run at the repo root must not become a commit.
 # The published sample reports live in docs/assets/ and corpus/*/ instead.
 hotato-report.html
@@ -85,15 +87,11 @@ hotato-review.html
 # Internal build/dev notes -- never publish
 implementation-notes/
 
-# TypeScript SDK (sdk/typescript): local install + build output
-sdk/typescript/node_modules/
-sdk/typescript/dist/
-
 # local dev venv used to run the CLI under the SDK test suite
 # (python3 -m venv .v && .v/bin/pip install -e .)
 .v/
 
-# `hotato start --demo` output, when run from the repo root (matches the
+# `hotato check --demo` output, when run from the repo root (matches the
 # literal names in src/hotato/start.py: _SWEEP_JSON/_SWEEP_HTML/_FUNNEL_CARD/
 # _CONTRACTS_DIR/_DEMO_RECORD_DIR)
 hotato-sweep.json
@@ -102,12 +100,19 @@ hotato-no-single-threshold.svg
 hotato-failure-record/
 /contracts/
 
-# Internal SAA artifacts: crown-jewel, never public. Kept out of the public
+# Internal learned-layer artifacts: never public. Kept out of the public
 # repo durably (not just via local .git/info/exclude). Do not remove.
-docs/SAA-BEHAVIOR-CARD.md
-docs/SAA-FIX-POINTER.md
-docs/saa_behavior_card.py
-tests/test_saa_card.py
+docs/*-BEHAVIOR-CARD.md
+docs/*-FIX-POINTER.md
+docs/*_behavior_card.py
+tests/test_*_card.py
 
 # hotato start writes its demo saydo/ output to CWD; ignore it at repo root
 /saydo/
+
+*.pem
+.venv-cloud/
+
+# docker compose settings for the self-hosted console (may hold secrets)
+.env
+bench/.work/

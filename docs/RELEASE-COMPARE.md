@@ -1,13 +1,15 @@
 # `hotato release compare`: diff two releases, per dimension
 
-`hotato release compare BASELINE CANDIDATE` reads two releases from the fleet
+`hotato release compare BASELINE CANDIDATE` (also spelled `hotato prove --release BASELINE CANDIDATE`) reads two releases from the fleet
 registry and reports what moved between them -- `BASELINE` first, `CANDIDATE`
 second. It reports movement only; gating a release on that movement is a
 separate step (a `required_for_release` suite).
 
-Each release is a snapshot recorded by [`hotato suite run`](SUITE-RUN.md).
-Run the same suite twice under two stable `--release` ids in the same
-workspace and registry, then diff them.
+Each release is a snapshot in the fleet registry (default `~/.hotato/fleet`):
+the suite runner records one run per scenario under a release id. Run the same
+suite twice under two stable release ids in the same workspace and registry,
+then diff them. To compare two agent versions on pinned calls without a
+registry, use [`hotato ab`](AB.md).
 
 ## What it reports
 
@@ -49,32 +51,9 @@ hotato release compare reference-agent-v1 reference-agent-rc2
 `--registry PATH` sets the registry home (default `~/.hotato/fleet`);
 `--format {text,json}` picks the output.
 
-## Worked example: two reference-agent releases
+## Output
 
-Record two releases of the reference agent into the same registry and
-workspace, then diff them. The reference example writes to
-`examples/reference-agent/.workspace`, workspace `reference`:
-
-```bash
-cd examples/reference-agent
-
-# record the baseline release
-python run_reference.py --release reference-agent-v1
-
-# edit the scenario / agent_mock fixtures (or point at a changed agent),
-# regenerate, and record the candidate release
-python run_reference.py --generate --release reference-agent-rc2
-
-# diff them (same workspace + registry both runs recorded into)
-hotato release compare reference-agent-v1 reference-agent-rc2 \
-    --workspace reference --registry ./.workspace
-```
-
-Two runs over identical fixtures record byte-identical results, so the diff
-shows all-zero deltas and no status changes. Edit the fixtures between the
-two runs to see movement.
-
-The text output follows this shape (counts here are illustrative placeholders):
+The text output has this shape (the counts are placeholders):
 
 ```
 hotato release compare: baseline reference-agent-v1 -> candidate reference-agent-rc2  (workspace reference)
@@ -102,6 +81,4 @@ all per-scenario status changes:
 
 ## See also
 
-- [SUITE-RUN.md](SUITE-RUN.md) -- records the releases this command diffs.
-- [CONVERSATION-TEST.md](CONVERSATION-TEST.md) -- the per-dimension scorecard model.
-- [WORKSPACE.md](WORKSPACE.md) -- browse the releases and their runs with `hotato serve`.
+- [AB.md](AB.md) -- two agent versions on the same pinned calls, with an interval.

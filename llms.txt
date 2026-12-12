@@ -1,61 +1,87 @@
 # hotato
 
-> Find what broke in your agent calls. Pin it and CI stays red until you fix it.
-> Local call forensics and regression guards for AI agents, on your own machine.
-> Point it at a recording and it prints the incidents it measured -- barge-in,
-> talk-over, dead air, latency -- each with a timestamp, an id, and a
-> self-contained HTML report. Pin one incident and it becomes a portable
-> `.hotato` bundle -- the audio, the frames, the check; `hotato prove` re-runs
-> that evidence in CI and fails the build when it stops holding.
->
-> Timing comes from audio energy over time, one channel per party; say-do reads
-> the transcript for what the agent said it would do, your trace and system of
-> record for what it did. It measures turn timing and say-do, not intent. Any
-> recording works: a mixed channel measures silence timing and says so, while
-> barge-in and talk-over need the two parties on separate channels.
-> Runs offline, MIT, free at any scale, zero required dependencies, and nothing
-> leaves the machine that invokes it. Built to be called by an AI agent
-> mid-task, as a CLI or MCP server: `--format json` on every scoring command,
-> exit codes 0 pass / 1 fail / 2 refuse to guess, one error shape.
+> hotato is an open-source (MIT) Python CLI and MCP server for testing voice agents: it finds barge-in, talk-over, dead air and latency in call recordings, and fails CI until a pinned fix holds.
+> Your voice agent talks over people. hotato has the timestamps. It finds where on your real calls, names the setting to change, and proves the fix in CI.
+> Barge-in and talk-over need the caller and the agent on separate channels (a two-channel recording); a mono recording gets silence timing (dead air, latency gaps).
+> Use it for: voice agent testing, voice AI evals, simulated callers, red teaming, CI regression tests, barge-in and talk-over detection, dead air and latency, Vapi / Retell / Twilio / LiveKit / Pipecat calls, and an MCP server for Claude Code and Cursor.
 >
 > This file is the machine-readable index: what hotato measures, what it
 > returns, and where the docs are. For the full command surface, run `hotato
 > describe --format json`, generated from your own install's argparse tree.
 >
-> Version 1.20.0
+> Version 2.3.0
+
+## What it measures
+
+Point it at a recording and it prints the incidents it measured -- barge-in,
+talk-over, dead air, latency -- each with a timestamp, an id, and a
+self-contained HTML report. Pin one incident and it becomes a portable
+`.hotato` bundle -- the audio, the frames, the check; `hotato prove` re-runs
+that evidence in CI and fails the build when it stops holding.
+
+Timing comes from audio energy over time, one channel per party. It measures
+turn timing, not intent. Any recording works: a mixed channel measures silence
+timing and says so, while barge-in and talk-over need the two parties on
+separate channels. A recording with the caller on one channel and the agent on
+the other is a two-channel recording; the caller is read from the left channel
+unless you pass `--caller-channel right`.
+
+Free, MIT, free at any scale, zero required dependencies. Recordings are scored
+locally and offline; hotato connects out only to services you configure (your
+voice platform, your alert channel; every path is listed in docs/EGRESS.md).
+Built to be called by an AI agent mid-task, as a CLI: `--format json` on every
+scoring command, exit codes 0 pass / 1 fail / 2 refuse to guess, one error
+shape.
+
+On a hosted Vapi or Retell assistant, `hotato prove` re-scores a recording, not
+the live assistant: make the change, place the call again, pull the new
+recording and pin it as a new contract (docs/RECAPTURE.md). Automatic replay
+(`--replay-agent`) needs an agent CI can run: LiveKit, Pipecat or a local
+process.
+
+Hosted dashboards and managed test runs instead of a local CLI: see
+docs/COMPARE.md.
 
 ## Start here
 
-- Install: `pip install hotato` (or `uvx hotato ...` for zero-install).
-- One recording to an incident list: `hotato autopsy ./call.wav`.
-- Agent wiring a repo: AGENTS.md (the safe, ordered recipe + the machine contract).
+- Install: `uv tool install hotato` (or `pipx install hotato`; `uvx hotato ...` for zero-install;
+  `pip install hotato` only inside a virtualenv, PEP 668). Check `hotato --version`.
+- One recording to an incident list: `hotato check ./call.wav`.
+- Agent wiring a repo: AGENTS.md (when to use it, the loop, output, exit codes).
+- MCP server: `uvx hotato-mcp` (or `uvx --from hotato hotato-mcp`); stdio,
+  standard library only. Tools: `check`, `scan`, `pin`, `prove`, `init`, then
+  `simulate`, `scenario`, `judge`, `redteam`, `load`, `improve`, `monitor` and
+  `ui`, each listed only when its command is installed and each returning the
+  command's `--format json` output with its exit code. Remote targets and paid
+  phone calls stay off until you set `HOTATO_MCP_ALLOW_REMOTE_TARGET=1` or
+  `HOTATO_MCP_ALLOW_TELEPHONY=1`; alerts go out only when the call passes
+  `send_alerts=true` and the operator has set a destination.
+- Claude Code plugin, two separate commands: `/plugin marketplace add attenlabs/hotato`, then
+  `/plugin install hotato@hotato`. Agent Skills: skills/.
+- Each command's JSON keys: `src/hotato/schema/output.v1.json`.
 - Human quickstart and scope: README.md.
 - The whole command surface, machine-readable: `hotato describe --format json`.
 
-## The loop, five commands
+## The core loop
 
-- `hotato autopsy RECORDING` -- one call in, every measured incident out
-  (barge-in, talk-over, dead air, latency), plus a self-contained HTML incident
-  report. Deterministic on dual-channel audio; best-effort with a measured
-  confidence on mono. docs/AUTOPSY.md
-- `hotato scan DIRECTORY` -- the folder health report: the Voice Stability
-  Score out of 100 (dual-channel calls with no critical incident), counts by
-  category, worst calls, recurrence states, per-call reports. docs/AUTOPSY.md
-- `hotato <stack> health` -- `vapi`, `retell`, `bland`, `synthflow`, or
-  `millis`: list your recent calls on the platform, pull each recording, check
-  every one, print the health report. You never touch a WAV. Credentials
-  resolve from `--api-key`, then the `hotato connect` store, then the stack's
-  env var. docs/AUTOPSY.md, docs/CONNECT.md, docs/ADAPTER-STATUS.md
-- `hotato pin apx-<id>#<rank>` -- the incident id autopsy printed becomes a
-  portable `.hotato` failure contract: audio, frames, check. docs/CONTRACTS.md
-- `hotato prove --contracts contracts/` -- composes everything you already ran
-  (pinned checks, suites, before/after runs) into one proof: it passes only
-  when every one passed, and a check whose evidence cannot back its claim exits
-  non-zero as inconclusive, so CI never reads "could not tell" as green.
+Generated from `hotato describe --format json` (`core_loop`). Details:
+docs/AUTOPSY.md, docs/CONNECT.md, docs/CONTRACTS.md, docs/ADAPTER-STATUS.md.
 
-The deep toolkit lives under `hotato lab`, by job: check the audio, then score
-the call (trust, run), grade a transcript (assert, rubric), add trace evidence
-(trace), run scripted tests (simulate, suite), run the control plane (fleet).
+<!-- core-loop:begin (generated by scripts/sync_core_loop.py from `hotato describe`) -->
+1. `hotato check --demo --platform vapi` -- a finding on a bundled call and the setting to change
+2. `hotato check ./call.wav` -- your own two-channel call recording
+3. `hotato scan --from vapi` -- or pull recent calls from Vapi, Retell or Twilio
+4. `hotato pin apx-<id>` -- pin the finding as a contract in your repo
+5. `hotato prove --contracts contracts` -- the CI check; the GitHub Action runs it on every pull request
+<!-- core-loop:end -->
+
+`hotato check` and `hotato scan --from <stack>` print the incident ids that `pin`
+takes; `prove` passes only when every stored check passed, and a check whose
+evidence cannot back its claim exits non-zero as inconclusive, so CI never reads
+"could not tell" as green.
+
+Commands removed in hotato 2.0 print one line naming what replaced them; the list is
+docs/RETIRED.md.
 
 ## The evidence contract: four tiers, one policy
 
@@ -85,9 +111,6 @@ label exactly. Re-run it:
 `PYTHONPATH=src python3 -m hotato.benchmark --scenarios corpus/real/scenarios --audio corpus/real/audio`.
 Method: docs/BENCHMARK.md. Provenance and caveats: corpus/real/README.md.
 
-The model judge is advisory: it reports in its own section, labelled as such in
-every report, and gates an exit code only when you ask (`rubric run --gate`).
-
 ## What it returns
 
 A single JSON envelope (schema `https://hotato.dev/schema/envelope.v1.json`,
@@ -104,7 +127,7 @@ json` output against them offline. The envelope carries `schema_version` and
 
 Structured errors (missing, mono, mismatched, or not-found file; unknown suite;
 ambiguous input mode; a well-formed input with no scorable event) share one
-shape across the CLI and the MCP tool: schema
+shape across the CLI: schema
 `https://hotato.dev/schema/error.v1.json`, `ok: false`, a stable `error_code`,
 and an actionable `message` -- never a raw uncaught exception.
 
@@ -134,10 +157,6 @@ gave it.
   no transcription in the timing path, no emotion detection.
 - Two separate channels are the gold reference and make overlap a fact of the
   recording. Mono runs through the tiers above.
-- A timestamped transcript is also a full input: `hotato assert run
-  --transcript call.transcript.json --assertions assertions.yaml` scores the
-  words with no audio (phrase, PII, entity accuracy, latency). A PII hit
-  reports the detector, the turn, and the role, and never echoes the value.
 
 ## The voice failure atlas (hotato.dev/atlas/)
 
@@ -164,21 +183,23 @@ build an outreach list.
 
 - README.md: quickstart and scope.
 - AGENTS.md: the machine contract for an agent wiring a repo.
+- skills/: three Agent Skills (find the talk-over, pin and prove a fix, add
+  the CI check); plugins/hotato/ bundles them with the MCP server.
 - docs/GETTING-STARTED.md: first touch to a CI gate, five steps.
-- docs/AUTOPSY.md: `autopsy`, `scan`, the platform health commands, and `pin`.
+- docs/AUTOPSY.md: `check`, `scan --from`, and `pin`.
 - docs/EVIDENCE-CONTRACT.md: the four-tier evidence policy, stated once.
 - docs/CONTRACTS.md: the portable, CI-enforced `<id>.hotato` failure contract.
 - docs/CI.md: the GitHub PR check and the `hotato init ci` gate configs.
-- docs/MCP.md: the hotato MCP server and copy-paste client configs. Start it
-  with `uvx --from "hotato[mcp]" hotato-mcp`: `--from` names the package that
-  provides the command, and the `[mcp]` extra adds the MCP SDK it imports.
+- docs/REPLAY.md: `prove --replay-agent`: replay a pinned caller
+  against the agent under test so the PR stays red until the call passes.
+- docs/RETIRED.md: every command removed in hotato 2.0 and what replaced it.
 - docs/CONNECT.md: connect-once bulk pull across your own calls, per-stack
   credentials.
 - docs/ADAPTER-STATUS.md: the per-stack map, each with its verified endpoint.
 - METHODOLOGY.md: exactly how every number is computed.
 - docs/BENCHMARK.md: the AMI benchmark method; corpus/real/README.md: its
   provenance and caveats.
-- docs/API.md and docs/SDK.md: the Python API and the typed SDK.
+- docs/API.md: the Python API.
 - llms-full.txt: the full text of every doc above, concatenated, for a
   single-fetch agent context dump. Built by `scripts/build_llms_full.py`.
 - CITATION.cff: how to cite hotato.

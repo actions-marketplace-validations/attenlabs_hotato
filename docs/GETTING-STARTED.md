@@ -1,116 +1,164 @@
 # Getting started
 
-One path, no forks: from first touch to a CI gate that guards every pull request.
-Follow the five steps in order. Each command prints the exact next command, so
-you can chain the whole loop from what hotato tells you.
+One path, no forks: from first touch to a CI gate that guards every pull request,
+in the same five steps as the README quickstart. A first finding takes under a
+minute: the install takes about 5 s and the demo check 0.4 s.
 
 The transcript passed and the call still failed: the agent talked over the caller,
 ran through the interruption, or left a beat of dead air handing the floor back.
 None of that is in the words. Hotato scores the turn timing between the two voices
-of a recording, freezes one caught moment as a contract, and re-runs it in CI.
-
-## Install
-
-Zero install, run it now:
-
-```bash
-uvx hotato start --demo
-```
-
-Keep it around for daily use:
-
-```bash
-pipx install hotato        # or: uv tool install hotato, or: pip install hotato
-```
-
-Scoring needs two separate channels (caller on one, agent on the other). A mono
-or mixed export is refused: marked NOT SCORABLE, exit 2. Check a file before
-you score it with `hotato trust --stereo call.wav`.
+of a recording, pins one caught moment as a contract, and re-runs it in CI.
 
 ## The five steps
 
-### 1. See it catch a failure
+### 1. Install
 
 ```bash
-hotato start --demo
+uv tool install hotato
 ```
 
-Sweeps the two bundled demo calls, builds one failure contract, and runs one
-say-do check: the agent said the refund was sent; the trace decides. Exits 0
-because setup finished; `hotato contract verify contracts/` exits 1 by design.
+No uv: `pipx install hotato`. No install: `uvx hotato ...`. `pip install hotato` only inside a virtualenv (Ubuntu and Debian refuse it outside one, PEP 668).
+`hotato --version` should print the current release; an older one means an earlier install is first on PATH: remove it.
 
-### 2. Score your own recording
+No account; everything below runs offline until you pull from a platform.
+
+### 2. Try the demo
 
 ```bash
-hotato investigate ./call.wav
+hotato check --demo --platform vapi
 ```
 
 ```console
-hotato investigate [run 1]: call.wav
-  input health: eligible for scan
-  verdict path: eligible (a labeled event here can carry a yield/hold verdict)
-  most likely failure (top-ranked candidate):
-    [1] t=7.63s agent_stop_no_caller  trailing_silence_sec=0.37, caller_proximity_sec=0.5
-  next: label it (use --expect hold instead if the agent was right to keep talking):
-    hotato investigate label '.hotato/investigate-state.json#1' --expect yield
+hotato check: fd-01-missed-interruption.example.wav  (6.5s, 2 channels, stereo)
+  channels: caller = left (channel 0), agent = right (channel 1); the default; no voice platform documents the order, so check it once
+  [CRITICAL] BARGE-IN       t=2.00s  overlap=2.48s  agent did not go silent within 3.0s
+      the caller took the floor and the agent kept talking over them for 2.48 s without going quiet within 3.0 s
+      change vapi: lower stopSpeakingPlan.voiceSeconds to 0.1 s; talked over the caller for 2.48 s without stopping, so the stop threshold is too high
+  1 incident: 1 critical, 0 warning
+  report: hotato-output/autopsy-apx-6b6440627a76.html
+  pin: apx-6b6440627a76  (incidents apx-6b6440627a76#1..#1)
 ```
 
-Hotato ranks the timing moments, marks the top one `most likely failure`, and
-hands you one command to label it. It reads timing, not intent. Have a provider
-call id instead of a WAV? `hotato investigate --stack vapi --call-id <id>` pulls
-it first, then ranks the same way.
+A bundled call where the caller cuts in at 2.00 s and the agent talks over them
+for 2.48 s. The check prints the finding, writes the HTML report, and prints the
+id step 4 pins. It exits 0: the demo is setup, not a gate.
+Open the `report:` file in a browser to see both tracks and the talk-over.
+`check` writes `hotato-output/` into the current folder.
 
-### 3. Commit the catch as a regression
-
-Yield means the agent should have stopped for the caller. Hold means it was
-right to keep talking through a backchannel or noise. The label is yours;
-hotato measures whether the timing matched it.
+### 3. Find: check your own call, or pull one
 
 ```bash
-hotato investigate label '.hotato/investigate-state.json#1' --expect yield
+hotato check path/to/your-call.wav --platform vapi
 ```
 
-```console
-created hotato contract: call-8s-yield
-  dir:      contracts/call-8s-yield.hotato
+A two-channel recording has the caller on one track and the agent on the other.
+That is what lets hotato tell who was speaking, so talk-over and missed
+barge-in need it. A mono file (one track) still runs: it measures dead air and
+slow replies, and those findings cannot be pinned. A stereo file whose two
+tracks carry the same audio is refused as NOT SCORABLE (exit 2), because caller
+and agent cannot be told apart. Check a file before you score it with
+`hotato check call.wav --trust-only`.
+
+WAV reads natively; MP3, M4A, FLAC and Ogg are converted with `ffmpeg`, which
+must be installed.
+
+hotato assumes the caller is the left channel (0). If your stack records the
+caller on the right, add `--caller-channel right`; the report warns when a
+recording looks swapped.
+
+Or pull recent calls from Vapi, Retell or Twilio and write the health report:
+
+```bash
+hotato scan --from vapi      # or --from retell, --from twilio
+```
+
+Export the platform's API key first (`VAPI_API_KEY`, `RETELL_API_KEY`, or
+`TWILIO_ACCOUNT_SID` and `TWILIO_AUTH_TOKEN`), or store it once with
+`hotato connect`. Every talk-over, missed barge-in, dead-air gap and latency
+spike is listed with its timestamp and an id.
+
+### 4. Pin: turn the finding into a contract
+
+```bash
+hotato pin apx-6b6440627a76
+```
+
+```text
+hotato pin: apx-6b6440627a76#1 -> BARGE-IN at t=2.00s in fd-01-missed-interruption.example.wav
+  expect: yield (from the incident kind; pass --expect yield|hold to decide yourself)
+  limits:   yield within 1.5 s, talk-over at most 1.5 s (--max-time-to-yield / --max-talk-over to change)
+created hotato contract: pin-6b6440627a76-1-barge-in
+  dir:      contracts/pin-6b6440627a76-1-barge-in.hotato
   expect:   yield
+  scorable: yes
+  label:    asserted (reviewer=unsigned; no signing key configured, so this is an operator-asserted expectation, not a cryptographically signed human label)
   passed:   False
-  measured: did_yield=False seconds_to_yield=n/a talk_over=0.00s
-next:
-  hotato contract verify contracts
-
-open the pull request that adds it to your repo's CI gate:
-  hotato pr create --fixtures contracts/call-8s-yield.hotato --repo OWNER/REPO --title 'Add hotato contract call-8s-yield'
+  measured: did_yield=False seconds_to_yield=n/a talk_over=2.50s
+  vs check: check printed overlap=2.48s (inside the caller's burst); the contract's talk_over=2.50s runs from the caller's onset to the agent's yield or the window end, and is the number prove re-checks
 ```
 
-The contract bundle is content-addressed: the clipped audio, the frame-level
-evidence, the policy, and its own attestation, committed byte-identical.
+`passed: False` is expected: the contract records a call that failed. No
+signing key is needed; without one the label is marked `asserted`. The two
+talk-over figures differ because they are two measurements: `check` counts the
+overlap inside the caller's burst (2.48 s); the contract counts from the
+caller's onset to the agent's yield, and that is the number `prove` re-checks.
 
-### 4. Open the pull request
+This writes `contracts/pin-6b6440627a76-1-barge-in.hotato`. The contract bundle
+is content-addressed: the clipped audio, the frame-level evidence, the policy,
+and its own attestation. Commit it:
 
 ```bash
-hotato pr create --fixtures contracts/call-8s-yield.hotato --repo OWNER/REPO --title 'Add hotato contract call-8s-yield'
+git add contracts/
+git commit -m 'Pin the demo talk-over as a hotato contract'
 ```
 
-Stages the bundle byte-identical under `tests/hotato/contracts/` and opens the
-PR. It is a dry run by default; add `--yes` to run git and gh.
-
-### 5. Let the gate re-run the evidence
+### 5. Prove: the check, then the GitHub Action
 
 ```bash
-hotato contract verify contracts/
+hotato prove --contracts contracts
 ```
 
-```console
-hotato contract verify: contracts (1 contract)
-  [FAIL] call-8s-yield (expect yield): did_yield=False seconds_to_yield=n/a talk_over=0.00s | integrity: intact
-  0/1 contracts pass; exit_code=1
-  These contracts pin known failures. Each stays red until you fix the agent and recapture the call, the same way a snapshot test stays red until you update the snapshot.
-  Path to green: fix the agent, then recapture with `hotato drive <bundle>` (vapi/twilio), or the manual path in docs/RECAPTURE.md.
+```text
+FAIL (FROZEN CLIP): this re-scored the frozen clip; it did not test your agent.
+  lane       verdict  counts
+  contracts  fail     contracts=1 passed=0 failed=1 tampered=0 refused=0 assertions_failed=0
 ```
 
-This re-measures the stored evidence deterministically. It is the CI gate: exit 0
-pass, exit 1 fail.
+On its own this re-scores the frozen recording, so it stays red. To see it go
+green, replay the pinned caller against the bundled stand-in agent, which
+yields to the caller ([`REPLAY.md`](REPLAY.md)):
+
+```bash
+hotato prove --contracts contracts --replay-agent 'cmd:python -m hotato.demo_agent --fixed'
+```
+
+If `python` is not found, use `python3` or the interpreter hotato was
+installed with; `hotato pin` prints the exact command. Use `--buggy` instead
+of `--fixed` for a stand-in that keeps talking: the contract stays red. To test your own agent, put the command that runs it in
+place of the stand-in. `check` writes `hotato-output/` and `prove` writes
+`.hotato/`; add both to `.gitignore` and commit `contracts/`.
+
+This re-measures the stored evidence deterministically: exit 0 pass, exit 1
+while the failure reproduces. Run the same check on every pull request with the
+GitHub Action:
+
+```yaml
+# .github/workflows/voice-qa.yml
+on: [pull_request]
+jobs:
+  hotato:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: attenlabs/hotato@v2.3.0
+        with:
+          contracts: contracts/
+          hotato-version: 2.3.0
+```
+
+Add `comment-pr: true` (with `pull-requests: write`) for one pull request
+comment, updated in place. The commit-SHA pin and the other inputs are in
+[`CI.md`](CI.md).
 
 ## When the gate is red
 
@@ -119,14 +167,23 @@ reading, the way a snapshot test stays red until you update the snapshot. The
 audio is frozen, so the gate turns green once you fix the agent and recapture the
 call. Until then the red names one moment on one call, waiting for review.
 
-To get to green, fix the agent, then recapture:
+To get to green, fix the agent, then replay the pinned caller against it, in CI
+on every push:
 
 ```bash
-hotato drive <bundle>        # re-run a fresh call against the live agent (vapi/twilio)
+hotato prove --contracts contracts/ --replay-agent 'cmd:python agent.py --replay'
 ```
 
-`hotato drive` originates a new call for vapi and twilio and reports a before and
-after verdict. For every other stack, or by hand, follow [`RECAPTURE.md`](RECAPTURE.md).
+Replay streams the contract's caller channel into the agent under test, records
+the new call and scores it with the same policy: red while the agent still fails
+the moment, green once it does not ([`REPLAY.md`](REPLAY.md)).
+
+On a hosted Vapi or Retell assistant, `prove` re-scores a recording, not your
+live assistant, so the gate stays red until a new recording is scored: make the
+change, place the call again, pull the new recording (`hotato scan --from vapi
+--call-id <new id>`, or `--from retell`) and follow
+[`RECAPTURE.md`](RECAPTURE.md). Automatic replay needs an agent that CI can run:
+LiveKit, Pipecat or a local process (`--replay-agent`).
 
 ## Reference
 
@@ -147,7 +204,6 @@ what ships in the repo:
 
 - [`scenarios/browser-vs-pstn.md`](scenarios/browser-vs-pstn.md): passes in the browser, fails on the phone; score the same moment clean and codec-degraded.
 - [`latency-waterfall.md`](latency-waterfall.md): perceived latency worse than the dashboard; the per-hop waterfall from your traces.
-- [`scenarios/load-and-recovery.md`](scenarios/load-and-recovery.md): breaks under concurrent call load; the evidence-preserving load staircase.
 - [`scenarios/dtmf-verification.md`](scenarios/dtmf-verification.md): verifying DTMF from the evidence your pipeline logs.
 - [`scenarios/echo-self-interruption.md`](scenarios/echo-self-interruption.md): the agent interrupts itself; TTS bleed measured and gated.
 - [`scenarios/false-interruption-replay.md`](scenarios/false-interruption-replay.md): stops talking on "mhm"; pin the false yield as a CI contract.

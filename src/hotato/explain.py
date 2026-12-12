@@ -8,7 +8,7 @@ evidence cannot support picking one cause, a refusal instead of a guess.
 
 Three input shapes, auto-detected from the one argument:
 
-* a finished run envelope (``hotato run --format json > result.json``);
+* a finished run envelope (``hotato run --suite barge-in --format json > result.json``);
 * a sweep/analyze candidate ref (``hotato-sweep.json#N`` or
   ``hotato-sweep.json#call_id:N``), the same ref
   :func:`hotato.fixture.parse_candidate_ref` resolves. A candidate carries no
@@ -56,6 +56,7 @@ from . import fixture as _fixture
 from . import report as _report
 from . import trace as _trace
 from . import trust as _trust
+from .attribution import footer_html as _attribution_footer
 from .diagnose import OPPOSITE_RISK
 from .errors import open_regular as _open_regular
 from .fixplan import ENGAGEMENT_CONTROL_FIX
@@ -74,8 +75,8 @@ FAILURE_LAYER = "turn_taking"
 _INPUT_KINDS = ("run_envelope", "sweep_candidate", "contract_bundle")
 
 _NO_TRACE_UNKNOWN = (
-    "no client-side playout trace attached to this contract (hotato trace "
-    "ingest/attach); TTS-cancellation lag, transport latency, and VAD "
+    "no client-side playout trace attached to this contract (a "
+    "hotato.voice_trace.v1 file); TTS-cancellation lag, transport latency, and VAD "
     "smoothing remain indistinguishable from timing alone"
 )
 
@@ -104,7 +105,7 @@ def explain(source: str) -> dict:
     if not source:
         raise ValueError(
             "provide a result to explain: a run envelope (hotato run "
-            "--format json > result.json), a sweep/analyze candidate ref "
+            "--suite barge-in --format json > result.json), a sweep/analyze candidate ref "
             "(hotato-sweep.json#N), or a contract bundle directory "
             "(<id>.hotato)"
         )
@@ -238,7 +239,7 @@ def _classify_diagnosis(d: dict, *, coverage: dict, funnel: bool) -> dict:
     opposite_risk = risk_info["why"] if risk_info else None
     unknowns = [
         "the live platform config was not inspected (no --stack/target was "
-        "given to hotato explain); the exact from/to value is unknown",
+        "given to hotato check --explain); the exact from/to value is unknown",
     ]
     evidence_against = []
     if risk_info and coverage.get(risk_info["coverage_key"]):
@@ -329,8 +330,8 @@ def _explain_run_envelope(path: str) -> dict:
 
     top_unknowns = [
         "no client-side playout trace attached (voice traces are only "
-        "available on contract bundles created with hotato contract create "
-        "+ hotato trace attach)",
+        "available on contract bundles that carry "
+        "traces/voice_trace.jsonl)",
     ]
 
     return {
@@ -542,8 +543,8 @@ def _explain_contract_bundle(path: str) -> dict:
                         "from a contract bundle alone",
                     ],
                     safe_next_action=(
-                        "re-run the original recording through hotato run "
-                        "--dump-frames or hotato diagnose on the full run "
+                        "re-run the original recording through hotato check "
+                        "WAV --format csv --out DIR (frames.csv) or hotato check --diagnose on the full run "
                         "envelope this contract came from to rule out echo "
                         "bleed and ambient noise"
                     ),
@@ -581,7 +582,7 @@ def _explain_contract_bundle(path: str) -> dict:
                         "safely",
                     ],
                     safe_next_action=(
-                        "attach a voice trace (hotato trace ingest/attach) "
+                        "attach a voice trace (hotato.voice_trace.v1) "
                         "before tuning, or instrument the yield path"
                     ),
                 ))
@@ -641,7 +642,7 @@ def _explain_contract_bundle(path: str) -> dict:
 
 def render_text(explanation: dict) -> str:
     lines = [
-        f"hotato explain [{explanation.get('input_kind')}] "
+        f"hotato check --explain [{explanation.get('input_kind')}] "
         f"source={explanation.get('source')}",
     ]
     b = explanation.get("battery")
@@ -774,5 +775,5 @@ def render_html(explanation: dict) -> str:
         "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         f"<title>{title}</title>"
-        f"<style>{_report._CSS}</style></head><body>{body}</body></html>\n"
+        f"<style>{_report._CSS}</style></head><body>{body}{_attribution_footer()}</body></html>\n"
     )

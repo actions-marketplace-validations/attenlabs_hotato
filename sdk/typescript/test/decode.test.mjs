@@ -90,39 +90,6 @@ test("contract-verify fixture, exit 1: per-contract results decode", () => {
   assert.equal(result.assertions, null);
 });
 
-test("counterexample-compile fixture, exit 0: one_minimal capsule decodes", () => {
-  /** @type {import("../dist/index.js").CounterexampleCompileResult} */
-  const compiled = decodeCliJson(outcome("counterexample-compile.json", 0));
-  assert.equal(compiled.kind, "counterexample-compile");
-  assert.equal(compiled.exit_code, 0);
-  assert.equal(compiled.minimality, "one_minimal");
-  assert.equal(compiled.target.assertion_id, "refund-posted");
-  assert.equal(compiled.target.authority, "deterministic");
-  assert.equal(compiled.target.required_status, "FAIL");
-  assert.equal(compiled.target.failure_atom.code, "state-field-value-mismatch");
-  assert.ok(compiled.reduction.final.bytes < compiled.reduction.initial.bytes);
-  assert.equal(compiled.reduction.termination, "one_minimal");
-  assert.ok(compiled.output.endsWith(".hotato-repro"));
-});
-
-test("counterexample-compile fixture, exit 1: budget_exhausted still resolves", () => {
-  /** @type {import("../dist/index.js").CounterexampleCompileResult} */
-  const compiled = decodeCliJson(outcome("counterexample-compile-budget.json", 1));
-  assert.equal(compiled.exit_code, 1);
-  assert.equal(compiled.minimality, "budget_exhausted");
-  assert.equal(compiled.reduction.budget, 5);
-});
-
-test("counterexample-verify fixture: verified capsule decodes", () => {
-  /** @type {import("../dist/index.js").CounterexampleVerifyResult} */
-  const verified = decodeCliJson(outcome("counterexample-verify.json", 0));
-  assert.equal(verified.kind, "counterexample-verify");
-  assert.equal(verified.ok, true);
-  assert.equal(verified.status, "verified");
-  assert.equal(verified.minimality, "one_minimal");
-  assert.equal(verified.evaluator_match, true);
-});
-
 test("refusal fixtures, exit 2: RefusalError carries the parsed envelope", () => {
   for (const [name, errorCode] of [
     ["refusal-usage-error.json", "usage_error"],

@@ -12,7 +12,7 @@ Ref forms:
   apx-<12hex>#<rank>   one specific incident (the rank the autopsy printed)
   apx-<12hex>          the call's top critical incident
 
-Resolution is offline, from the autopsy envelope ``hotato autopsy`` /
+Resolution is offline, from the autopsy envelope ``hotato check`` /
 ``hotato scan`` persisted (``autopsy-<id>.json`` under ``./hotato-output/``,
 or ``--from DIR``). Fail-closed identity check before delegating: the
 envelope names the source recording, and the CURRENT file's bytes must
@@ -50,6 +50,7 @@ from typing import Optional
 
 from . import autopsy as _autopsy
 from . import trust as _trust
+from ._engine.score import ScoreConfig as _ScoreConfig
 from .errors import open_regular as _open_regular
 
 __all__ = [
@@ -63,6 +64,18 @@ __all__ = [
 
 DEFAULT_FROM_DIR = _autopsy.OUT_DIR
 DEFAULT_OUT_DIR = "contracts"
+
+# Timing limits a pin saves into the contract (yield contracts only), so a
+# very late yield fails instead of passing. Derived from the scorer's own
+# policy constant: the scorer looks for a yield for ``max_search_sec`` (3.0 s)
+# after the caller takes the floor, and a pin allows half of that. Override
+# per pin with --max-time-to-yield / --max-talk-over; docs/CONTRACTS.md.
+DEFAULT_MAX_TIME_TO_YIELD_SEC = _ScoreConfig().max_search_sec / 2.0
+DEFAULT_MAX_TALK_OVER_SEC = DEFAULT_MAX_TIME_TO_YIELD_SEC
+
+# The agent target for your own agent; the pin hint shows the bundled stand-in
+# (hotato.demo_agent) so the first command it prints actually runs.
+REPLAY_AGENT_PLACEHOLDER = "cmd:<command speaking hotato.replay.v1>"
 
 # scan candidate kind -> the default expect decision. The two overlap kinds
 # are the floor-holding events the yield/hold contract vocabulary expresses;
@@ -108,7 +121,7 @@ def parse_pin_ref(ref: str):
         raise ValueError(
             f"{ref!r} is not an autopsy ref; use apx-<12hex>#<rank> for one "
             "incident or apx-<12hex> for the call's top critical incident "
-            "(the ids hotato autopsy prints on its pin: line)"
+            "(the ids hotato check prints on its pin: line)"
         )
     rank = int(m.group(2)) if m.group(2) else None
     if rank is not None and rank < 1:
@@ -124,7 +137,7 @@ def _load_envelope(apx: str, from_dir: str) -> dict:
     if not os.path.isfile(env_path):
         raise ValueError(
             f"unknown autopsy id {apx}: no stored envelope at {env_path!r}. "
-            "Run hotato autopsy RECORDING (or hotato scan DIR) first, or "
+            "Run hotato check RECORDING (or hotato scan DIR) first, or "
             "pass --from DIR pointing at the output directory that holds "
             "its autopsy-<id>.json"
         )
@@ -134,14 +147,14 @@ def _load_envelope(apx: str, from_dir: str) -> dict:
     except (OSError, ValueError) as exc:
         raise ValueError(
             f"the autopsy envelope {env_path!r} is not readable JSON "
-            f"({exc}); re-run hotato autopsy on the recording to rewrite it"
+            f"({exc}); re-run hotato check on the recording to rewrite it"
         ) from exc
     if (not isinstance(doc, dict) or doc.get("kind") != "autopsy"
             or doc.get("id") != apx
             or not isinstance(doc.get("incidents"), list)):
         raise ValueError(
             f"{env_path!r} is not the autopsy envelope for {apx}; re-run "
-            "hotato autopsy on the recording to rewrite it"
+            "hotato check on the recording to rewrite it"
         )
     return doc
 
@@ -178,6 +191,8 @@ def run_pin(
     contract_id: Optional[str] = None,
     reviewer: Optional[str] = None,
     force: bool = False,
+    max_time_to_yield_sec: Optional[float] = None,
+    max_talk_over_sec: Optional[float] = None,
 ) -> dict:
     """Resolve ``ref`` against the stored autopsy envelope, re-check the
     source recording's bytes against the content-derived id, and delegate
@@ -197,7 +212,7 @@ def run_pin(
             f"{apx}#{rank} was measured best-effort on a mono (one-channel) "
             "recording; a contract requires the two-channel deterministic "
             "path (caller and agent on separate channels). Export a "
-            "two-channel recording, re-run hotato autopsy, and pin from "
+            "two-channel recording, re-run hotato check, and pin from "
             "that output."
         )
 
@@ -205,19 +220,24 @@ def run_pin(
     if not source_path:
         raise ValueError(
             f"the envelope for {apx} carries no source path; re-run "
-            "hotato autopsy on the recording to rewrite it, then pin again"
+            "hotato check on the recording to rewrite it, then pin again"
         )
     if not os.path.isfile(source_path):
         raise ValueError(
             f"the source recording {source_path!r} named by the {apx} "
             "envelope is not a file on this machine; restore it (or re-run "
-            "hotato autopsy where the recording lives) and pin again"
+            "hotato check where the recording lives) and pin again"
         )
-    if _autopsy.autopsy_id(source_path) != apx:
+    mapping = doc.get("channel_mapping") or {}
+    caller_ch = mapping.get("caller_channel")
+    caller_ch = 0 if caller_ch is None else int(caller_ch)
+    agent_ch = mapping.get("agent_channel")
+    agent_ch = (0 if caller_ch == 1 else 1) if agent_ch is None else int(agent_ch)
+    if _autopsy.autopsy_id(source_path, caller_ch) != apx:
         raise ValueError(
             f"the recording {source_path!r} changed since the autopsy: its "
             f"bytes no longer hash to {apx}, so this pin would bind a "
-            "different call. Re-run hotato autopsy on the recording and pin "
+            "different call. Re-run hotato check on the recording and pin "
             "from the fresh output."
         )
     # Re-derive input health from the recording itself, not from the stored
@@ -229,7 +249,8 @@ def run_pin(
     # callers hand it short clips), so the full input-health gate belongs
     # here -- on the same bytes the content-derived id was just verified
     # against.
-    trust_rep = _trust.trust_report(source_path)
+    trust_rep = _trust.trust_report(
+        source_path, caller_channel=caller_ch, agent_channel=agent_ch)
     if not trust_rep.get("scorable"):
         raise ValueError(_trust.not_scorable_message(source_path, trust_rep))
 
@@ -241,6 +262,19 @@ def run_pin(
     if chosen not in ("yield", "hold"):
         raise ValueError(f"--expect must be 'yield' or 'hold', got {expect!r}")
 
+    if chosen == "yield":
+        if max_time_to_yield_sec is None:
+            max_time_to_yield_sec = DEFAULT_MAX_TIME_TO_YIELD_SEC
+        if max_talk_over_sec is None:
+            max_talk_over_sec = DEFAULT_MAX_TALK_OVER_SEC
+        for flag, val in (("--max-time-to-yield", max_time_to_yield_sec),
+                          ("--max-talk-over", max_talk_over_sec)):
+            if not (val > 0):
+                raise ValueError(f"{flag} must be a positive number of seconds")
+    elif max_time_to_yield_sec is not None or max_talk_over_sec is not None:
+        raise ValueError("--max-time-to-yield and --max-talk-over bound a "
+                         "yield; they do not apply to --expect hold")
+
     cid = contract_id or f"pin-{apx[4:]}-{rank}-{inc['kind_key']}"
     result = _contract.create_contract(
         stereo=source_path,
@@ -250,6 +284,10 @@ def run_pin(
         out_dir=out_dir,
         candidate_ref=f"{apx}#{rank}",
         candidate_kind=scan_kind,
+        caller_channel=caller_ch,
+        agent_channel=agent_ch,
+        max_time_to_yield_sec=max_time_to_yield_sec,
+        max_talk_over_sec=max_talk_over_sec,
         reviewer_principal=reviewer,
         force=force,
     )
@@ -263,9 +301,49 @@ def run_pin(
         "source": doc.get("source"),
         "expect": chosen,
         "expect_source": "--expect" if expect else "incident kind",
+        "max_time_to_yield_sec": max_time_to_yield_sec,
+        "max_talk_over_sec": max_talk_over_sec,
+        # what check printed for this moment, kept beside the contract's own
+        # measurement so the two numbers are never read as a disagreement
+        "check_overlap_sec": (inc.get("measurements") or {}).get("overlap_sec"),
     }
     result["prove"] = f"hotato prove --contracts {shlex.quote(out_dir)}"
+    from .demo_agent import demo_replay_target
+    result["prove_replay"] = (
+        f"{result['prove']} --replay-agent "
+        f"{shlex.quote(demo_replay_target('--fixed'))}")
     return result
+
+
+def _measure_note(result: dict) -> list:
+    """One line when check's overlap and the contract's talk-over differ for
+    the same moment. They are two measurements, not a disagreement: check
+    counts the overlap inside the caller's own burst of speech; the contract
+    counts talk-over from the caller's onset to the agent's yield (or the end
+    of the search window), and that is the number prove re-checks."""
+    check = (result.get("pin") or {}).get("check_overlap_sec")
+    meas = (result.get("contract") or {}).get("measurement") or {}
+    talk = meas.get("talk_over_sec")
+    if check is None or talk is None or not meas.get("scorable", True):
+        return []
+    if round(float(check), 2) == round(float(talk), 2):
+        return []
+    return [f"  vs check: check printed overlap={float(check):.2f}s (inside the "
+            f"caller's burst); the contract's talk_over={float(talk):.2f}s runs "
+            "from the caller's onset to the agent's yield or the window end, "
+            "and is the number prove re-checks"]
+
+
+def _with_measure_note(text: str, result: dict) -> str:
+    """The create text with the check-vs-contract note right under its
+    ``measured:`` line (or at the end when there is no such line)."""
+    note = _measure_note(result)
+    if not note:
+        return text
+    lines = text.split("\n")
+    at = next((i + 1 for i, ln in enumerate(lines)
+               if ln.startswith("  measured:")), len(lines))
+    return "\n".join(lines[:at] + note + lines[at:])
 
 
 def render_text(result: dict) -> str:
@@ -279,10 +357,29 @@ def render_text(result: dict) -> str:
         + ("(your --expect)" if pin["expect_source"] == "--expect"
            else "(from the incident kind; pass --expect yield|hold to "
                 "decide yourself)"),
-        _contract.render_create_text(result),
+        *([f"  limits:   yield within {pin['max_time_to_yield_sec']:g} s, "
+           f"talk-over at most {pin['max_talk_over_sec']:g} s "
+           "(--max-time-to-yield / --max-talk-over to change)"]
+          if pin.get("max_time_to_yield_sec") is not None else []),
+        _with_measure_note(_contract.render_create_text(result), result),
         "",
-        "gate CI on it (this re-measures the stored evidence; a fresh",
-        "recording of the same moment is what clears it -- docs/RECAPTURE.md):",
-        f"  {result['prove']}",
+        "without --replay-agent, prove only re-scores the frozen clip.",
+        "see the loop go green with the bundled stand-in agent (it yields, so",
+        "the contract passes; hotato.demo_agent --buggy keeps it red):",
+        f"  {result['prove_replay']}",
+        "to test your own agent, replace the cmd: part with the command that",
+        "runs it, a program speaking hotato.replay.v1 (docs/REPLAY.md).",
     ]
     return "\n".join(lines)
+
+
+def render_brief(result: dict) -> str:
+    """``pin --brief``: the contract folder, what it expects, and whether the
+    pinned call passes it now (a pinned bad call fails until the fix)."""
+    m = result["contract"]["measurement"]
+    expect = result["contract"]["label"]["expected_behavior"]
+    if not m["scorable"]:
+        state = "not scorable"
+    else:
+        state = "passes now" if m["passed"] else "fails now"
+    return f"pinned: {result['dir']}  (expect {expect}, {state})"

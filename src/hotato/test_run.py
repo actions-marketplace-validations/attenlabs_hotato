@@ -116,7 +116,7 @@ def _evaluate_rubric_lane(
     if not rubric_list:
         return RUB.rubric_envelope([], gate=gate_judge)
     if judge is None:
-        judge = RUB.OllamaJudge()
+        judge = RUB.judge_from_env() or RUB.OllamaJudge()
     return RUB.evaluate_rubric_lane(
         rubric_list,
         transcript=ctx.transcript,
@@ -125,6 +125,7 @@ def _evaluate_rubric_lane(
         cache=cache,
         no_cache=no_cache,
         gate=gate_judge,
+        timing=ctx.timing,
     )
 
 

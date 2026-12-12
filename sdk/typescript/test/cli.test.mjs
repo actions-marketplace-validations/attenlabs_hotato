@@ -8,7 +8,7 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, rmSync, copyFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,11 +16,8 @@ import { fileURLToPath } from "node:url";
 import {
   HotatoError,
   RefusalError,
-  compileCounterexample,
-  predicate,
   runSuite,
   verifyContracts,
-  verifyCounterexample,
 } from "../dist/index.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -34,7 +31,6 @@ const cliTest = hotatoBin
 // Bundled fixtures the CLI ships with.
 const demoFailing = path.join(repoRoot, "src", "hotato", "data", "demo", "failing");
 const demoWav = path.join(demoFailing, "audio", "fd-01-missed-interruption.example.wav");
-const cxExample = path.join(repoRoot, "examples", "counterexample");
 
 const hotatoArgv = (hotatoBin ?? "hotato").split(/\s+/);
 const cli = (args, opts = {}) =>
@@ -107,51 +103,6 @@ test("verifyContracts: demo failing contract resolves passed:false, exitCode:1",
   assert.equal(contract.measurement.did_yield, false);
 });
 
-test("counterexample: compile, verify, predicate agree on the failure", cliTest, async () => {
-  const work = tempDir();
-  const scenario = path.join(work, "refund-not-posted.scenario.json");
-  const testFile = path.join(work, "refund-not-posted.test.json");
-  copyFileSync(path.join(cxExample, "refund-not-posted.scenario.json"), scenario);
-  copyFileSync(path.join(cxExample, "refund-not-posted.test.json"), testFile);
-  const out = path.join(work, "repro.hotato-repro");
-
-  const compiled = await compileCounterexample({
-    hotatoBin,
-    scenario,
-    test: testFile,
-    target: "refund-posted",
-    out,
-  });
-  assert.equal(compiled.kind, "counterexample-compile");
-  assert.equal(compiled.exit_code, 0);
-  assert.equal(compiled.minimality, "one_minimal");
-  assert.equal(compiled.target.assertion_id, "refund-posted");
-  assert.equal(compiled.output, out);
-
-  const verified = await verifyCounterexample(out, { hotatoBin });
-  assert.equal(verified.kind, "counterexample-verify");
-  assert.equal(verified.ok, true);
-  assert.equal(verified.status, "verified");
-  assert.equal(verified.counterexample_id, compiled.counterexample_id);
-  assert.equal(verified.evaluator_match, true);
-
-  const bisect = await predicate(out, { hotatoBin });
-  assert.deepEqual(bisect, { failurePresent: true, exitCode: 1 });
-});
-
-test("predicate: untestable capsule (exit 125) throws HotatoError", cliTest, async () => {
-  await assert.rejects(
-    predicate(path.join(tempDir(), "not-a-capsule"), { hotatoBin }),
-    (err) => {
-      assert.ok(err instanceof HotatoError);
-      assert.ok(!(err instanceof RefusalError));
-      assert.equal(err.exitCode, 125);
-      assert.match(err.message, /untestable/);
-      return true;
-    },
-  );
-});
-
 test("refusal: verifyContracts on a dir with no contracts rejects RefusalError", cliTest, async () => {
   const empty = path.join(tempDir(), "no-contracts-here");
   mkdirSync(empty);
@@ -163,29 +114,6 @@ test("refusal: verifyContracts on a dir with no contracts rejects RefusalError",
       assert.equal(err.errorCode, "usage_error");
       assert.equal(err.refusal.ok, false);
       assert.match(err.refusal.message, /no hotato contracts/);
-      return true;
-    },
-  );
-});
-
-test("refusal: compileCounterexample with an unknown target rejects RefusalError", cliTest, async () => {
-  const work = tempDir();
-  const scenario = path.join(work, "refund-not-posted.scenario.json");
-  const testFile = path.join(work, "refund-not-posted.test.json");
-  copyFileSync(path.join(cxExample, "refund-not-posted.scenario.json"), scenario);
-  copyFileSync(path.join(cxExample, "refund-not-posted.test.json"), testFile);
-  await assert.rejects(
-    compileCounterexample({
-      hotatoBin,
-      scenario,
-      test: testFile,
-      target: "no-such-assertion",
-      out: path.join(work, "refused.hotato-repro"),
-    }),
-    (err) => {
-      assert.ok(err instanceof RefusalError);
-      assert.equal(err.errorCode, "usage_error");
-      assert.match(err.refusal.message, /no-such-assertion/);
       return true;
     },
   );

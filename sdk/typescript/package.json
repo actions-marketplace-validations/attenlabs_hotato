@@ -1,7 +1,7 @@
 {
   "name": "@hotato/sdk",
   "version": "0.1.0",
-  "description": "Typed TypeScript client for the hotato CLI JSON contract: run suites, verify failure contracts, and drive counterexample capsules from Node.",
+  "description": "Typed TypeScript client for the hotato CLI JSON contract: run suites, verify failure contracts, from Node.",
   "license": "MIT",
   "private": false,
   "type": "module",
@@ -21,8 +21,11 @@
   "engines": {
     "node": ">=18.17"
   },
+  "author": "Attention Labs, Inc.",
+  "sideEffects": false,
   "scripts": {
     "build": "tsc",
+    "prepublishOnly": "npm run build && node --test",
     "typecheck": "tsc --noEmit",
     "test": "tsc && node --test"
   },

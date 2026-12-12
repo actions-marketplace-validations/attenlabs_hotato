@@ -1,0 +1,46 @@
+{
+  "name": "hotato",
+  "title": "hotato: find where your voice agent cuts callers off",
+  "version": "2.3.0",
+  "description": "Find where your voice agent cuts callers off, pin it, and prove the fix in CI. Local, MIT.",
+  "url": "https://github.com/attenlabs/hotato",
+  "homepage": "https://hotato.dev",
+  "docs": "https://github.com/attenlabs/hotato#use-it-from-your-agent",
+  "license": "MIT",
+  "category": "Developer Tools",
+  "tags": [
+    "voice-agents",
+    "testing",
+    "ci",
+    "turn-taking",
+    "barge-in"
+  ],
+  "transport": "stdio",
+  "server_config": {
+    "mcpServers": {
+      "hotato": {
+        "command": "uvx",
+        "args": [
+          "--from",
+          "hotato",
+          "hotato-mcp"
+        ]
+      }
+    }
+  },
+  "tools": [
+    "check",
+    "scan",
+    "pin",
+    "prove",
+    "init",
+    "simulate",
+    "scenario",
+    "judge",
+    "redteam",
+    "load",
+    "improve",
+    "monitor",
+    "ui"
+  ]
+}

@@ -22,8 +22,11 @@ operator should see immediately, not a delivery failure to shrug off.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import sys
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Dict, Iterable, List, Optional
@@ -73,7 +76,7 @@ def validate_notify_url(url: str) -> str:
     scheme = (parsed.scheme or "").lower()
     if scheme not in _ALLOWED_SCHEMES:
         raise ValueError(
-            f"--notify {_errors.sanitize_url(url)!r} uses the unsupported scheme "
+            f"--notify {_errors.sanitize_destination(url)!r} uses the unsupported scheme "
             f"{scheme or '(none)'!r}; "
             "only http:// and https:// webhook URLs are accepted. file://, "
             "data:, and similar are refused so a typo cannot turn --notify "
@@ -81,7 +84,7 @@ def validate_notify_url(url: str) -> str:
         )
     if not parsed.hostname:
         raise ValueError(
-            f"--notify {_errors.sanitize_url(url)!r} has no host; refusing to send to it."
+            f"--notify {_errors.sanitize_destination(url)!r} has no host; refusing to send to it."
         )
     return url
 
@@ -94,7 +97,22 @@ def validate_notify_urls(urls: Optional[Iterable[str]]) -> List[str]:
     return [validate_notify_url(u) for u in (urls or [])]
 
 
-def post_notification(url: str, payload: Dict[str, Any], timeout: int = 10) -> bool:
+SIGNATURE_HEADER = "X-Hotato-Signature"
+
+
+def signature_header(body: bytes, secrets: Iterable[str], now: float) -> str:
+    """``t=<unix seconds>,v1=<hex>[,v1=<hex>]``: HMAC-SHA256 of
+    ``"<t>." + body`` under each secret (two while a rotated secret overlaps).
+    A receiver accepts the delivery when any ``v1`` matches its secret and
+    ``t`` is within five minutes of its clock."""
+    t = str(int(now))
+    sigs = [hmac.new(s.encode(), t.encode() + b"." + body, hashlib.sha256).hexdigest()
+            for s in secrets if s]
+    return ",".join([f"t={t}"] + [f"v1={x}" for x in sigs])
+
+
+def post_notification(url: str, payload: Dict[str, Any], timeout: int = 10,
+                      secrets: Optional[List[str]] = None) -> bool:
     """POST ``payload`` as JSON to ``url`` with the repo's ``hotato/<version>``
     User-Agent (the same UA every other outbound request in this repo sends;
     see ``capture.py``/``apply.py``/``inspectcfg.py``).
@@ -109,29 +127,27 @@ def post_notification(url: str, payload: Dict[str, Any], timeout: int = 10) -> b
     validate_notify_url(url)
     try:
         body = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=body,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "User-Agent": f"hotato/{_version()} (+https://hotato.dev)",
-            },
-        )
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": f"hotato/{_version()} (+https://hotato.dev)",
+        }
+        if secrets:
+            headers[SIGNATURE_HEADER] = signature_header(body, secrets, time.time())
+        req = urllib.request.Request(url, data=body, method="POST", headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             _errors.read_bounded_http_body(
                 resp,
                 max_bytes=_HTTP_NOTIFY_RESPONSE_MAX_BYTES,
                 subject=(
                     "notification response from "
-                    f"{_errors.sanitize_url(url)}"
+                    f"{_errors.sanitize_destination(url)}"
                 ),
             )
         return True
     except Exception as exc:  # noqa: BLE001 - fail-open by design; see module docstring
         sys.stderr.write(
-            f"[notify] {_errors.sanitize_url(url)}: delivery failed, continuing "
-            f"({_errors.sanitize_urls_in_text(exc)})\n"
+            f"[notify] {_errors.sanitize_destination(url)}: delivery failed, continuing "
+            f"({_errors.sanitize_destinations_in_text(exc)})\n"
         )
         return False
 
@@ -190,7 +206,7 @@ def sweep_payload(*, stack: str, aggregate: Dict[str, Any], out_file: Optional[s
         "candidates_found": aggregate.get("total_candidates", 0),
     }
     text = (
-        f"hotato sweep {stack}: {counts['calls_scanned']} call(s) scanned, "
+        f"hotato scan {stack}: {counts['calls_scanned']} call(s) scanned, "
         f"{counts['candidates_found']} candidate moment(s)"
         + (f" -> {out_file}" if out_file else "")
     )
