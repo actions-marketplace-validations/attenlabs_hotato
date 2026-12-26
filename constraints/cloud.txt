@@ -35,8 +35,8 @@ joserfc==1.8.0
 lxml==6.2.1
 markupsafe==3.0.4
 opentelemetry-api==1.46.2
-psycopg==3.3.10
-psycopg-binary==3.3.10 ; implementation_name != 'pypy'
+psycopg==3.3.11
+psycopg-binary==3.3.11 ; implementation_name != 'pypy'
 pycparser==3.12 ; implementation_name != 'PyPy'
 pydantic==2.14.4
 pydantic-core==2.50.5
