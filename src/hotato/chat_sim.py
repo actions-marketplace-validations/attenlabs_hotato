@@ -1,6 +1,6 @@
 """``hotato simulate --chat URL``: drive the EXISTING scripted deterministic
 caller turn plan (``hotato.scenario.v1``) against YOUR chat agent over HTTP,
-and write a timestamped transcript ``hotato investigate --transcript`` scores.
+and write a timestamped transcript the judge command (``hotato judge run --transcript``) reads.
 
 THE TINY HTTP CONTRACT (the whole wire protocol):
 
@@ -30,7 +30,7 @@ WHAT IS MODELED vs WHAT IS MEASURED (each labelled, never conflated):
     derives from ``(scenario, seed)``, not from a wall clock;
   * agent reply LATENCY is the measured HTTP round trip of each turn, and it
     is what places each agent reply on the timeline (the response gap
-    ``investigate --transcript`` scores IS that measured latency).
+    the judge reads IS that measured latency).
 
 The produced transcript is EXACTLY the shape
 :func:`hotato.transcript_input.load_transcript_segments` consumes (an object
@@ -80,7 +80,7 @@ __all__ = [
 CHAT_KIND = "simulate-chat"
 
 # The transcript file written under --out (default .hotato/), named so the
-# printed `hotato investigate --transcript <path>` next step reads as what it
+# printed `hotato judge run --transcript <path>` next step reads as what it
 # is.
 TRANSCRIPT_FILENAME = "chat-transcript.json"
 
@@ -183,6 +183,9 @@ def _post_turn(url: str, payload: Dict[str, Any], timeout_sec: float) -> tuple:
             f"chat agent at {url} answered without a string 'text' for turn "
             f"{payload['turn_index']}; {contract}"
         )
+    if "turn_index" in doc and (type(doc["turn_index"]) is not int
+                                or doc["turn_index"] != payload["turn_index"]):
+        raise ValueError(f"chat agent at {url} answered for another turn; {contract}")
     return text, latency_ms
 
 
@@ -206,7 +209,7 @@ def drive_chat(
         {"scenario_id", "seed", "url", "conversation_id", "origin",
          "segments": [...], "turns": [...]}
 
-    where ``segments`` is exactly the transcript shape ``hotato investigate
+    where ``segments`` is exactly the transcript shape ``hotato judge run
     --transcript`` consumes and ``turns`` carries the per-turn measured
     ``latency_ms``."""
     check_chat_url(url, egress_opt_in=egress_opt_in)
@@ -301,6 +304,7 @@ def drive_target(
     contract, or a caller-session adapter) with the same timeline construction
     as :func:`drive_chat`. ``latency_ms`` is the measured ``agent.send`` round
     trip on ``clock`` (a fixed clock makes a scripted target's run reproducible).
+    A target can instead report the time to its first message in the reply.
     Returns :func:`drive_chat`'s keys (``target`` in place of ``url``) plus
     ``tool_calls`` (what the target reported) and ``stopped_at_limit``."""
     agent.start({"case_id": str(scenario.get("id") or "scenario"), "variables": {}})
@@ -309,10 +313,18 @@ def drive_target(
         t0 = clock()
         reply = agent.send(payload["text"])
         latency_ms = max(0, int(round((clock() - t0) * 1000)))
-        return str(reply.text or ""), latency_ms, list(reply.tool_calls or [])
+        reported = getattr(reply, "latency_ms", None)
+        if reported is not None:
+            latency_ms = reported
+        if not isinstance(reply.text, str):
+            raise ValueError("The target returned a non-text agent reply.")
+        return reply.text, latency_ms, list(reply.tool_calls or [])
 
     out = _drive(scenario, seed, post, max_duration_sec=max_duration_sec,
                  agent_replies=f"live-{getattr(agent, 'stack', 'agent')}")
+    finish = getattr(agent, "finish_replies", None)
+    if callable(finish):
+        finish(out)
     out["target"] = {"stack": getattr(agent, "stack", ""), "id": getattr(agent, "id", "")}
     return out
 
@@ -341,7 +353,7 @@ def transcript_doc(result: Dict[str, Any]) -> Dict[str, Any]:
 def write_transcript(result: Dict[str, Any], out_dir: str) -> str:
     """Write the transcript for a :func:`drive_chat` result into
     ``out_dir/chat-transcript.json`` (creating ``out_dir``) and return the
-    path -- the file ``hotato investigate --transcript`` consumes as-is."""
+    path -- the file ``hotato judge run --transcript`` consumes as-is."""
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, TRANSCRIPT_FILENAME)
     _write_owned(path, _canonical_json(transcript_doc(result)))

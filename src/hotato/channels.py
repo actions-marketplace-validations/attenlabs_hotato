@@ -10,8 +10,10 @@ swaps) when the audio itself looks reversed.
 The swap heuristic is two rules; either one warns:
 
 1. who speaks first: the channel mapped as the caller starts speaking at least
-   ``FIRST_BY_SEC`` before the one mapped as the agent, AND it holds the floor
-   longer overall;
+   ``FIRST_BY_SEC`` before the one mapped as the agent, AND it talks longer
+   overall: at least ``SHAPE_RATIO`` times as long when each side has
+   ``SHAPE_MIN_TURNS`` turns or more (about equal talk time in an exchange is an
+   ordinary call the caller opened);
 2. talk-time shape (for calls where the caller speaks first): the channel
    mapped as the caller talks at least ``SHAPE_RATIO`` times as long as the
    agent overall, AND its longest turn is at least ``SHAPE_RATIO`` times the
@@ -25,6 +27,7 @@ Measured over this repository's fixtures with both channel orders: see
 from __future__ import annotations
 
 import argparse
+import math
 from typing import List, Optional
 
 SIDES = ("left", "right")
@@ -35,9 +38,11 @@ SHAPE_MIN_TURNS = 2
 
 RULE = (
     "the channel mapped as the caller speaks first, at least 1.0 s before the "
-    "channel mapped as the agent, and also speaks for longer overall; or it "
-    "talks at least 1.5 times as long overall and its longest turn is at "
-    "least 1.5 times the agent's longest turn, with 2 or more turns each"
+    "channel mapped as the agent, and also speaks for longer overall "
+    "(at least 1.5 times as long when each side has 2 or more turns); or it "
+    "talks at least 1.5 times as long overall and its longest "
+    "turn is at least 1.5 times the agent's longest turn, with 2 or more "
+    "turns each"
 )
 
 DEFAULT_WHY = (
@@ -68,19 +73,55 @@ def parse_channel(value: str) -> int:
     return n  # a negative or too-large index is refused later, as a usage error
 
 
+def _channel_flag(token: str, args) -> Optional[str]:
+    """The channel flag an argv token names, in full or shortened the way
+    argparse allows (``--caller-chan``); None for any other token."""
+    flag = token.split("=", 1)[0]
+    if flag in ("--caller", "--agent") and hasattr(args, flag[2:]):
+        return None  # this command has its own --caller / --agent
+    if len(flag) > 2:
+        for full in ("--caller-channel", "--agent-channel"):
+            if full.startswith(flag):
+                return full
+    return None
+
+
 def settle_agent_channel(args, argv: Optional[List[str]]) -> None:
     """After parsing: when the caller was put on channel 1 and ``--agent-channel``
     was not given, the agent is the other channel (0), not the default 1."""
     if not hasattr(args, "caller_channel") or not hasattr(args, "agent_channel"):
         return
-    args.channel_explicit = any(
-        a == "--caller-channel" or a.startswith("--caller-channel=")
-        for a in (argv or []))
-    given = any(a == "--agent-channel" or a.startswith("--agent-channel=")
-                for a in (argv or []))
-    if (not given and isinstance(args.caller_channel, int)
+    # Keep what the user chose for follow-up commands, not inferred defaults.
+    args.channel_flags = []
+    given = set()
+    argv = argv or []
+    for i, token in enumerate(argv):
+        if token == "--":
+            break
+        flag = _channel_flag(token, args)
+        if flag:
+            given.add(flag)
+            value = token.split("=", 1)[1:] or argv[i + 1:i + 2]
+            args.channel_flags.extend([flag, *value])
+    args.channel_explicit = "--caller-channel" in given
+    if ("--agent-channel" not in given and isinstance(args.caller_channel, int)
             and args.caller_channel == 1 and args.agent_channel == 1):
         args.agent_channel = 0
+
+
+def _at_least(value: float, threshold: float) -> bool:
+    # A whole number of hops can fall just below an inclusive decimal edge.
+    return value >= threshold or math.isclose(value, threshold, rel_tol=1e-12)
+
+
+def swap_flag(caller_channel: Optional[int], agent_channel: Optional[int]) -> str:
+    """Reverse the selected pair, keeping both tracks on multichannel input."""
+    if agent_channel is None:
+        return "--caller-channel (the other side)"
+    if caller_channel is not None and max(caller_channel, agent_channel) > 1:
+        return f"--caller-channel {agent_channel} --agent-channel {caller_channel}"
+    side = side_name(agent_channel) if agent_channel in (0, 1) else str(agent_channel)
+    return f"--caller-channel {side}"
 
 
 def swap_check(first_caller_sec: Optional[float], first_agent_sec: Optional[float],
@@ -94,24 +135,26 @@ def swap_check(first_caller_sec: Optional[float], first_agent_sec: Optional[floa
     track) turn on the talk-time shape rule; ``caller_channel`` /
     ``agent_channel`` let the warning name the exact flag to re-run with."""
     fc, fa = first_caller_sec, first_agent_sec
-    first_early = fc is not None and (fa is None or fa - fc >= FIRST_BY_SEC)
-    by_first = bool(first_early and active_caller_sec > active_agent_sec)
-    longest_caller_sec = (caller_turns or {}).get("longest_sec")
-    longest_agent_sec = (agent_turns or {}).get("longest_sec")
-    # Shape needs an exchange: at least SHAPE_MIN_TURNS turns on each side.
-    # A one-turn clip (an agent cut off at once by an interruption) has no
-    # turn-taking shape to read.
-    by_shape = bool(
+    first_early = fc is not None and (fa is None or _at_least(fa - fc, FIRST_BY_SEC))
+    # An exchange is at least SHAPE_MIN_TURNS turns on each side; a one-turn
+    # clip (an agent cut off at once by an interruption) has no turn-taking
+    # shape to read.
+    exchange = bool(
         caller_turns and agent_turns
         and caller_turns.get("turns", 0) >= SHAPE_MIN_TURNS
-        and agent_turns.get("turns", 0) >= SHAPE_MIN_TURNS
-        and active_caller_sec >= SHAPE_RATIO * active_agent_sec
-        and longest_caller_sec >= SHAPE_RATIO * longest_agent_sec)
+        and agent_turns.get("turns", 0) >= SHAPE_MIN_TURNS)
+    much_longer = _at_least(active_caller_sec, SHAPE_RATIO * active_agent_sec)
+    # In an exchange "longer" needs that margin: about equal talk time is an
+    # ordinary call the caller opened.
+    by_first = bool(first_early and active_caller_sec > active_agent_sec
+                    and (much_longer or not exchange))
+    longest_caller_sec = (caller_turns or {}).get("longest_sec")
+    longest_agent_sec = (agent_turns or {}).get("longest_sec")
+    by_shape = bool(
+        exchange and much_longer
+        and _at_least(longest_caller_sec, SHAPE_RATIO * longest_agent_sec))
     suspected = by_first or by_shape
-    if agent_channel is not None:
-        flag = f"--caller-channel {side_name(agent_channel)}"
-    else:
-        flag = "--caller-channel (the other side)"
+    flag = swap_flag(caller_channel, agent_channel)
     reason = None
     if by_first:
         when = (f"{fc:.1f} s" if fa is None else
@@ -159,6 +202,71 @@ def swap_check(first_caller_sec: Optional[float], first_agent_sec: Optional[floa
     return out
 
 
+def assess_mapping(active_caller, active_agent, hop: float,
+                   caller_channel: Optional[int],
+                   agent_channel: Optional[int]) -> dict:
+    """The one swap assessor: first speech, talk time and turn shape of the two
+    activity tracks (lists of booleans, one per frame of ``hop`` seconds) read
+    through :func:`swap_check`. ``hotato check`` and ``hotato scan`` both call
+    this, so one recording gets one answer. The browser page ports it by hand;
+    ``spec/swap_check_vectors.json`` pins both to the same cases."""
+    from .trust import SPEECH_MIN_RUN_SEC, first_active_sec
+
+    fc = first_active_sec(active_caller, hop, SPEECH_MIN_RUN_SEC)
+    fa = first_active_sec(active_agent, hop, SPEECH_MIN_RUN_SEC)
+    return swap_check(
+        fc if fc >= 0 else None, fa if fa >= 0 else None,
+        sum(active_caller) * hop, sum(active_agent) * hop,
+        turn_stats(active_caller, hop, SPEECH_MIN_RUN_SEC),
+        turn_stats(active_agent, hop, SPEECH_MIN_RUN_SEC),
+        caller_channel, agent_channel)
+
+
+# Two separate recordings of one call carry no shared start time. If their
+# lengths differ by more than this, they were probably not started together, and
+# the delay between them would be read as the agent's timing.
+PAIR_SKEW_MAX_SEC = 0.5
+
+
+class PairAlignmentError(ValueError):
+    """Keep the reason separate for automatic merges with no override."""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(reason + " Only if both started at the same instant, pass "
+                         "--aligned (aligned=True in Python); otherwise synchronize "
+                         "them first or use one stereo recording")
+
+
+def pair_alignment(caller_sec: float, agent_sec: float,
+                   aligned: bool = False) -> dict:
+    """Check two separate one-party recordings before they are scored together.
+
+    Returns the ``pair_alignment`` block. Raises ``ValueError`` (a refusal, exit
+    2) when the lengths differ by more than ``PAIR_SKEW_MAX_SEC`` and the caller
+    did not attest with ``aligned=True`` (``--aligned``) that both start at the
+    same instant. A length match is not proof of alignment, only the absence of
+    the one visible sign of a mismatch."""
+    if not isinstance(aligned, bool):
+        raise ValueError("aligned must be True or False")
+    if not all(math.isfinite(t) and t >= 0 for t in (caller_sec, agent_sec)):
+        raise ValueError("recording lengths must be finite and non-negative")
+    # Remove subtraction noise without hiding even one sample at 192 kHz.
+    skew = round(abs(caller_sec - agent_sec), 9)
+    if skew > PAIR_SKEW_MAX_SEC and not aligned:
+        raise PairAlignmentError(
+            f"the two recordings differ in length by {skew} s "
+            f"(limit {PAIR_SKEW_MAX_SEC} s; caller {caller_sec:g} s, agent "
+            f"{agent_sec:g} s) and carry no shared start time. A start offset "
+            "would be measured as a delay or interruption.")
+    return {
+        "caller_sec": round(float(caller_sec), 3),
+        "agent_sec": round(float(agent_sec), 3),
+        "length_skew_sec": round(skew, 3),
+        "alignment_source": "attested" if aligned else "equal-length",
+    }
+
+
 def turn_stats(active, hop: float, min_run_sec: float) -> dict:
     """One activity track's speech turns: how many runs of at least
     ``min_run_sec`` (shorter blips are clicks or noise) and the longest, in
@@ -197,6 +305,19 @@ def mapping_block(caller_channel: Optional[int], agent_channel: Optional[int],
         "why": why,
         "swap_check": swap,
     }
+
+
+def mapping_needs_line(m: dict, verbose: bool = False) -> bool:
+    """Whether the terminal shows the channel line. The default mapping
+    (caller left, agent right) is the common case and the caveat is noise on
+    every run, so it prints only when the swap check suspects the channels, or
+    with ``--verbose``; a mapping set by ``--caller-channel`` and a
+    one-channel file always say so. The JSON ``channel_mapping`` is
+    unchanged."""
+    if verbose or m.get("source") == "flag" or m.get("caller_channel") is None:
+        return True
+    return bool((m.get("swap_check") or {}).get("suspected")
+                or m.get("swap_suspected_calls"))
 
 
 def mapping_line(m: dict) -> str:

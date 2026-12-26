@@ -9,12 +9,9 @@ or, with hotato installed, ``hotato-mcp`` (``python -m hotato.mcp_server``).
 One tool per job: ``check``, ``scan``, ``pin``, ``prove`` and ``init`` (the
 core loop), then ``simulate``, ``scenario``, ``judge``, ``redteam``, ``load``,
 ``improve``, ``monitor`` and ``ui`` (:mod:`hotato.mcp_tools`), each advertised
-only when its command is registered. Each tool turns its JSON arguments into that command's flags, runs
-it in this process through ``hotato.cli.main`` (the function the ``hotato``
-script runs; nothing is shelled out) with ``--format json``, and returns the
-command's JSON with its exit code. Standard library only
-(:mod:`hotato.mcp_protocol`); nothing leaves the machine except what
-``scan --from`` pulls from the caller's own voice platform.
+only when its command is registered. Registered calls go through
+``mcp_limits`` before reaching the CLI, child process or engine. Provider
+pulls, configured services and explicitly approved targets can use the network.
 """
 
 from __future__ import annotations
@@ -27,8 +24,8 @@ import os
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import __version__, mcp_tools
-from .mcp_protocol import Server
+from . import __version__, mcp_limits, mcp_tools
+from .mcp_protocol import MAX_OUTPUT, Server
 
 CORE_TOOL_NAMES = ("check", "scan", "pin", "prove", "init")
 #: every tool the server can advertise, in the order of the job
@@ -43,18 +40,22 @@ _EXITS = ("Exit codes: 0 pass, 1 a failure was found (a result, not a tool error
 _SPECS: Dict[str, Tuple[str, Dict[str, Tuple[str, str, str]]]] = {
     "check": (
         "Find where a voice agent talked over or cut off the caller in one call "
-        "recording (or every recording in a folder). Returns the incidents "
+        "recording (or a folder summary). Returns the incidents "
         "(barge-in, talk-over, dead air, slow reply) with timestamps and measured "
-        "seconds, the autopsy id `id` that `pin` takes, and `report_path`, a "
-        "self-contained HTML report. Start with demo=true to see a finding on a "
+        "seconds, the autopsy id `id` that `pin` takes, and an empty `report_path` (location withheld). Writes a "
+        "self-contained HTML report. By default the output is the audio-free "
+        "handoff file (no audio, file name, local path or transcript; it still "
+        "holds a recording fingerprint and any call id); include_audio=true "
+        "writes a report that contains the call audio, labelled and not for "
+        "sharing. Start with demo=true to see a finding on a "
         "bundled call. Needs a two-channel recording (caller on one channel, "
         "agent on the other) for talk-over; mono gets dead air and gaps only. "
-        "With platform set, each incident carries the setting to change. " + _EXITS,
+        "With platform set, each incident carries the setting to check. " + _EXITS,
         {
             "recording": ("", "string", "path to a call recording (WAV; FLAC, MP3 and "
                           "others through ffmpeg) or a folder of them"),
             "demo": ("--demo", "boolean", "check the call bundled with hotato instead"),
-            "platform": ("--platform", "string", "name the setting to change on this "
+            "platform": ("--platform", "string", "name the setting to check on this "
                          "voice platform for each incident"),
             "fail_on": ("--fail-on", "string", "exit 1 when an incident is at or above "
                         "this level"),
@@ -67,13 +68,21 @@ _SPECS: Dict[str, Tuple[str, Dict[str, Tuple[str, str, str]]]] = {
             "agent_id": ("--agent-id", "string", "with from: the Vapi assistant or "
                          "Retell agent id"),
             "call_id": ("--call-id", "string", "with from: the call id"),
-            "out": ("--out", "string", "where to write the HTML report"),
+            "out": ("--out", "string", "where to write the report (the handoff "
+                    "files by default)"),
+            "handoff": ("--handoff", "boolean", "write the audio-free handoff file "
+                        "(the default)"),
+            "include_audio": ("--include-audio", "boolean", "write a report that "
+                              "contains the call audio instead of the handoff; "
+                              "labelled contains-audio, not for sharing"),
+            "no_call_id": ("--no-call-id", "boolean", "leave the call id out of "
+                           "the handoff file"),
         },
     ),
     "scan": (
         "Pull recent calls from a voice platform (Vapi, Retell, Twilio) and check "
         "each one, or check a folder of recordings and get its health report: the "
-        "worst calls, per-category counts and each call's autopsy id for `pin`. "
+        "worst calls, per-category counts and each call's eligible `pin_refs`. "
         "demo=true with from=vapi runs on bundled calls with no key and no network. "
         "Platform pulls read the API key from the environment (VAPI_API_KEY, "
         "RETELL_API_KEY, TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN). " + _EXITS,
@@ -98,8 +107,8 @@ _SPECS: Dict[str, Tuple[str, Dict[str, Tuple[str, str, str]]]] = {
         "Pin one incident from `check` or `scan` as a failure contract in the repo "
         "(contracts/<id>.hotato: the audio clip, the measured frames and the "
         "limits), so `prove` holds it red in CI until the agent is fixed. ref is "
-        "the autopsy id `check` returned (apx-<id> for the top critical incident, "
-        "apx-<id>#<rank> for one). Run it in the same directory as the check, or "
+        "the autopsy id `check` returned (apx-<id> for the top critical barge-in or talk-over, "
+        "apx-<id>#<rank> for a row with eligible_actions.pin). Run it in the same directory as the check, or "
         "pass from. " + _EXITS,
         {
             "ref": ("", "string", "apx-<id> or apx-<id>#<rank>, as check printed it"),
@@ -161,9 +170,8 @@ _PLATFORMS = ["vapi", "retell", "livekit", "pipecat"]
 
 _EXTRA_ARGS = {
     "type": "array", "items": {"type": "string"},
-    "description": "any other flag of this command, as separate strings, e.g. "
-                   "[\"--caller-channel\", \"right\"]; `hotato <command> --help` "
-                   "lists them",
+    "description": "Only these additional CLI flags: " + ", ".join(sorted(
+        mcp_limits._EXTRA_VALUES | mcp_limits._EXTRA_SWITCHES)),
 }
 
 _OUTPUT_SCHEMA = {
@@ -171,7 +179,7 @@ _OUTPUT_SCHEMA = {
     "properties": {
         "ok": {"type": "boolean", "description": "false only on exit 2 (refused or bad input)"},
         "exit_code": {"type": "integer"},
-        "command": {"type": "string", "description": "the equivalent hotato command line"},
+        "command": {"type": "string", "description": "command name (arguments withheld for check)"},
         "result": {"description": "the JSON the command printed with --format json"},
         "output": {"type": "string", "description": "printed text that was not JSON"},
         "stderr": {"type": "string"},
@@ -181,7 +189,7 @@ _OUTPUT_SCHEMA = {
 
 _CORE_INSTRUCTIONS = (
     "hotato tests voice agents on this machine. Find and fix: check (demo=true first, then a recording) or "
-    "scan -> pin the autopsy id -> prove contracts=contracts; init wires prove into CI.")
+    "scan -> pin an eligible ref -> prove contracts=contracts; init wires prove into CI.")
 
 
 def available_tools() -> Tuple[str, ...]:
@@ -206,7 +214,9 @@ def instructions(names: Optional[Tuple[str, ...]] = None) -> str:
     if "judge" in have or "redteam" in have:
         parts.append("Model-judged results come from a local model and are labelled non-deterministic; "
                      "gate on prove.")
-    parts.append("Paths are relative to the server's working directory.")
+    parts.append("Use regular files within the working directory, without symlinks or '..'. "
+                 "cmd: requires an exact entry in the operator's HOTATO_MCP_COMMANDS JSON list. "
+                 "Environment header selection is CLI-only.")
     if len(have) > len(CORE_TOOL_NAMES):
         parts.append("Remote targets, paid phone calls and alerts stay off until the operator turns them on.")
     return " ".join(parts)
@@ -245,6 +255,7 @@ def input_schema(command: str) -> dict:
             prop["enum"] = list(by_flag[flag].choices)
         props[name] = prop
     props["extra_args"] = dict(_EXTRA_ARGS)
+    mcp_limits.schema_limits(props)
     return {"type": "object", "properties": props, "additionalProperties": False}
 
 
@@ -253,30 +264,52 @@ def to_argv(command: str, args: dict) -> List[str]:
     spec = _SPECS[command][1]
     head: List[str] = [command]
     flags: List[str] = []
+    handoff_dest = None
+    # Moment scoring already returns audio-free JSON. --handoff is only
+    # compatible with the whole-call report.
+    extra = list(args.get("extra_args") or ())
+    score_flags = {"--onset", "--expect", "--score-yield", "--max-talk-over", "--max-time-to-yield"}
+    if (command == "check" and not args.get("include_audio")
+            and not any(arg.partition("=")[0] in score_flags for arg in extra)
+            and not os.path.isdir(args.get("recording") or "")):
+        args = dict(args, handoff=True)
+    if command == "check" and args.get("handoff"):
+        args = dict(args)
+        handoff_dest, args["out"] = args.get("out"), None
     for name, value in args.items():
         if name == "extra_args" or value is None or value is False:
             continue
         flag, kind, _ = spec[name]
+        if name == "handoff":
+            flags.append(flag)
+            if handoff_dest:
+                flags.append(str(handoff_dest))
+            continue
         if not flag:
             head.append(str(value))
         elif kind == "boolean":
             flags.append(flag)
         else:
             flags += [flag, str(value)]
-    return head + flags + list(args.get("extra_args") or ()) + ["--format", "json"]
+    if command == "prove" and args.get("replay_agent") and mcp_tools._remote_allowed():
+        flags.append("--replay-allow-remote")
+    return head + flags + extra + ["--format", "json"]
 
 
 def _parse(text: str) -> Optional[Any]:
     """The JSON a command printed: the whole output, or from the first line
     that opens a JSON document (some commands print a 'wrote ...' line first)."""
     text = text.strip()
-    starts = [0] + [i + 1 for i, ch in enumerate(text) if ch == "\n"]
-    for start in starts:
+    start = 0
+    for _ in range(32):
         if text[start:start + 1] in ("{", "["):
             try:
                 return json.loads(text[start:])
-            except ValueError:
-                continue
+            except (ValueError, RecursionError):
+                pass
+        start = text.find("\n", start) + 1
+        if not start:
+            break
     return None
 
 
@@ -285,18 +318,71 @@ def run(command: str, args: dict) -> dict:
     return run_argv(to_argv(command, args))
 
 
+class _Capture(io.StringIO):
+    def write(self, text):
+        if self.tell() + len(text) > MAX_OUTPUT:
+            raise OverflowError("MCP output limit")
+        return super().write(text)
+
+
+def _drop_local_paths(obj: Any) -> Any:
+    """Never return the machine-local source path of a recording."""
+    if isinstance(obj, dict):
+        return {k: _drop_local_paths(v) for k, v in obj.items() if k != "source_path"}
+    if isinstance(obj, list):
+        return [_drop_local_paths(v) for v in obj]
+    return obj
+
+
 def run_argv(argv: List[str]) -> dict:
     """Run one ``hotato`` argv in this process and return the envelope."""
     from .cli import main as cli_main
 
-    out, err = io.StringIO(), io.StringIO()
+    out, err = _Capture(), _Capture()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         try:
             code = cli_main(argv)
+        except OverflowError:
+            return mcp_tools._refusal("output or number too large", "hotato " + argv[0])
         except SystemExit as exc:  # argparse usage errors
             code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
     printed = out.getvalue()
     result = _parse(printed)
+    if argv[0] == "check":
+        # Never forward raw argv, diagnostics, output locations or fallback
+        # text (including MCP resource links) for a call recording.
+        payload = {"ok": code != 2, "exit_code": int(code or 0), "command": "hotato check"}
+        # An unscorable moment exits 2 but still has a complete score.
+        if (isinstance(result, dict) and result.get("mode") == "single"
+                and "events" in result and "summary" in result):
+            payload["result"] = _drop_local_paths(result)
+        elif code == 2 and not (isinstance(result, dict) and result.get("incidents") is not None
+                                and result.get("kind") in ("autopsy", "scan-folder")):
+            message = "Check failed. Use one readable recording or demo=true; check the options locally."
+            if isinstance(result, dict) and "cross-channel leakage" in str(result.get("message")):
+                from .trust import LEAKAGE_REASON
+
+                message = f"Not judged: {LEAKAGE_REASON}."
+            if isinstance(result, dict) and result.get("error_code"):
+                payload["result"] = dict(result, message=message)
+            payload["stderr"] = message
+        elif isinstance(result, dict) and result.get("kind") == "scan-folder":
+            # Never expose per-file errors, folder names or resource links.
+            allowed = ("tool", "kind", "schema_version", "id", "counts", "incidents", "health")
+            summary = {key: result[key] for key in allowed}
+            calls = [{k: v for k, v in c.items() if k not in ("source", "report_path")}
+                     for c in result["calls"]]
+            payload["result"] = dict(summary, calls=calls, report_path="", audio_included=False)
+        elif isinstance(result, dict) and result.get("kind") == "autopsy":
+            if result.get("schema") == "hotato.handoff.v1":
+                result.pop("json_path", None)
+            else:
+                from .autopsy import envelope_dict
+                result = envelope_dict(result)
+            payload["result"] = dict(result, report_path="")
+        return payload
+    if result is not None:
+        result = _drop_local_paths(result)
     payload: Dict[str, Any] = {"ok": code != 2, "exit_code": int(code or 0),
                                "command": "hotato " + " ".join(argv)}
     if result is not None:
@@ -358,34 +444,45 @@ def _prompt_text(name: str, args: dict, have: set) -> str:
     return "\n".join(f"{i}. {t}" for i, t in enumerate(steps, 1)) + "\n\n" + rules
 
 
+def _bind(name: str):
+    """Keep the registered name out of the caller's keyword arguments."""
+    def invoke(**args):
+        try:
+            mcp_limits.check_arguments(name, args)
+        except mcp_limits.Refused as exc:
+            return mcp_tools._refusal(str(exc), f"hotato {name}")
+        except (OSError, TypeError, ValueError):
+            return mcp_tools._refusal("invalid argument or workspace path", f"hotato {name}")
+        payload = run(name, args) if name in CORE_TOOL_NAMES else mcp_tools.call(name, args)
+        return mcp_limits.redact(payload, args)
+    return invoke
+
+
 def build_server() -> Server:
     names = available_tools()
     server = Server(
         "hotato", __version__, title="hotato",
-        description="Test voice agents from your coding agent: find where they cut callers off, pin it, prove the fix in CI.",
+        description="Test voice agents from your coding agent: find where they cut callers off, pin it, replay the caller against your agent in CI.",
         website_url="https://hotato.dev", instructions=instructions(names),
+        error_payload=lambda message: mcp_tools._refusal(message, "hotato"),
         link_keys=("report_path", "envelope_path", "out", "output_dir", "path", "paths"),
     )
     for name in CORE_TOOL_NAMES:
-        def tool(_name=name, **kwargs):
-            return run(_name, kwargs)
         server.tool(
             name=name, description=_SPECS[name][0], title=f"hotato {name}",
             input_schema=input_schema(name), output_schema=_OUTPUT_SCHEMA,
             annotations={"readOnlyHint": False, "destructiveHint": False,
-                         "openWorldHint": name == "scan"},
-        )(tool)
+                         "openWorldHint": name in ("check", "scan", "prove")},
+        )(_bind(name))
     for agent_tool in mcp_tools.AGENT_TOOLS:
         if agent_tool.name not in names:
             continue
 
-        def agent_call(_name=agent_tool.name, **kwargs):
-            return mcp_tools.call(_name, kwargs)
         server.tool(
             name=agent_tool.name, description=mcp_tools.tool_description(agent_tool), title=agent_tool.title,
             input_schema=mcp_tools.input_schema(agent_tool), output_schema=_OUTPUT_SCHEMA,
             annotations=dict(agent_tool.annotations),
-        )(agent_call)
+        )(_bind(agent_tool.name))
     have = set(names)
     for pname, (title, text, arguments) in _SKILL_PROMPTS.items():
         needs = {"simulate_before_release": {"simulate"}, "watch_production": {"monitor"}}[pname]

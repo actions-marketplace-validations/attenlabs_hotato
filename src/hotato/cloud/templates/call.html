@@ -8,7 +8,7 @@
 <div class="pagehead">
 <div><h1>Call <span class="mono">{{ call.call_id }}</span></h1>
 <p class="sub callmeta"><span class="chip {{ verdict }}">{{ 'not scored' if verdict == 'unscored' else verdict }}</span>
-<span>{{ call.agent_id or 'no agent id' }} <span class="muted">{{ stack_label(call.stack) }}</span></span>
+<span title="{{ call.agent_id or '' }}">{{ agent_name(call.agent_id) if call.agent_id else 'no agent id' }} <span class="muted">{{ stack_label(call.stack) }}</span></span>
 <span>{{ fmt_ts(call.ts) }}</span><span>{{ fmt_dur(call.duration_s) }}</span></p></div>
 <span class="grow"></span>
 <div class="actions">
@@ -128,7 +128,7 @@
 {% elif pin_cmd %}
 <p class="nm">This call was pushed from a local monitor, which keeps the recording. Pin it there with the open-source <code>hotato</code> CLI (below).</p>
 {% else %}
-<p class="nm">A regression test replays a stored recording, and this call was stored without one.{% if facts.events %} With the recording, <code>hotato autopsy</code> then <code>hotato pin</code> make one from your own checkout.{% endif %}</p>
+<p class="nm">A regression test replays a stored recording, and this call was stored without one.{% if pin_target %} With the recording, <code>hotato check</code> then <code>hotato pin</code> make one from your own checkout.{% endif %}</p>
 {% endif %}
 </section>
 {% if trace is defined and trace %}{% include "_call_latency.html" %}{% endif %}

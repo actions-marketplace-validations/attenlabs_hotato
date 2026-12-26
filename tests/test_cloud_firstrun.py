@@ -108,10 +108,10 @@ def test_nav_order_matches_the_converged_layout():
     page = b.c.get(f"{p}/calls").text
     nav = page.split('<nav class="main"', 1)[1].split("</nav>", 1)[0]
     labels = re.findall(r">([A-Za-z ]+)</a>", nav)
-    assert labels[:10] == ["Overview", "Agents", "Calls", "Trends", "Scenarios", "Runs",
-                           "Evaluators", "Review", "Alerts", "Settings"]
-    for path in ("/", "/agents", "/calls", "/trends", "/scenarios", "/tests", "/evaluators",
-                 "/review", "/alerts", "/settings"):
+    assert labels[:13] == ["Overview", "Agents", "Calls", "Issues", "Dashboards", "Trends",
+                           "Scenarios", "Runs", "Evaluators", "Review", "Alerts", "Reports", "Settings"]
+    for path in ("/?overview=1", "/agents", "/calls", "/issues", "/dashboards", "/trends", "/scenarios",
+                 "/tests", "/evaluators", "/review", "/alerts", "/reports", "/settings"):
         assert f'href="{p}{path}"' in nav
     assert ">Tests<" not in nav
     assert b.c.get(f"{p}/tests").status_code == 200        # the Runs URL is unchanged
@@ -196,16 +196,22 @@ def test_only_owners_save_keys_and_viewers_do_not_pull():
                        form_page=f"{p}/onboarding").status_code == 403
 
 
-def test_pull_calls_now_scores_and_shows_the_first_calls(tmp_path):
+def test_pull_calls_now_scores_and_shows_the_first_calls(tmp_path, monkeypatch):
     v = Recording(tmp_path)
-    now = time.time()
+    # Both the default monitor cursor and an explicit first-import window
+    # must use the same instant, even if the inline job runs much later.
+    instant = m.utcnow()
+    now = monitoring._epoch(instant)
     v.add("c1", now - 3 * 86400, "asst-1", BARGE)
     v.add("c2", now - 600, "asst-2", DEAD)
     v.add("old", now - 9 * 86400, "asst-1", DEAD)       # older than the first pull's 7 days
     app = make_app(vendor=v)
     b = owner(app)
     p = f"/p/{b.pid}"
-    r = save_key(b)                     # saving the key started the backfill pull
+    with monkeypatch.context() as freeze:
+        freeze.setattr(m, "utcnow", lambda: instant)
+        freeze.setattr(time, "time", lambda: now)
+        r = save_key(b)                 # saving the key started the backfill pull
     assert r.status_code == 303 and "/onboarding?provider=vapi&job=" in r.headers["location"]
     r = b.c.get(r.headers["location"])
     assert r.status_code == 200, r.text
@@ -213,7 +219,7 @@ def test_pull_calls_now_scores_and_shows_the_first_calls(tmp_path):
     assert "Open the latest call" in r.text
     stack, creds, since = v.lists[0]
     assert (stack, creds) == ("vapi", {"api_key": "vk-1"})
-    assert abs(since - (now - monitoring.PULL_NOW_BACKFILL_S)) < 120
+    assert since == now - monitoring.PULL_NOW_BACKFILL_S
     rows = stored(app, b.pid)
     assert set(rows) == {"c1", "c2"} and rows["c1"].agent_id == "asst-1"
     assert "barge-in" in rows["c1"].incident_types
@@ -347,7 +353,7 @@ def test_agents_page_merges_platform_agents_calls_and_connections(tmp_path):
     assert ("twilio", "-", "Twilio connection") in names       # one row for the connection
     assert ("retell", "-", "Retell connection") in names
     row = page.split("Front desk", 1)[1].split("</tr>", 1)[0]
-    assert '<td class="num">2</td>' in row and '<td class="num">0%</td>' in row  # both critical
+    assert '<td class="num">2</td>' in row and "%" not in row   # calls counted, no score shown
     # the agent page lists its calls
     page = b.c.get(f"{p}/agents/vapi/asst-1").text
     rows = stored(app, b.pid)
@@ -360,7 +366,7 @@ def test_agents_page_merges_platform_agents_calls_and_connections(tmp_path):
     assert b.c.get(f"{p}/agents/livekit/x").status_code == 404
 
 
-def test_agent_stats_count_seven_days_and_average_the_stability_score():
+def test_agent_stats_count_seven_days():
     app = make_app()
     b = owner(app)
     now = m.utcnow()
@@ -381,11 +387,11 @@ def test_agent_stats_count_seven_days_and_average_the_stability_score():
         s = agents.stats(db, b.pid, now)
         one = agents.stats(db, b.pid, now, stack="vapi", agent_id=None, one=True)
     assert s[("vapi", "x")]["calls_7d"] == 3
-    assert s[("vapi", "x")]["pass_rate"] == pytest.approx(2 / 3)
+    assert "pass_rate" not in s[("vapi", "x")]
     assert s[("vapi", "x")]["last_ts"] > now - dt.timedelta(days=1, minutes=1)
-    assert list(one) == [("vapi", None)] and one[("vapi", None)]["pass_rate"] is None
+    assert list(one) == [("vapi", None)] and one[("vapi", None)]["calls_7d"] == 1
     page = b.c.get(f"/p/{b.pid}/agents").text
-    assert ">67%<" in page and "Pass rate: the share" in page
+    assert "Pass rate" not in page and "tability" not in page
 
 
 def test_agent_stats_and_payload_parsing():
@@ -493,3 +499,26 @@ def test_webhook_call_without_a_recording_joins_the_monitor_retry_queue(tmp_path
     assert stored(app, b.pid) == {}
     pending = monitor_row(app, b.pid).state["pending"]
     assert pending["vc-1"]["attempts"] == 1 and pending["vc-1"]["agent_id"] == "asst-1"
+
+
+def test_login_says_how_to_get_back_in_after_a_forgotten_password():
+    from fastapi.testclient import TestClient
+
+    html = TestClient(make_app()).get("/login").text
+    assert "Forgot your password?" in html
+    assert "hotato cloud admin reset-user EMAIL --set-password" in html
+
+
+def test_favicon_is_served_and_linked():
+    from fastapi.testclient import TestClient
+
+    c = TestClient(make_app())
+    r = c.get("/favicon.ico")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("image/svg+xml")
+    assert '<link rel="icon" href="/favicon.svg"' in c.get("/login").text
+
+
+def test_empty_calls_page_offers_upload():
+    b = owner(make_app())
+    html = b.c.get(f"/p/{b.pid}/calls").text
+    assert f'href="/p/{b.pid}/upload"' in html

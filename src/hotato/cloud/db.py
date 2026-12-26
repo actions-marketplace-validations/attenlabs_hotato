@@ -26,7 +26,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import NullPool, StaticPool
 
 from .security import new_id
 
@@ -52,6 +52,10 @@ class User(Base):
     # Password lockout (web.login): consecutive failures and the lock they set.
     failed_logins: Mapped[int] = mapped_column(Integer, default=0)
     locked_until: Mapped[Optional[dt.datetime]] = mapped_column(DateTime, nullable=True)
+    # When the account was first entered by a link sent to its address, or named by a
+    # workspace's single sign-on or directory. Until then a password on it proves
+    # nothing about who owns the mailbox (deps.keep_only_the_mailbox).
+    mailbox_proved_at: Mapped[Optional[dt.datetime]] = mapped_column(DateTime, nullable=True)
     password_changed_at: Mapped[Optional[dt.datetime]] = mapped_column(DateTime, nullable=True)
 
 
@@ -85,6 +89,9 @@ class Invite(Base):
     created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=utcnow)
     expires_at: Mapped[dt.datetime] = mapped_column(DateTime)
     used_at: Mapped[Optional[dt.datetime]] = mapped_column(DateTime, nullable=True)
+    # The one address that may accept it (web.invite_accept). An invitation from
+    # before this column has none and no longer works.
+    email: Mapped[Optional[str]] = mapped_column(String(320), nullable=True)
 
 
 class Session(Base):
@@ -97,7 +104,7 @@ class Session(Base):
     last_seen_at: Mapped[Optional[dt.datetime]] = mapped_column(DateTime, nullable=True)
     ip: Mapped[str] = mapped_column(String(45), default="")
     user_agent: Mapped[str] = mapped_column(String(200), default="")
-    method: Mapped[str] = mapped_column(String(12), default="password")  # password|email|sso|...
+    method: Mapped[str] = mapped_column(String(12), default="password")  # password|email|sso|saml|...
     mfa: Mapped[bool] = mapped_column(Boolean, default=False)   # a second factor was checked
     sso_org_id: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     sso_checked_at: Mapped[Optional[dt.datetime]] = mapped_column(DateTime, nullable=True)
@@ -351,7 +358,7 @@ class CallUsage(Base):
 # --------------------------------------------- scenarios, evaluators, review
 
 class Scenario(Base):
-    """One saved test scenario of a project: the fields of a ``hotato test run``
+    """One saved test scenario of a project: the fields of a saved scenario
     case file (sim_test.parse_case), so YAML export and import round-trip with
     the CLI. ``kind``: scenario | redteam. ``persona_ref`` names the shipped
     persona or red-team probe whose scripted caller the console drives; None
@@ -469,6 +476,9 @@ ADDED_COLUMNS = (
     ("connections", "webhook_secret_enc", "TEXT"),
     ("sso_connections", "recheck_minutes", "INTEGER"),
     ("audit_events", "pii_commit", "VARCHAR(64)"),
+    ("users", "mailbox_proved_at", "TIMESTAMP"),
+    ("invites", "email", "VARCHAR(320)"),
+    ("mfa_challenges", "checked", "VARCHAR(64)"),
 )
 
 
@@ -477,10 +487,29 @@ def _columns(engine, table: str) -> set:
 
 
 def ensure_schema(engine) -> list:
-    """create_all, then add any ADDED_COLUMNS an older database lacks. Idempotent:
-    a second run (or a second worker racing the first) changes nothing. Returns the
-    ``table.column`` names it added."""
-    Base.metadata.create_all(engine)
+    """create_all, then add any ADDED_COLUMNS an older database lacks. Idempotent: a
+    second run changes nothing. On PostgreSQL servers that start together do this
+    one after the other. Returns the ``table.column`` names it added."""
+    if engine.dialect.name != "postgresql":
+        return _ensure_schema(engine)
+    lock = create_engine(engine.url, poolclass=NullPool)    # beside the pool, which may hold one
+    with lock.begin() as conn:
+        conn.execute(text("SELECT pg_advisory_xact_lock(7305810262170001)"))   # hotato's own
+        return _ensure_schema(engine)
+
+
+def _ensure_schema(engine) -> list:
+    with engine.begin() as conn:
+        # In sqlite3's legacy transaction mode DDL alone doesn't start a
+        # transaction. Keep each table with its indexes and audit triggers:
+        # create_all skips the whole table on retry if it already exists.
+        if engine.dialect.name == "sqlite" and not conn.connection.driver_connection.in_transaction:
+            conn.exec_driver_sql("BEGIN")
+        Base.metadata.create_all(conn)
+        if engine.dialect.name == "sqlite":
+            # An older interrupted start may already have left the table
+            # without one or both guards. SQLite's triggers use IF NOT EXISTS.
+            _audit_guards(AuditEvent.__table__, conn)
     added = []
     for table, column, ddl in ADDED_COLUMNS:
         if column in _columns(engine, table):
@@ -493,6 +522,17 @@ def ensure_schema(engine) -> list:
                 raise
             continue  # another process added it between the inspection and the ALTER
         added.append(f"{table}.{column}")
+    # An account with no password (a "!" marker: opened by single sign-on, the
+    # directory or an emailed link) was opened by the owner of its address. A password
+    # account proves nothing yet, whoever set the password. Run at every start, so an
+    # upgrade that stopped after adding the column is finished by the next one.
+    due = "WHERE mailbox_proved_at IS NULL AND pw_hash LIKE '!%'"
+    with engine.connect() as conn:      # a start that has nothing to do writes nothing
+        found = conn.execute(text(f"SELECT 1 FROM users {due} LIMIT 1")).first()
+    if found:
+        with engine.begin() as conn:
+            conn.execute(text(f"UPDATE users SET mailbox_proved_at = :now {due}"),
+                         {"now": utcnow()})
     return added
 
 
@@ -507,7 +547,7 @@ def make_engine(url: str, *, pool_size: Optional[int] = None,
     if max_overflow is not None:
         kw["max_overflow"] = max(0, max_overflow)
     if url.startswith("sqlite"):
-        kw = {"connect_args": {"check_same_thread": False}}
+        kw = {"connect_args": {"check_same_thread": False, "timeout": 15}}
         if url in ("sqlite://", "sqlite:///:memory:"):
             kw["poolclass"] = StaticPool
     engine = create_engine(url, **kw)
@@ -757,7 +797,7 @@ _AUDIT_GUARD_POSTGRES = (
 
 
 def _audit_guards(target, connection, **_kw) -> None:  # noqa: ANN001
-    """Created with the table (create_all's after_create), once."""
+    """Created with the table (after_create); also safe to retry on SQLite."""
     stmts = {"sqlite": _AUDIT_GUARD_SQLITE,
              "postgresql": _AUDIT_GUARD_POSTGRES}.get(connection.dialect.name, ())
     for stmt in stmts:
@@ -765,6 +805,14 @@ def _audit_guards(target, connection, **_kw) -> None:  # noqa: ANN001
 
 
 event.listen(AuditEvent.__table__, "after_create", _audit_guards)
+
+
+class PendingRecordingDelete(Base):
+    """Durable retention work. Survives removal of the policy or workspace."""
+    __tablename__ = "pending_recording_deletes"
+    id: Mapped[str] = _pk()
+    org_id: Mapped[str] = mapped_column(String(32), index=True)
+    path: Mapped[str] = mapped_column(Text)
 
 
 class OrgDataPolicy(Base):
@@ -905,6 +953,8 @@ class MfaChallenge(Base):
     method: Mapped[str] = mapped_column(String(12), default="password")
     next_path: Mapped[str] = mapped_column(String(500), default="/")
     enrol_secret_enc: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # SHA-256 of the password hash the sign-in verified; a reset since then ends it.
+    checked: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     expires_at: Mapped[dt.datetime] = mapped_column(DateTime)
 

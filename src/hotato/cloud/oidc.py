@@ -23,10 +23,15 @@ workspace's verified domains (the same trust as a mailbox link: the domain
 owner controls those mailboxes), the IdP must not say ``email_verified: false``,
 and for Google the hosted-domain claim ``hd`` must match. A first sign-in opens
 the account and joins the workspace as the default role (just-in-time), when
-that is on; otherwise the person needs an invite first. With "Require SSO", an
-email on a verified domain is sent to SSO from the password, email-link,
-sign-up and invite forms; the workspace's owners keep the password form as a
-break-glass.
+that is on; otherwise the person needs an invite first. A person the directory
+deactivated over SCIM is refused until it activates them again. With "Require
+SSO", an account whose email is on a verified domain gets a session from this
+workspace's SSO only (``enforced_org``, asked by ``deps.start_session`` for every
+new session and by ``deps.session_row`` for every open one); the password,
+email-link, sign-up, invite and second-factor routes ask first, so they change
+nothing before sending the person to /sso. The workspace's owners keep the
+password form as a break-glass. API tokens belong to a project, not to a
+sign-in: they work until they expire or are revoked.
 
 Needs ``pip install 'hotato[sso]'`` (joserfc and dnspython). Without it the
 Security page says what to install and the SSO routes answer 404.
@@ -44,7 +49,7 @@ import secrets
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from sqlalchemy import select
@@ -58,6 +63,8 @@ from .deps import (
     csrf_guard,
     get_cookie,
     get_db,
+    hold_org,
+    keep_only_the_mailbox,
     redirect,
     redirect_to_idp,
     render,
@@ -66,7 +73,7 @@ from .deps import (
     set_cookie,
     start_session,
 )
-from .security import sha256_hex
+from .security import ODD_EMAIL, odd_local_part, sha256_hex
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -83,7 +90,6 @@ TXT_PREFIX = "_hotato-challenge."
 TXT_VALUE = "hotato-domain-verification="
 GOOGLE_ISSUERS = ("https://accounts.google.com", "accounts.google.com")
 _DOMAIN = re.compile(r"^(?=.{4,253}$)(?!-)[a-z0-9-]{1,63}(?<!-)(\.(?!-)[a-z0-9-]{1,63}(?<!-))+$")
-ENFORCED_FORMS = re.compile(r"^/(login|login/email|signup|signup/email|invite/[^/]+)$")
 
 
 class SsoError(ValueError):
@@ -331,6 +337,8 @@ def claimed_email(claims: Dict[str, Any], issuer: str) -> str:
     ev = claims.get("email_verified")
     if ev is False or (isinstance(ev, str) and ev.lower() == "false"):
         raise SsoError("The IdP says this email address is not verified.")
+    if odd_local_part(email):   # never a second account, never somebody else's
+        raise SsoError(ODD_EMAIL)
     email = email.strip().lower()[:320]
     if normalize_issuer(issuer) in GOOGLE_ISSUERS:
         if str(claims.get("hd", "")).lower() != email.rsplit("@", 1)[1]:
@@ -351,6 +359,16 @@ def normalize_domain(raw: str) -> str:
     if not _DOMAIN.match(d):
         raise SsoError("Enter a domain such as example.com.")
     return d
+
+
+def email_domain(email: str) -> str:
+    """The domain of an address in the form verified domains are kept in, so
+    another spelling of a domain (case, a final dot, Unicode) is that domain."""
+    dom = email.rsplit("@", 1)[-1].strip().lower()
+    try:
+        return normalize_domain(dom)
+    except SsoError:
+        return dom
 
 
 def dns_txt(name: str) -> List[str]:
@@ -390,16 +408,19 @@ def verified_domains(db: DbSession, org_id: str) -> List[str]:
         m.SsoDomain.org_id == org_id, m.SsoDomain.verified_domain.is_not(None))))
 
 
-def org_for_email(db: DbSession, email: str) -> Optional[Tuple[m.SsoDomain, m.SsoConnection]]:
-    """The workspace whose verified domain the email is on, with its connection."""
+def domain_org(db: DbSession, email: str) -> Optional[str]:
+    """The workspace whose verified domain the email is on, under any spelling
+    of the domain. OpenID Connect and SAML both look a workspace up here."""
     if "@" not in (email or ""):
         return None
-    dom = email.rsplit("@", 1)[1].strip().lower()
-    row = db.scalar(select(m.SsoDomain).where(m.SsoDomain.verified_domain == dom))
-    if row is None:
-        return None
-    conn = db.get(m.SsoConnection, row.org_id)
-    return (row, conn) if conn is not None else None
+    return db.scalar(select(m.SsoDomain.org_id).where(
+        m.SsoDomain.verified_domain == email_domain(email)))
+
+
+def conn_for_email(db: DbSession, email: str) -> Optional[m.SsoConnection]:
+    """The OpenID Connect settings of the workspace the email's domain belongs to."""
+    org_id = domain_org(db, email)
+    return db.get(m.SsoConnection, org_id) if org_id is not None else None
 
 
 # --------------------------------------------------------------- flow
@@ -456,32 +477,69 @@ def finish(request: Request, db: DbSession, row: m.SsoLoginState, code: str
     return conn, validate_id_token(st, doc, id_token, conn.client_id, row.nonce)
 
 
+def unchanged(db: DbSession, conn: Any) -> bool:
+    """True while the workspace's sign-on is on and is as this sign-in found it."""
+    if not isinstance(conn, m.SsoConnection):
+        return conn.unchanged()         # saml.as_oidc_conn
+    c = m.SsoConnection
+    now = db.execute(select(c.issuer, c.client_id, c.jit, c.default_role, c.enabled).where(
+        c.org_id == conn.org_id)).first()
+    return now is not None and tuple(now) == (conn.issuer, conn.client_id, conn.jit,
+                                              conn.default_role, True)
+
+
 def sign_in(request: Request, db: DbSession, conn: m.SsoConnection,
             claims: Dict[str, Any]) -> m.User:
     """The account the claims name, joined to the workspace; SsoError when the
-    workspace's rules refuse it."""
+    workspace's rules refuse it. ``conn`` is the connection as it was when the
+    sign-in began. From here to the commit the workspace is held, so nobody is
+    removed, switched off by the directory or left without this sign-on meanwhile."""
     if not conn.enabled:
         raise SsoError("SSO is turned off for this workspace.")
+    hold_org(db, conn.org_id)
+    if not unchanged(db, conn):     # the provider may have taken its time
+        raise SsoError("Single sign-on was changed while you signed in. Start again.")
     email = claimed_email(claims, conn.issuer)
-    dom = email.rsplit("@", 1)[1]
-    if dom not in verified_domains(db, conn.org_id):
+    dom = email_domain(email)
+    # The address in the one spelling accounts are kept under, so another spelling
+    # of the domain finds the same account (and its SCIM state), never a second one.
+    email = f"{email.rsplit('@', 1)[0]}@{dom}"
+    ours = verified_domains(db, conn.org_id)
+    if dom not in ours:
         raise SsoError(f"{dom} is not a verified domain of this workspace.")
     issuer, sub = normalize_issuer(conn.issuer), str(claims["sub"])[:255]
     ident = db.scalar(select(m.SsoIdentity).where(m.SsoIdentity.org_id == conn.org_id,
                                                   m.SsoIdentity.issuer == issuer,
                                                   m.SsoIdentity.subject == sub))
     user = db.get(m.User, ident.user_id) if ident else None
+    if user is not None and email_domain(user.email) not in ours:
+        # Linked while that account's domain was this workspace's. It is not any more, so this
+        # provider has no say over the account; the sign-on is for the address it names now.
+        db.delete(ident)
+        db.flush()
+        ident = user = None
     if user is None:
         user = db.scalar(select(m.User).where(m.User.email == email))
+    if user is not None and db.scalar(select(m.ScimUser.id).where(
+            m.ScimUser.org_id == conn.org_id, m.ScimUser.user_id == user.id,
+            m.ScimUser.active.is_(False))) is not None:
+        raise SsoError("This account was deactivated by your organisation's directory. Ask "
+                       "whoever manages it to activate the account again.")
     member = user is not None and db.scalar(select(m.Membership).where(
         m.Membership.org_id == conn.org_id, m.Membership.user_id == user.id)) is not None
     if not member:
         if not conn.jit:
             raise SsoError("You have no access to this workspace yet. Ask an owner for an invite.")
     if user is None:
-        user = m.User(email=email, pw_hash=NO_PASSWORD)
+        user = m.User(email=email, pw_hash=NO_PASSWORD, mailbox_proved_at=m.utcnow())
         db.add(user)
         db.flush()
+    elif not member and user.mailbox_proved_at is None:
+        # An account nobody in this workspace let in, and whose mailbox nobody ever
+        # proved: whoever opened it never had to own the address. The person the
+        # provider names gets it alone. A proved account keeps what its owner set.
+        keep_only_the_mailbox(db, user)
+        ident = None            # its sign-on links went too; this one is made anew
     if not member:
         role = conn.default_role if conn.default_role in ("member", "viewer") else "member"
         db.add(m.Membership(org_id=conn.org_id, user_id=user.id, role=role))
@@ -508,7 +566,8 @@ def _audit(request: Request, db: DbSession, org_ids, action: str, user=None, **t
 
 
 def _need(request: Request) -> None:
-    if not available():
+    from . import saml
+    if not (available() or saml.available()):
         raise HTTPException(404, missing_message())
 
 
@@ -529,14 +588,26 @@ def sso_lookup(request: Request, email: str = Form(""), next: str = Form("/"),
                db: DbSession = Depends(get_db)):
     _need(request)
     email = email.strip().lower()[:320]
-    found = org_for_email(db, email)
-    if found is None or not found[1].enabled:
+    from . import saml
+    via_saml = saml.lookup(db, email)
+    if via_saml is not None and not saml.available():
+        return render(request, "sso.html", 503, email=email, next=safe_next(next),
+                      error="Single sign-on is unavailable on this server right now. "
+                            "Ask your administrator.")
+    if via_saml is not None:
+        try:
+            return saml.begin(request, db, via_saml, next_path=next)
+        except saml.SamlError as exc:
+            return render(request, "sso.html", exc.status, email=email, next=safe_next(next),
+                          error=str(exc))
+    conn = conn_for_email(db, email)
+    if conn is None or not conn.enabled or not available():
         dom = email.rsplit("@", 1)[1] if "@" in email else email
         return render(request, "sso.html", 404, email=email, next=safe_next(next),
                       error=f"Single sign-on is not set up for {dom or 'that address'}. "
                             "Sign in with your email or password instead.")
     try:
-        return begin(request, db, found[1], next_path=next, login_hint=email)
+        return begin(request, db, conn, next_path=next, login_hint=email)
     except SsoError as exc:
         return render(request, "sso.html", 502, email=email, next=safe_next(next),
                       error=str(exc))
@@ -547,8 +618,11 @@ def sso_start(org_id: str, request: Request, next: str = "/", login_hint: str = 
               db: DbSession = Depends(get_db)):
     """A stable sign-in link per workspace (for an IdP app tile or a bookmark)."""
     _need(request)
+    from . import saml
+    if saml.active_here(db, org_id):
+        return redirect(f"/sso/saml/{quote(org_id)}/start?" + urlencode({"next": next}))
     conn = db.get(m.SsoConnection, org_id)
-    if conn is None or not conn.enabled:
+    if conn is None or not conn.enabled or not available():
         raise HTTPException(404, "single sign-on is not set up for this workspace")
     try:
         return begin(request, db, conn, next_path=next, login_hint=login_hint)
@@ -583,7 +657,7 @@ def sso_callback(request: Request, code: str = "", state: str = "", error: str =
     if row.test_by is not None:
         try:
             email = claimed_email(claims, conn.issuer)
-            dom = email.rsplit("@", 1)[1]
+            dom = email_domain(email)
             note = "" if dom in verified_domains(db, conn.org_id) else (
                 f" Note: {dom} is not a verified domain yet, so this person could not sign in.")
             return _done(request, _test_result(request, db, row, True,
@@ -663,18 +737,39 @@ def refresh_grant(state, conn: m.SsoConnection, doc: Dict[str, Any],
     return "ok", new if isinstance(new, str) else None
 
 
+def end_sessions(db: DbSession, org_id: str) -> int:
+    """End every session this workspace's OpenID Connect opened (with the caller's
+    commit), so none is left to come back to life when a sign-on is turned on again."""
+    hold_org(db, org_id)      # a sign-in under way commits first, and goes too
+    return db.query(m.Session).filter(
+        m.Session.method == "sso", m.Session.sso_org_id == org_id).delete(
+        synchronize_session=False)
+
+
+def forget_domain(db: DbSession, org_id: str, domain: str) -> None:
+    """A domain leaves the workspace: end the sessions its sign-on opened for accounts on
+    that domain and drop their links (with the caller's commit)."""
+    hold_org(db, org_id)      # a sign-in under way commits first, and goes too
+    for model, where in ((m.Session, m.Session.sso_org_id == org_id),
+                         (m.SsoIdentity, m.SsoIdentity.org_id == org_id)):
+        for row, email in db.execute(select(model, m.User.email).join(
+                m.User, m.User.id == model.user_id).where(where)).all():
+            if email_domain(email) == domain:
+                db.delete(row)
+
+
 def recheck_session(request: Request, db: DbSession, row: m.Session, now: dt.datetime) -> bool:
     """Keep an SSO session only while the IdP still accepts it. Every
     ``recheck_minutes`` (the workspace's setting; blank = never) the stored
     refresh token is traded at the IdP: a refusal ends the session; with no
     refresh token the person signs in through the IdP again (usually without a
     prompt while their IdP session lasts). An IdP that cannot be reached is
-    given until twice the interval. SSO turned off for the workspace ends it."""
+    given until twice the interval. SSO turned off or removed ends it at once."""
     conn = db.get(m.SsoConnection, row.sso_org_id)
-    if conn is None or not conn.recheck_minutes:
-        return True
-    if not conn.enabled:
+    if conn is None or not conn.enabled:    # whatever the interval is
         return False
+    if not conn.recheck_minutes:
+        return True
     last = row.sso_checked_at or row.created_at
     age = (now - last).total_seconds() / 60
     if age < conn.recheck_minutes:
@@ -702,51 +797,20 @@ def recheck_session(request: Request, db: DbSession, row: m.Session, now: dt.dat
 
 def enforced_org(db: DbSession, email: str) -> Optional[str]:
     """The workspace that requires SSO for this email, unless the email belongs
-    to one of that workspace's owners (break-glass)."""
-    found = org_for_email(db, email)
-    if found is None:
+    to one of that workspace's owners (break-glass). The one place the rule is
+    decided, for OpenID Connect and SAML alike: callers pass the email the app
+    itself uses, never one read from the request a second time."""
+    from . import saml
+    org_id = domain_org(db, email)
+    if org_id is None:
         return None
-    _dom, conn = found
-    if not (conn.enabled and conn.enforce):
+    if not any(c is not None and c.enabled and c.enforce
+               for c in (db.get(m.SsoConnection, org_id), db.get(saml.SamlConnection, org_id))):
         return None
     owner = db.scalar(select(m.Membership).join(m.User, m.User.id == m.Membership.user_id)
-                      .where(m.Membership.org_id == conn.org_id, m.Membership.role == "owner",
+                      .where(m.Membership.org_id == org_id, m.Membership.role == "owner",
                              m.User.email == email))
-    return None if owner is not None else conn.org_id
-
-
-class SsoEnforceMiddleware:
-    """Sends an email on a "Require SSO" workspace's verified domain to /sso
-    from the password, email-link, sign-up and invite forms."""
-
-    def __init__(self, app, state_getter):
-        self.app = app
-        self._state = state_getter
-
-    async def __call__(self, scope, receive, send):
-        if (scope["type"] != "http" or scope.get("method") != "POST"
-                or not ENFORCED_FORMS.match(scope.get("path", ""))):
-            return await self.app(scope, receive, send)
-        from starlette.concurrency import run_in_threadpool
-        body, receive = await audit._buffer(receive)
-        email = (parse_qs(body.decode("utf-8", "replace")).get("email") or [""])[0]
-        email = email.strip().lower()[:320]
-        if email and "@" in email:
-            state = self._state()
-
-            def look():
-                with state.sessions() as db:
-                    return enforced_org(db, email)
-
-            if await run_in_threadpool(look):
-                loc = "/sso?" + urlencode({"email": email})
-                await send({"type": "http.response.start", "status": 303,
-                            "headers": [(b"location", loc.encode()),
-                                        (b"cache-control", b"no-store"),
-                                        (b"content-length", b"0")]})
-                await send({"type": "http.response.body", "body": b""})
-                return
-        return await self.app(scope, receive, send)
+    return None if owner is not None else org_id
 
 
 def sign_in_link(org_id: str) -> str:

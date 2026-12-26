@@ -68,6 +68,7 @@ __all__ = [
     "VERDICT_COHERENCE_THRESHOLD",
     "VERDICT_LEAKAGE_DB",
     "VERDICT_INELIGIBLE_REASON",
+    "LEAKAGE_REASON",
     "crosstalk_verdict_suspected",
 ]
 
@@ -210,6 +211,7 @@ LEAKAGE_GATE_MARGIN_DB = 6.0
 # low-gain reproduction (~ -31 dBFS) and far below any normal capture (the corpus
 # loudest channels sit at -4 to -1 dBFS), so a normal recording never trips it.
 LOW_SIGNAL_WARN_DBFS = -30.0
+LOW_SIGNAL_WARNING_PREFIX = "signal level very low"
 
 CAUTION_RECOMMENDATION = "scan with caution"
 
@@ -287,6 +289,7 @@ VERDICT_INELIGIBLE_REASON = (
     "channel mapping unconfirmed: suspected swap/crosstalk; confirm mapping "
     "or supply provider metadata"
 )
+LEAKAGE_REASON = "cross-channel leakage; export the two voices separately"
 
 # The reason the `run` / MCP run gate emits when it refuses a verdict for
 # genuine CROSS-CHANNEL LEAKAGE (the principled, correlation-based signal: one
@@ -383,7 +386,7 @@ def _wav_header(path: str) -> Tuple[int, int]:
             return max(1, wf.getnchannels()), wf.getframerate()
     except (_wave.Error, EOFError, _struct.error, RuntimeError) as exc:
         raise ValueError(
-            f"{path!r} is not a readable PCM WAV ({exc or type(exc).__name__}). "
+            f"{path!r} is not a readable PCM WAV ({str(exc) or 'the file is empty or too short to be a WAV'}). "
             "Export a PCM WAV, e.g. ffmpeg -i input -acodec pcm_s16le output.wav"
         ) from exc
 
@@ -605,6 +608,45 @@ def _channels_identical(a, b) -> bool:
         if a[i] != b[i]:
             return False
     return True
+
+
+# Near-duplicate channels: a mono call exported to two channels, then re-encoded
+# or given a different gain per channel, is no longer byte-identical, so the
+# exact-equality test passes it. Its two channels still move together sample by
+# sample. Two real parties on separate channels sit near 0 here (measured under
+# 0.05 on this repository's recordings), so the bar is set far above that and
+# only ever adds a warning: it never refuses a recording.
+NEAR_DUPLICATE_MIN_CORR = 0.98
+NEAR_DUPLICATE_WARNING_PREFIX = "the two channels are almost the same signal"
+
+
+class _WaveformCorrelation:
+    """Accumulate zero-lag correlation in the existing bounded PCM pass.
+
+    Include the whole recording, not just a possibly silent or shared intro.
+    Remove DC from both channels, and count an inverted copy too.
+    """
+
+    def __init__(self):
+        self.n = 0
+        self.x = self.y = self.xx = self.yy = self.xy = 0.0
+
+    def update(self, caller, agent):
+        self.n += len(caller)
+        self.x += math.fsum(caller)
+        self.y += math.fsum(agent)
+        self.xx += math.fsum(x * x for x in caller)
+        self.yy += math.fsum(y * y for y in agent)
+        self.xy += math.fsum(x * y for x, y in zip(caller, agent))
+
+    def magnitude(self) -> float:
+        if not self.n:
+            return 0.0
+        cx = self.xx - self.x * self.x / self.n
+        cy = self.yy - self.y * self.y / self.n
+        if cx <= 0 or cy <= 0:
+            return 0.0
+        return min(1.0, abs(self.xy - self.x * self.y / self.n) / math.sqrt(cx * cy))
 
 
 def _peak_dbfs(peak: float) -> float:
@@ -986,7 +1028,8 @@ def trust_report(
     # frame_rms over the whole signal, plus peak / clipping / identity.
     from . import scan as _scan
 
-    stats = {"clip_lin": CLIP_PEAK_LIN}
+    correlation = _WaveformCorrelation()
+    stats = {"clip_lin": CLIP_PEAK_LIN, "correlation": correlation}
     frames = _scan.windowed_frame_rms(
         path, caller_channel, agent_channel, cfg.frame_ms, cfg.hop_ms,
         stats=stats)
@@ -1096,6 +1139,14 @@ def trust_report(
 
     # Non-blocking warnings (informational; they never change scorability).
     warnings: List[str] = []
+    if separated:
+        near_dup = correlation.magnitude()
+        if near_dup >= NEAR_DUPLICATE_MIN_CORR:
+            warnings.append(
+                f"{NEAR_DUPLICATE_WARNING_PREFIX} (waveform "
+                f"correlation {near_dup:.2f}); this may be one mono call "
+                "copied to both channels, in which case who interrupted whom "
+                "cannot be read from it")
     if base["recording"]["clipping"]["caller"]["clipped"]:
         warnings.append(
             f"caller channel is clipping ({c_clip * 100:.1f}% of samples at full "
@@ -1148,7 +1199,7 @@ def trust_report(
     loudest_peak_dbfs = max(_peak_dbfs(c_peak), _peak_dbfs(a_peak))
     if loudest_peak_dbfs < LOW_SIGNAL_WARN_DBFS:
         low_msg = (
-            f"signal level very low (loudest channel peaks at "
+            f"{LOW_SIGNAL_WARNING_PREFIX} (loudest channel peaks at "
             f"{loudest_peak_dbfs:.1f} dBFS); timing may be underestimated -- "
             "re-capture at a higher input level for an exact measurement"
         )
@@ -1214,7 +1265,8 @@ def trust_report(
         verdict_ineligible_reason = None  # not_scorable_reason already explains
     elif verdict_conflict:
         verdict_eligible = False
-        verdict_ineligible_reason = VERDICT_INELIGIBLE_REASON
+        verdict_ineligible_reason = (LEAKAGE_REASON if channel_map_confirmed
+                                     else VERDICT_INELIGIBLE_REASON)
     else:
         verdict_eligible = True
         verdict_ineligible_reason = None
@@ -1263,6 +1315,13 @@ def _clip_block(peak: float, clipped_fraction: float) -> dict:
         "clipped_fraction": round(clipped_fraction, 6),
         "clipped": clipped_fraction >= CLIP_WARN_FRACTION,
     }
+
+
+def mark_verdict_refused(row: dict, report: dict) -> None:
+    """Keep the cause on saved rows so pin can explain the same refusal."""
+    row["verdict_eligible"] = False
+    if report.get("channel_map_confirmed") and report.get("crosstalk_verdict_refused"):
+        row["crosstalk_verdict_refused"] = True
 
 
 def _finalize(base: dict, *, channels, crosstalk, scorability, warnings,
@@ -1457,6 +1516,9 @@ def render_text(report: dict) -> str:
             )
         if ch["possible_swap"]:
             lines.append(f"  possible channel swap: {ch['swap_reason']}")
+    for warning in report.get("warnings") or []:
+        if warning.startswith(NEAR_DUPLICATE_WARNING_PREFIX):
+            lines.append(f"  WARNING: {warning}")
     sc = report["scorability"]
     if "separation" in sc:
         # The --diarize (mono-scorability) path: report the separation tier, not

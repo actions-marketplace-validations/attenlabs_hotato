@@ -10,6 +10,7 @@ import os
 
 import pytest
 
+from hotato import prove
 from hotato import suite_run as SR
 from hotato.fleet.registry import Registry
 
@@ -216,6 +217,9 @@ def test_report_policy_does_not_gate_inconclusive(tmp_path):
     doc, base = SR.load_suite_file(p)
     res = SR.run_suite(doc, base, agent_id="agent-under-test", release_id="rc")
     assert res["exit_code"] == 0  # report policy: INCONCLUSIVE does not gate
+    # ... but nothing was scored, so it is no pass, and prove never calls it one.
+    assert res["counts"]["passed_tests"] == 0 and res["checks"]["scored"] == 0
+    assert prove._lane_suite(p, "agent-under-test")["verdict"] == prove.VERDICT_INCONCLUSIVE
 
 
 # =========================================================================
@@ -270,3 +274,17 @@ def test_reports_are_deterministic(tmp_path):
     assert "Per-dimension" in md
     html = SR.render_report_html(res)
     assert "<h1>Suite report" in html
+
+
+def test_suite_names_are_literal_in_reports(tmp_path):
+    res = _run(tmp_path)
+    bad = "bar|line\n``` `<!-- hide --> <img> [x](url) @user #123"
+    res['agent'] = res['suite_id'] = res['tests'][0]['scenario_id'] = bad
+    res['tests'][0]['status'] = "'><img>"
+    md = SR.render_report_md(res)
+    assert '<img>' not in md and '@user' not in md and '#123' not in md
+    assert '](' not in md and '<!--' not in md and '```' not in md
+    assert r'bar\|line' in md
+    page = SR.render_report_html(res)
+    assert '<img>' not in page and '&lt;img&gt;' in page
+    assert "st-'" not in page

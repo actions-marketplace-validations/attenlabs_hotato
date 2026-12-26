@@ -11,8 +11,8 @@ failure, not a pass. Override per pin with `--max-time-to-yield` and
 `--max-talk-over`.
 
 Two ways to gate on a pinned contract. The Action runs `hotato prove`, so a
-CI run also writes `proof.json`, and its text says which one it was ("tested
-your agent" or "(FROZEN CLIP)"):
+CI run also writes `proof.json`, and its text says which one it was ("pinned caller replayed
+against the agent" or "(FROZEN CLIP)"):
 
 - **Frozen** (default): `hotato prove --contracts contracts/` re-scores the
   recording each contract was created from. It catches evidence, policy and
@@ -26,32 +26,43 @@ your agent" or "(FROZEN CLIP)"):
   fixed. See [Replay the pinned caller](#replay-the-pinned-caller-against-the-pr-build)
   below and [REPLAY.md](REPLAY.md).
 
-## One command writes the record CI renders
+## See a finding, then add the gate
 
-`hotato check --demo` runs the whole loop offline and writes a Failure Record
-under `hotato-failure-record/` -- `failure-record.{json,md,html,svg}`: one
-caught failure with its evidence, in four paste-safe shapes. The Action below
-renders it per non-passing unit (its `records` output). The demo prints the
-headline and the Markdown and SVG share paths:
+`hotato check --demo` checks a bundled call offline. It prints the finding and the
+setting to check, and writes the result as JSON. The `local/` subfolder holds
+the listening page with audio and a JSON file that tells `pin` where to find
+the recording. Don't share that folder. The demo exits 0: it is not a gate.
 
-```
-Conversation failed: Agent did not yield; measured talk-over was 2.5 s.
-
-  Share in a PR:      hotato-failure-record/failure-record.md
-  Share as an image:  hotato-failure-record/failure-record.svg
+```bash
+hotato check --demo
 ```
 
-Preview it locally, then scaffold the durable gate into your own repository
-in one command:
+```text
+hotato-output/local/listen-apx-6b6440627a76.html
+hotato-output/local/autopsy-apx-6b6440627a76.json
+hotato-output/autopsy-apx-6b6440627a76.json
+```
+
+Then add the gate to your own repository with one command:
 
 ```bash
 hotato init starter --stack generic --out .
 # stack-tuned instead:  --stack vapi, retell, twilio, livekit, pipecat
 ```
 
-That writes a CI workflow verifying `contracts/` and re-scoring `fixtures/`
-on every push and pull request (a no-op until your first one lands), plus a
-stack-tuned `hotato.yaml`, `contracts/`, and `fixtures/`.
+It writes these files, and refuses to overwrite one that is there unless you pass `--force`:
+
+| File | What it is |
+|---|---|
+| `.github/workflows/hotato-contracts.yml` | on every push and pull request and once a week: `hotato prove --contracts contracts`. Passes while `contracts/` is empty. |
+| `hotato.yaml` | the folders and the stack you chose |
+| `HOTATO.md` | the next steps |
+| `contracts/` | where `hotato pin` puts the moments CI checks |
+| `reports/` | where you can keep reports |
+| `.gitignore` | keeps recordings and local output out of git |
+
+For a vendor whose calls hotato can download (Vapi, Retell, Twilio) the workflow also
+has a weekly scan, switched off until you turn it on.
 
 ## The root Action: verify your pinned contracts from any repository
 
@@ -61,11 +72,11 @@ status. The default run is offline -- the pinned Action revision executes
 straight off PYTHONPATH on the standard library alone, reaching no package
 index, no model, no ASR, no Node tool, no external judge, and no secret.
 
-Composite Action since v1.4.0. Adopt the current release (v2.3.0), pinned
+Composite Action since v1.4.0. Adopt the current release (v2.11.1), pinned
 by its full commit SHA; resolve the tag to its SHA first:
 
 ```bash
-git ls-remote https://github.com/attenlabs/hotato refs/tags/v2.3.0
+git ls-remote https://github.com/attenlabs/hotato refs/tags/v2.11.1
 ```
 
 Then commit this workflow (replace the `attenlabs/hotato` pin with the SHA
@@ -87,7 +98,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - id: hotato
         # Pin by full commit SHA (immutable); the comment names the release.
-        uses: attenlabs/hotato@<full-commit-sha>  # v2.3.0
+        uses: attenlabs/hotato@<full-commit-sha>  # v2.11.1
         with:
           contracts: contracts
       # Artifact upload is an explicit consumer step, pinned by full commit
@@ -104,7 +115,8 @@ jobs:
 posts a comment, uploads an artifact, or sends a notification -- retention and
 publication stay under your workflow's control. To get one pull-request
 comment per run (verdict, the contracts that did not pass with their
-evidence, and the comparison with the base branch), set `comment-pr: true`,
+evidence, an ASCII barge-in timeline of the caught moment, and the comparison
+with the base branch), set `comment-pr: true`,
 grant `pull-requests: write`, and optionally pass the base branch's result as
 `baseline`.
 
@@ -132,7 +144,7 @@ selects what runs. Everything else is optional:
 | Value | Effect |
 |---|---|
 | `action` (default) | Installs the pinned Action revision itself, `--no-deps`, no package-index egress -- exactly the revision your workflow pinned |
-| an exact version, e.g. `2.3.0` | `pip install --no-deps hotato==2.3.0` |
+| an exact version, e.g. `2.11.1` | `pip install --no-deps hotato==2.11.1` |
 | `preinstalled` | Skips installation (hotato is already on the runner) |
 
 A range or `latest` is refused, so the pin always names one exact
@@ -197,11 +209,15 @@ hotato prove --badge contract-verify.json        # writes .github/badges/hotato.
 ```
 
 ```markdown
-[![voice tested with hotato](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Facme%2Fvoice-agent%2Fmain%2F.github%2Fbadges%2Fhotato.json)](https://hotato.dev/?utm_source=badge)
+[![hotato contracts](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Facme%2Fvoice-agent%2Fmain%2F.github%2Fbadges%2Fhotato.json)](https://hotato.dev/?utm_source=badge)
 ```
 
-The badge reads `voice tested | hotato 12/12 pass`: green when every check
-passed, red otherwise. The raw URL comes from the `origin` remote (GitHub;
+The badge says whether the agent was run. After a replay (--replay-agent) it
+reads "voice tested: hotato 12/12 pass", green when every check passed, red
+otherwise. After a stored clip was only re-scored it reads "stored clip: hotato
+12/12 re-scored", grey when it passes (never green, because the agent was not
+run) and red when it fails. With no contracts it reads "hotato: no contracts".
+The raw URL comes from the `origin` remote (GitHub;
 the default branch from `origin/HEAD`, else the current branch); any other
 host takes `--url`. Nothing is hosted by hotato and the command makes no
 network call: shields.io reads the committed file, so the repository must be
@@ -221,7 +237,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: attenlabs/hotato@v2.3.0
+      - uses: attenlabs/hotato@v2.11.1
         with:
           contracts: contracts/
           badge: .github/badges/hotato.json
@@ -245,7 +261,7 @@ Point the contracts run at the agent built from the pull request instead:
 
 ```yaml
       - id: hotato
-        uses: attenlabs/hotato@<full-commit-sha>  # v2.3.0
+        uses: attenlabs/hotato@<full-commit-sha>  # v2.11.1
         with:
           contracts: contracts
           replay-agent: "cmd:python agent.py --replay"
@@ -301,7 +317,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install hotato
-        run: python -m pip install "hotato==2.3.0"
+        run: python -m pip install "hotato==2.11.1"
       - name: Check one recorded call
         run: hotato check calls/barge-in.wav --onset 2.0 --expect yield --format json > hotato-check.json
       - name: Re-score the pinned calls
@@ -348,12 +364,25 @@ every run instead:
 3. score the pair, caller on channel 0 and your agent on channel 1:
 
 ```bash
-hotato check your_call.wav --onset <seconds> --expect yield --format json > hotato-check.json
+hotato check your_call.wav --onset 2.4 --expect yield --format json > hotato-check.json
 ```
 
-`--onset` is the second the caller starts. Exit 0 is a pass, 1 means the
+Replace `2.4` with the second the caller starts. Exit 0 is a pass, 1 means the
 agent missed the expectation, 2 means the call was not scorable or the
-command was wrong; the JSON's `exit_code` field carries the same value.
+command was wrong. **Prefer that process status, without `--no-fail`.**
+
+If you use `--no-fail` to save a completed score first, still fail the job
+on command errors or missing/invalid output. The JSON `exit_code` is the
+frozen 2.7 bit, not the process status. It may be 0 even if nothing was
+judged, or 1 for a former failure that now passes or is reported as unjudged.
+For a parsed score envelope `env`, reject either a measured fault or incomplete
+coverage (including an empty set):
+
+```python
+ok = env["summary"]["failed"] == 0 and env["summary"]["events"] > 0 and not env["summary"].get("not_scorable", 0)
+```
+
+Fail the job if `ok` is false.
 
 ## Deltas against the base branch
 
@@ -446,17 +475,16 @@ hotato init ci --system azure      # azure-pipelines.yml
 hotato init ci --system circleci   # .circleci/config.yml
 ```
 
-Every generated config does the same four things: install the pinned
+Every generated config does the same three things: install the pinned
 hotato version (the one that generated the file), verify `contracts/`
-with `hotato contract verify`, re-score `fixtures/`, and
-publish the JSON reports plus the JUnit file. A regression exits non-zero
-and fails the pipeline; an empty `contracts/` or `fixtures/` directory is
-a normal starting state, and each gate is a no-op until your first one
-lands.
+with `hotato prove --contracts contracts`, and publish its JSON result
+(`contracts-verify.json`) and the JUnit file (`hotato.xml`). A regression exits
+non-zero and fails the pipeline. An empty `contracts/` directory is a normal
+starting state: the gate does nothing until your first contract lands.
 
 - **GitLab CI**: one `hotato` job on `python:3.12`;
   `artifacts.reports.junit` feeds the merge request test widget, and the
-  JSON reports upload with `when: always`.
+  JSON result uploads with `when: always`.
 - **Jenkins**: a declarative pipeline on a `python:3.12` docker agent
   (swap in `agent any` on a controller with Python 3.10+); `junit` and
   `archiveArtifacts` publish in the `post { always }` block.

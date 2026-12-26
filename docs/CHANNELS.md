@@ -1,7 +1,7 @@
 # Which channel is the caller
 
 A two-channel call recording has the caller on one channel and the agent on the
-other. No voice platform documents which is which, and a swapped recording
+other. Channel order can vary by platform and recording type. A swapped recording
 gives wrong answers without any error: a missed interruption reads as a
 talk-over, and a warning becomes a critical. This page says how hotato picks the
 caller channel, how to change it, and when it warns that a recording looks
@@ -13,7 +13,8 @@ swapped.
   **right** channel (channel 1).
 - `--caller-channel left|right` changes it (a channel number such as `0` or `1`
   also works). It is taken by `hotato check`, `hotato scan` (a folder and
-  `--stereo`) and every other command that reads a two-channel recording.
+  `--stereo`) and `hotato check --trust-only`. For vendor pulls, apply the flag when
+  checking the downloaded file, not on `scan --from`.
 - `--caller-channel right` puts the agent on the left channel unless
   `--agent-channel` says otherwise.
 - A report made with a non-default mapping gets its own report id, and
@@ -29,6 +30,12 @@ a `channel_mapping` block in the JSON (`caller_channel`, `agent_channel`,
 `swap_check`), and a row in the HTML report. A one-channel recording reports
 `caller_channel: null`: the caller and the agent are not separated.
 
+`source` is `browser-toggle` only in a report made on the hotato.dev/try page
+after the visitor set "Caller is on the: Right" there; the command line writes
+`default` or `flag`. Such a report's `swap_check` also carries
+`suspected_under_default` (bool): whether the default mapping looked swapped,
+so a re-scored report still shows what the page first saw.
+
 ## The swap warning
 
 hotato warns, and never swaps on its own, when either rule holds under the
@@ -38,7 +45,9 @@ Rule 1, who speaks first. Both of these hold:
 
 1. the channel mapped as the caller starts speaking first, at least 1.0 s before
    the channel mapped as the agent (or the agent channel never speaks), and
-2. the channel mapped as the caller speaks for longer overall.
+2. the channel mapped as the caller speaks for longer overall: at least 1.5 times
+   as long when each channel has 2 or more speech turns, since about equal talk
+   time in an exchange is an ordinary call the caller opened.
 
 Rule 2, talk-time shape, for calls where the caller really does speak first.
 Each channel has at least 2 speech turns, and the channel mapped as the caller:
@@ -79,10 +88,47 @@ and a caller-first test call built from the bundled demo calls, both warn
 swapped and stay quiet in order. The 2-turn floor keeps it off one-turn clips
 where the caller cuts the agent off at once (two suite clips fire without it).
 
+The 1.5 margin in rule 1 (22 Dec 2026), both rules on, measured without and with
+it, each recording in its correct order and swapped:
+
+| Set | Recordings | False warnings, without | with | Warned when swapped, without | with |
+|---|---:|---:|---:|---:|---:|
+| TurnFault-2ch labelled calls (from their labelled speech times) | 300 | 82 | 21 | 141 | 119 |
+| This repository's two-channel recordings | 186 | 0 | 0 | 152 | 135 |
+
+The labelled calls often open with the caller, which this repository's own
+recordings do not, so they are where a false warning shows.
+
 Limits: all but the 12 Vapi test calls are this repository's fixtures, which
 put the agent first by design. An outbound call where the person answers,
 speaks first and then talks most of the call can still trip either rule on a
 correctly mapped recording, so read the warning's reason before re-running.
+
+## Two separate recordings
+
+Scoring a caller file and an agent file together (for example,
+`hotato check --caller caller.wav --agent agent.wav --onset 2.4`) assumes both start at the same instant, because the delay
+between them is read as the agent's timing. There is no clock in the files to
+check that. When the two lengths differ by more than 0.5 s, hotato refuses with
+exit 2 and reports the skew and missing shared start time unless you pass `--aligned` (`aligned=True` in the library) to say that
+both start together. Direct pair scoring records `pair_alignment` on the event
+(`caller_sec`, `agent_sec`, `length_skew_sec`, `alignment_source` =
+`equal-length` for a match within 0.5 s, or `attested` for an explicit
+confirmation). Scoring uses the common duration. `--aligned` does not shift
+or resample the tracks. On `prove` it applies within each before/after pair.
+Equal lengths are not proof of alignment; they
+only mean the one visible sign of a mismatch is absent. The Vapi merge passes no
+attestation, so a skewed pair there falls back to Vapi's stereo file if available.
+
+## Near-identical channels
+
+A recording whose two channels are exactly equal is refused as not scorable. One
+that is nearly equal (a mono call copied to both channels, then re-encoded or
+given a different gain per channel) is scored with a warning when the
+absolute, mean-centered waveform correlation at zero lag over the whole call
+is at least 0.98. Inverted copies count too. The warning appears in the
+whole-call `hotato check` report and `hotato check --trust-only`. It does not
+change the score or override other checks, such as the leakage gate.
 
 ## Vapi
 
@@ -98,9 +144,11 @@ in order:
 
 If the shorter recording ends first it is padded with silence; the two files
 are taken to start together. When the two files cannot be merged (a download is
-refused, a file is not a one-channel recording, the sample rates differ),
+refused, a file is not a one-channel recording, the sample rates differ, or the
+lengths differ by more than 0.5 s),
 hotato prints one line on stderr with the reason and uses Vapi's stereo file
-instead: `artifact.recording.stereoUrl`, then `artifact.presignedStereoUrl`,
+instead: `artifact.recording.stereoUrl`, `artifact.recording.stereoRecordingUrl`,
+`artifact.recording.stereo.url`, then `artifact.presignedStereoUrl`,
 then the deprecated `artifact.stereoRecordingUrl` and `call.stereoRecordingUrl`.
 Its channel order is the default above, and the swap warning watches it.
 

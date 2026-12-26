@@ -1,11 +1,15 @@
-# OTel export: hotato findings in Langfuse, Phoenix and LangSmith
+# OTel export: hotato findings in Langfuse, Phoenix, LangSmith and Braintrust
 
 This page shows how to send hotato's findings for a call to an
 OpenTelemetry endpoint, so they sit next to your agent's own traces in
-Langfuse, Arize Phoenix, LangSmith or any OTLP collector. Export is opt-in
+Langfuse, Arize Phoenix, LangSmith, Braintrust or any OTLP collector. Export is opt-in
 per run. It sends timing findings and the recording's file name. Audio and
-transcripts stay on your machine. (Reading OTel traces INTO hotato is a
-separate feature: `docs/OTEL.md`.)
+transcripts stay on your machine.
+
+For export, `--otel` takes **no file**. To read a trace instead, use
+`hotato check call.wav --otel trace.json --out report.html`.
+That [local report](LATENCY-STAGES.md) does not send spans or need the
+exporter extra.
 
 ```bash
 pip install 'hotato[otel]'        # opentelemetry-sdk + OTLP/HTTP exporter (Apache-2.0)
@@ -15,7 +19,7 @@ pip install 'hotato[otel]'        # opentelemetry-sdk + OTLP/HTTP exporter (Apac
 
 | Where | How |
 | --- | --- |
-| CLI | `hotato check call .wav --otel` (or `HOTATO_OTEL_EXPORT=1`), optional `--otel-endpoint URL` |
+| CLI | `hotato check call.wav --otel` (or `HOTATO_OTEL_EXPORT=1`), optional `--otel-endpoint URL` |
 | Python | `report.to_otel()` on a turn-taking report, or `hotato.integrations.otel.export_report(result)` |
 | Pytest | `check_recording(path).to_otel()` before `.assert_ok()` |
 
@@ -58,6 +62,15 @@ export OTEL_EXPORTER_OTLP_ENDPOINT="https://api.smith.langchain.com/otel"   # EU
 export OTEL_EXPORTER_OTLP_HEADERS="x-api-key=<LANGSMITH_API_KEY>,Langsmith-Project=<project>"
 ```
 
+Braintrust ([docs](https://docs.braintrust.dev/integrations/sdk-integrations/opentelemetry/send-traces-and-logs)):
+
+```bash
+export OTEL_EXPORTER_OTLP_ENDPOINT="https://api.braintrust.dev/otel"   # EU: https://api-eu.braintrust.dev/otel
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer <BRAINTRUST_API_KEY>,x-bt-parent=project_id:<project id>"
+```
+
+Braintrust shows only traces with a root span; each hotato trace has one (the root call span below).
+
 `OTEL_SERVICE_NAME` sets the service name (default `hotato`).
 
 ## What one call looks like
@@ -93,7 +106,7 @@ call's real start instead, so the spans line up with the agent's own trace.
 
 ## Delivery
 
-`hotato check --otel` prints the trace id and the endpoint it handed the
+`hotato check call.wav --otel` prints the trace id and the endpoint it handed the
 spans to. The OpenTelemetry SDK logs a delivery error (a wrong key, an
 unreachable host) rather than raising it, so check the tool's UI or the
 logged warning when a trace does not appear. `docs/EGRESS.md` lists this

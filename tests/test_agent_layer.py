@@ -6,7 +6,6 @@ import json
 import os
 import re
 import shlex
-import subprocess
 import sys
 from pathlib import Path
 
@@ -14,6 +13,7 @@ import pytest
 
 import hotato
 from hotato import cli, mcp_server
+from tests._hang import run_process
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = str(Path(hotato.__file__).resolve().parent.parent)
@@ -27,8 +27,8 @@ def _version():
 def _rpc(*messages, cwd):
     stdin = "".join(json.dumps(m) + "\n" for m in messages)
     env = dict(os.environ, PYTHONPATH=SRC, HOTATO_NO_BROWSER="1")
-    proc = subprocess.run([sys.executable, "-m", "hotato.mcp_server"], input=stdin,
-                          capture_output=True, text=True, cwd=cwd, env=env, timeout=120)
+    proc = run_process([sys.executable, "-m", "hotato.mcp_server"], input=stdin,
+                          capture_output=True, text=True, cwd=cwd, env=env)
     assert proc.returncode == 0, proc.stderr
     return {r["id"]: r for r in map(json.loads, proc.stdout.splitlines())}
 
@@ -49,11 +49,15 @@ def test_mcp_server_over_stdio_lists_the_tools_and_runs_check_demo(tmp_path):
     call = replies[3]["result"]
     out = call["structuredContent"]
     assert call["isError"] is False and out["exit_code"] == 0
-    assert out["command"] == "hotato check --demo --platform vapi --format json"
+    assert out["command"] == "hotato check"
     assert out["result"]["kind"] == "autopsy" and out["result"]["incidents"]
     assert out["result"]["incidents"][0]["fix"]
-    # the report path is relative to the server's working directory, not this process's
-    assert (tmp_path / out["result"]["report_path"]).is_file()
+    assert out["result"]["report_path"] == ""
+    assert out["result"]["audio_included"] is False
+    assert out["result"]["incidents"][0]["t_sec"] == out["result"]["incidents"][0]["start_sec"]
+    assert (tmp_path / "hotato-output" / f"handoff-{out['result']['id']}.html").is_file()
+    assert str(tmp_path) not in json.dumps(call)
+    assert not any(item["type"] == "resource_link" for item in call["content"])
 
 
 @pytest.mark.parametrize("command", mcp_server.CORE_TOOL_NAMES)

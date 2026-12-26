@@ -15,6 +15,7 @@ from typing import Optional
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.routing import APIRoute
 from sqlalchemy import func, select
@@ -22,12 +23,15 @@ from sqlalchemy.orm import Session as DbSession
 
 from . import agents as agents_mod
 from . import (
+    bounds,
     callview,
     comments,
     connections,
+    dashboards,
     jobs,
     monitoring,
     queries,
+    repeats,
     schemas,
     simrun,
     testset,
@@ -36,9 +40,11 @@ from . import (
     upload,
 )
 from . import db as m
+from . import rules as rules_mod
 from .account import check_new_password
-from .api import _json_body
+from .api import _json_body, read_limited
 from .deps import (
+    ADDRESS_LIMIT,
     ANON_COOKIE,
     PROJECT_ROLES,
     ROLES,
@@ -54,26 +60,36 @@ from .deps import (
     ensure_not_deleting,
     get_cookie,
     get_db,
+    hold_org,
     member_ctx,
     note_attempt,
     owner_ctx,
+    owner_now,
     pretty_json,
     project_ctx,
     redirect,
+    refuse_without_sso,
     render,
     require_user,
     revoke_sessions,
+    revoke_tokens_of,
+    rotate_session,
     safe_next,
     session_user,
+    set_cookie,
     start_session,
+    still_owner,
     throttled,
     token_scopes,
     user_projects,
 )
 from .security import (
+    ODD_EMAIL,
     TOKEN_PREFIX,
     hash_password,
     new_secret_token,
+    odd_local_part,
+    redact_token_query,
     retell_signature_ok,
     sha256_hex,
     verify_password,
@@ -104,6 +120,18 @@ EXAMPLE_RULES = [{
 def healthz(db: DbSession = Depends(get_db)):
     db.execute(select(1))
     return {"ok": True}
+
+
+_FAVICON = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+            '<rect width="32" height="32" rx="9" fill="#ff5a1f"/></svg>')
+
+
+@router.get("/favicon.ico", include_in_schema=False)
+@router.get("/favicon.svg", include_in_schema=False)
+def favicon():
+    """The logo square, so a browser's automatic /favicon.ico request is not a 404."""
+    return Response(_FAVICON, media_type="image/svg+xml",
+                    headers={"Cache-Control": "public, max-age=86400"})
 
 
 @router.get("/static/hotato.css")
@@ -163,21 +191,25 @@ def login_form(request: Request, next: str = "/", db: DbSession = Depends(get_db
 def login(request: Request, email: str = Form(""), password: str = Form(""),
           next: str = Form("/"), db: DbSession = Depends(get_db)):
     email = email.strip().lower()[:320]
+    request.state.sign_in_email = email   # the audit log names a failed sign-in by it
+    refuse_without_sso(db, email, safe_next(next))   # before the password is looked at
     ip_key, em_key = f"login-ip:{client_ip(request)}", "login-em:" + sha256_hex(email)[:40]
-    if throttled(db, ip_key, 20, 15) or throttled(db, em_key, 8, 15):
+    if throttled(db, ip_key, *ADDRESS_LIMIT) or throttled(db, em_key, 8, 15):
         return render(request, "login.html", 429, **_login_landing(request, db), next=safe_next(next),
                       error="Too many sign-in attempts. Wait 15 minutes and try again.")
     u = db.scalar(select(m.User).where(m.User.email == email))
     now = m.utcnow()
-    if u is not None and u.locked_until is not None and u.locked_until > now:
+    checked = u.pw_hash if u else None
+    ok = verify_password(checked, password)
+    locked = u is not None and u.locked_until is not None and u.locked_until > now
+    if locked and ok:
         note_attempt(db, ip_key)
         return render(request, "login.html", 429, **_login_landing(request, db), next=safe_next(next),
                       error="Too many sign-in attempts. Wait a few minutes and try again.")
-    ok = verify_password(u.pw_hash if u else None, password)
     if not (u and ok):
         note_attempt(db, ip_key)
         note_attempt(db, em_key)
-        if u is not None:
+        if u is not None and not locked:
             lock_after_failure(u, now)
             db.commit()
         return render(request, "login.html", 401, **_login_landing(request, db), next=safe_next(next),
@@ -185,7 +217,7 @@ def login(request: Request, email: str = Form(""), password: str = Form(""),
     u.failed_logins, u.locked_until = 0, None
     db.commit()
     from . import mfa
-    return mfa.after_first_factor(request, db, u, next, method="password")
+    return mfa.after_first_factor(request, db, u, next, method="password", checked=checked)
 
 
 LOCK_AFTER = 5          # consecutive wrong passwords before an account lock
@@ -319,16 +351,19 @@ def signup(request: Request, email: str = Form(""), password: str = Form(""),
         raise HTTPException(403, "signup is closed")
     if not password_signup_open(request, db):
         raise HTTPException(403, "sign up with the emailed link: enter your email on /signup")
-    key = f"signup:{client_ip(request)}"
+    key, odd = f"signup:{client_ip(request)}", odd_local_part(email)
     email, org_name = email.strip().lower()[:320], org_name.strip()[:200]
+    refuse_without_sso(db, email)
     err = None
     if throttled(db, key, 10, 60):
-        err = "Too many sign-ups from this address. Try again later."
+        return signup_page(request, db, 429, error="Too many sign-ups from this address. Try again later.")
     elif not first_token_ok(request, db, token):
         note_attempt(db, key)
         return signup_page(request, db, 403, error=FIRST_TOKEN_ERROR)
     elif not _email_ok(email):
         err = "Enter a valid email address."
+    elif odd:
+        err = ODD_EMAIL
     elif (pw_err := check_new_password(request, password, email)):
         err = pw_err
     elif not org_name:
@@ -347,10 +382,29 @@ def signup(request: Request, email: str = Form(""), password: str = Form(""),
 
 
 def _invite(db: DbSession, token: str) -> Optional[m.Invite]:
-    inv = db.scalar(select(m.Invite).where(m.Invite.token_hash == sha256_hex(token)))
-    if inv is None or inv.used_at is not None or inv.expires_at < m.utcnow():
+    """The open invitation this token names. One made before invitations named
+    their address (no ``email``) is not valid any more: anyone holding it could
+    have opened an account on any address with it."""
+    digest = sha256_hex(token)
+    inv = db.scalar(select(m.Invite).where(m.Invite.token_hash == digest))
+    if (inv is None or not hmac.compare_digest(inv.token_hash, digest) or not inv.email
+            or inv.used_at is not None or inv.expires_at <= m.utcnow()):
         return None
     return inv
+
+
+def _claim_invite(db: DbSession, inv: m.Invite) -> bool:
+    """Use the invitation up, in the same transaction as the membership it gives.
+    False when somebody else did so since it was read, or it has expired."""
+    now = m.utcnow()
+    return db.query(m.Invite).filter(
+        m.Invite.id == inv.id, m.Invite.email == inv.email, m.Invite.token_hash == inv.token_hash,
+        m.Invite.used_at.is_(None), m.Invite.expires_at > now
+    ).update({m.Invite.used_at: now}, synchronize_session=False) == 1
+
+
+INVITE_OTHER = ("This invitation is for another email address. Ask the owner who sent it "
+                "for one to your own address.")
 
 
 @router.get("/invite/{token}")
@@ -370,37 +424,57 @@ def invite_accept(token: str, request: Request, email: str = Form(""), password:
     if inv is None:
         raise HTTPException(404, "this invite link is invalid, used or expired")
     org = db.get(m.Org, inv.org_id)
-    resp = None
+    new_account = user is None
+    if user is not None and user.email != inv.email:
+        return render(request, "invite.html", 403, user=user, invite=inv, org=org,
+                      error=INVITE_OTHER, token=token)
     if user is None:
-        key = f"invite:{client_ip(request)}"
+        key, odd = f"invite:{client_ip(request)}", odd_local_part(email)
         email = email.strip().lower()[:320]
+        refuse_without_sso(db, email)   # before the account is made or the invite used
         err = None
         if throttled(db, key, 10, 60):
             err = "Too many attempts. Try again later."
         elif not _email_ok(email):
             err = "Enter a valid email address."
+        elif odd:
+            err = ODD_EMAIL
+        elif email != inv.email:
+            err = INVITE_OTHER
         elif (pw_err := check_new_password(request, password, email)):
             err = pw_err
         elif db.scalar(select(m.User).where(m.User.email == email)):
-            err = "That email already has an account. Sign in, then open this link again."
+            # Do the same password work as account creation.
+            hash_password(password)
+            err = "Could not join with these details. Sign in, then open this link again."
         if err:
             note_attempt(db, key)
             return render(request, "invite.html", 400, user=None, invite=inv, org=org,
                           error=err, token=token)
+    hold_org(db, inv.org_id)
+    if not _claim_invite(db, inv):  # first, so a second request makes no account
+        db.rollback()
+        raise HTTPException(404, "this invite link is invalid, used or expired")
+    if user is None:
         user = _create_account(db, email, password)
-        resp = True
-    if not db.scalar(select(m.Membership).where(m.Membership.org_id == inv.org_id,
-                                                m.Membership.user_id == user.id)):
+    joining = not db.scalar(select(m.Membership).where(m.Membership.org_id == inv.org_id,
+                                                      m.Membership.user_id == user.id))
+    if joining:
         db.add(m.Membership(org_id=inv.org_id, user_id=user.id, role=inv.role))
-    inv.used_at = m.utcnow()
-    db.commit()
+    if joining and not new_account:
+        raw, age = rotate_session(request, db, user.id)
+    else:
+        db.commit()
     first = db.scalar(select(m.Project).where(m.Project.org_id == inv.org_id)
                       .order_by(m.Project.created_at))
     target = f"/p/{first.id}/" if first else "/"
-    if resp:
+    if new_account:
         from . import mfa
         return mfa.after_first_factor(request, db, user, target, method="invite")
-    return redirect(target)
+    resp = redirect(target)
+    if joining:
+        set_cookie(request, resp, SESSION_COOKIE, raw, max_age=age)
+    return resp
 
 
 # --------------------------------------------------------------- home + projects
@@ -438,9 +512,26 @@ def create_project(org_id: str, name: str = Form(""), user=Depends(require_user)
     return redirect(f"/p/{p.id}/onboarding")
 
 
+class AgentNamer:
+    """``agent_name(id)`` for the templates: the agent's name from its platform
+    (read once, on first use, from the app's cached agent lists), else the id
+    itself, else a dash for a call with no agent id."""
+
+    def __init__(self, request, db, ctx):
+        self.request, self.db, self.ctx, self.names = request, db, ctx, None
+
+    def __call__(self, agent_id) -> str:
+        if not agent_id:
+            return "-"
+        if self.names is None:
+            self.names = _agent_names(self.request, self.db, self.ctx)[0]
+        return self.names.get(agent_id) or agent_id
+
+
 def _base(request, ctx: ProjectCtx, user, db, section, **extra):
     return dict(user=user, ctx=ctx, project=ctx.project, org=ctx.org, section=section,
-                projects=user_projects(db, user), **extra)
+                projects=user_projects(db, user), agent_name=AgentNamer(request, db, ctx),
+                **extra)
 
 
 # ------------------------------------------------------------------- overview
@@ -448,6 +539,10 @@ def _base(request, ctx: ProjectCtx, user, db, section, **extra):
 @router.get("/p/{pid}/")
 def overview(request: Request, ctx: ProjectCtx = Depends(project_ctx),
              user=Depends(require_user), db: DbSession = Depends(get_db)):
+    first = None if request.query_params.get("overview") else dashboards.home_path(db, ctx.project.id)
+    if first:    # an owner chose a dashboard as the project's first page
+        return redirect(first)
+    callview.check_window(db, ctx.project.id, {}, request.app.state.settings.max_scan_rows)
     ov = queries.overview(db, ctx.project.id)
     n_samples = sample_calls(db, ctx)
     # the sample calls are the demo's, not the customer's: they never stand in
@@ -469,31 +564,98 @@ def _float_or_none(v: str) -> Optional[float]:
     return f if f is None or math.isfinite(f) else None
 
 
+CALL_FILTER_KEYS = ("agent", "since", "incident_type", "only_incidents", "score_below", "q",
+                    "verdict", "tag", "date_from", "date_to", "metric", "metric_op",
+                    "metric_value")
+
+
+def call_filters(agent: str = "", since: str = "7d", incident_type: str = "",
+                 only_incidents: str = "", score_below: str = "", q: str = "",
+                 verdict: str = "", tag: str = "", date_from: str = "", date_to: str = "",
+                 metric: str = "", metric_op: str = ">", metric_value: str = "") -> dict:
+    """The calls list's filters, as the list page, its CSV download and the
+    bulk actions all read them: ``(search keywords, metric filter, page values)``."""
+    verdict = verdict if verdict in callview.VERDICTS else ""
+    mf = callview.metric_filter(metric, metric_op, metric_value)
+    f = dict(agent=agent, since=since, incident_type=incident_type, only_incidents=only_incidents,
+             score_below=score_below, q=q[:200], verdict=verdict, tag=tag, date_from=date_from,
+             date_to=date_to, metric=mf[0] if mf else "", metric_op=mf[1] if mf else "",
+             metric_value=metric_value.strip()[:30] if mf else "")
+    keys = dict(q=q, agent=agent, verdict=verdict, incident_type=incident_type, tag=tag,
+                since=since, date_from=date_from, date_to=date_to,
+                only_incidents=bool(only_incidents), score_below=_float_or_none(score_below))
+    return {"f": f, "keys": keys, "metric_f": mf}
+
+
 @router.get("/p/{pid}/calls")
-def calls(request: Request, agent: str = "", since: str = "7d", incident_type: str = "",
-          only_incidents: str = "", score_below: str = "", page: int = 1, q: str = "",
-          verdict: str = "", tag: str = "", date_from: str = "", date_to: str = "",
+def calls(request: Request, page: int = 1, cf: dict = Depends(call_filters),
           ctx: ProjectCtx = Depends(project_ctx), user=Depends(require_user),
           db: DbSession = Depends(get_db)):
     page = max(1, min(page, 10000))
-    verdict = verdict if verdict in callview.VERDICTS else ""
-    rows, total = callview.search_calls(
-        db, ctx.project.id, q=q, agent=agent, verdict=verdict, incident_type=incident_type,
-        tag=tag, since=since, date_from=date_from, date_to=date_to,
-        only_incidents=bool(only_incidents), score_below=_float_or_none(score_below), page=page)
-    f = dict(agent=agent, since=since, incident_type=incident_type, only_incidents=only_incidents,
-             score_below=score_below, q=q[:200], verdict=verdict, tag=tag, date_from=date_from,
-             date_to=date_to)
+    f = cf["f"]
+    callview.check_window(db, ctx.project.id, cf["keys"], request.app.state.settings.max_scan_rows)
+    rows, total = callview.search_calls(db, ctx.project.id, page=page, metric_f=cf["metric_f"],
+                                        **cf["keys"])
     return render(request, "calls.html", **_base(
         request, ctx, user, db, "calls", rows=rows, total=total, page=page, f=f,
         pages=max(1, -(-total // queries.PAGE)), agents=queries.call_filters(db, ctx.project.id),
         since_options=list(queries.SINCE), qs=urlencode({k: v for k, v in f.items() if v}),
         metrics=callview.metric_options(db, ctx.project.id),
+        metric_columns=callview.list_columns(), metric_ops=tuple(callview.METRIC_OPS),
+        csv_limit=min(callview.CSV_LIMIT, request.app.state.settings.max_export_rows),
         tags_all=comments.project_tags(db, ctx.project.id),
         tags=comments.call_tags(db, ctx.project.id, [r.id for r in rows]),
         verdict_of=callview.verdict, chips_of=callview.metric_chips,
         notice=request.query_params.get("notice", "")[:300],
         n_samples=sample_calls(db, ctx)))
+
+
+@router.get("/p/{pid}/calls/export.csv")
+def calls_csv(request: Request, cf: dict = Depends(call_filters),
+              ctx: ProjectCtx = Depends(project_ctx), db: DbSession = Depends(get_db)):
+    """The calls the list's filters match, all of them (not one page), as a CSV
+    file. Cells that could run as a spreadsheet formula are quoted as text."""
+    import csv
+    import io
+    import tempfile
+
+    from . import export
+
+    settings = request.app.state.settings
+    pid = ctx.project.id
+    callview.check_window(db, pid, cf["keys"], settings.max_scan_rows)
+    limit = min(callview.CSV_LIMIT, settings.max_export_rows)
+    names = _agent_names(request, db, ctx)[0]
+    # Spool so even late overflows return 413, not a successful partial CSV.
+    out = tempfile.SpooledTemporaryFile(max_size=1024 * 1024)
+    budget = bounds.Budget(settings)
+    n = 0
+    try:
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\r\n")
+
+        def emit(row):
+            buf.seek(0)
+            buf.truncate()
+            writer.writerow(row)
+            data = buf.getvalue().encode("utf-8")
+            budget.charge(size=len(data))
+            out.write(data)
+
+        emit(callview.CSV_HEAD)
+        for rows in callview.csv_batches(db, pid, cf["keys"], cf["metric_f"], limit):
+            tags = comments.call_tags(db, pid, [c.id for c in rows])
+            for c in rows:
+                emit(callview.csv_row(c, tags.get(c.id, []), names.get(c.agent_id or "", ""),
+                                      connections.stack_label(c.stack)))
+                n += 1
+        out.seek(0)
+    except BaseException:
+        out.close()
+        raise
+    return export.Download(out, media_type="text/csv; charset=utf-8", headers={
+        "Content-Disposition": 'attachment; filename="calls.csv"',
+        "Cache-Control": "private, no-store", "X-Rows": str(n), "X-Cut": "0"})
 
 
 @router.get("/p/{pid}/calls/{call_pk}")
@@ -529,9 +691,17 @@ def tests(request: Request, page: int = 1, ctx: ProjectCtx = Depends(project_ctx
     rows = db.scalars(q.order_by(m.TestRun.started_at.desc()).offset((page - 1) * 50).limit(50)).all()
     sims = {s.test_run_pk: s for s in db.scalars(select(m.SimRun).where(
         m.SimRun.test_run_pk.in_([r.id for r in rows])))} if rows else {}
+    # Use one snapshot for both counts, including while a run is still in progress.
+    judged = {}
+    if sims:
+        sc = m.SimCase
+        judged = {pk: (passed, total) for pk, passed, total in db.execute(
+            select(sc.test_run_pk, func.count().filter(sc.status == "passed"), func.count())
+            .where(sc.test_run_pk.in_(sims), sc.status.in_(simrun.CASE_JUDGED))
+            .group_by(sc.test_run_pk))}
     return render(request, "tests.html", **_base(
         request, ctx, user, db, "tests", rows=rows, page=page, pages=max(1, -(-total // 50)),
-        sims=sims, skipped=jobs.recent(db, ctx.project.id, jobs.SCHEDULE, "skipped")
+        sims=sims, judged=judged, skipped=jobs.recent(db, ctx.project.id, jobs.SCHEDULE, "skipped")
         if page == 1 else []))
 
 
@@ -559,8 +729,10 @@ def test_run(run_pk: str, request: Request, ctx: ProjectCtx = Depends(project_ct
         cases = sorted(cases, key=lambda c: order.get(c.id, 0))
     reasons = {c.id: turns.reason(_verdicts(c)) for c in cases}
     statuses = [s.status for s in sim_cases.values()]
+    rep_tests = repeats.tests_of_run(db, r, settings=request.app.state.settings)
     return render(request, "testrun.html", **_base(
         request, ctx, user, db, "tests", run=r, cases=cases, sim=sim, sim_cases=sim_cases,
+        rep_tests=rep_tests, rep_summary=repeats.summary(rep_tests),
         reasons=reasons, n_judged=sum(1 for s in statuses if s in simrun.CASE_JUDGED),
         n_completed=statuses.count("completed"),
         run_evals=run_eval_summary(db, ctx, cases, sim_cases)))
@@ -593,14 +765,15 @@ def _case_page(request, ctx, user, db, run_pk, case_pk, status=200, **extra):
     has_audio = bool(sc and simrun.audio_file(request.app.state.settings, sc.audio_path))
     tl = sc.timeline if sc is not None and isinstance(sc.timeline, dict) else {}
     pin = tl.get("pin") or {}
-    pin_cmd = turns.pin_commands(pin.get("ref"), pin.get("expect")) if has_audio else None
+    selected = turns.timeline_pin(tl) if has_audio else None
+    pin_cmd = turns.pin_commands(pin.get("ref"), pin.get("expect")) if selected else None
     pinned = testset.item_for_case(db, r, c)
     extra.setdefault("testset_error", None)
     return render(request, "case.html", status, **_base(
         request, ctx, user, db, "tests", run=r, case=c, sim_case=sc, has_audio=has_audio,
         reason=turns.reason(_verdicts(c)), pin_cmd=pin_cmd,
         incidents=tl.get("incidents") or [], summary=turns.recording_summary(tl),
-        can_pin=bool(has_audio and pin.get("ref") and ctx.can_run), pinned=pinned,
+        can_pin=bool(selected and ctx.can_run), pinned=pinned,
         pinned_href=testset.source_href(pinned) if pinned else None,
         pinned_cmd=testset.verify_command(pinned) if pinned else None,
         pinned_bundle=bool(pinned and testset.bundle_dir(request.app.state.settings, pinned)),
@@ -643,8 +816,15 @@ def _alerts_ctx(request, ctx, user, db, **extra):
         webhook_signed=bool(saved.get("webhook_secret")), new_webhook_secret=None,
         channels=schemas.CHANNELS)
     c.update(rule_form_ctx())
+    names, choices = _agent_names(request, db, ctx)
+    c.update(agent_choices=choices, rule_rows=[
+        (r, rules_mod.sentence(r, metric_label, names, when_only=True),
+         ", ".join(rules_mod.agent_label(a, names) for a in r.get("agents") or []) or "every agent")
+        for r in c["rules"]])
     kind = (extra.get("rule_v") or {}).get("kind") or request.query_params.get("kind") or "metric"
-    c["rule_kind"] = kind if kind in ("metric", "incident") else "metric"
+    c["rule_kind"] = kind if kind in ("metric", "incident", "trend") else "metric"
+    bounds.check_rows(db, select(m.Call.ts).where(m.Call.project_id == ctx.project.id),
+                      request.app.state.settings.max_scan_rows, "alert history")
     c.update(_alert_history_ctx(db, ctx, mon), tested=request.query_params.get("tested"))
     c.update(extra)
     return c
@@ -652,9 +832,7 @@ def _alerts_ctx(request, ctx, user, db, **extra):
 
 # ---- alerts: history, fired count, test alert, metric names (field E, gap 10/17)
 
-FAULT_NAMES = {"any": "any fault", "barge-in": "missed interruption", "talk-over": "talk-over",
-               "dead-air": "dead air", "latency-spike": "slow reply",
-               "echo-suspected": "echo suspected"}
+FAULT_NAMES = timing.FAULT_NAMES
 METRIC_LABELS = {
     "score": "Call score", "incident_count": "Faults found", "critical_count": "Critical faults",
     "warning_count": "Warning faults", "duration_s": "Call length (s)",
@@ -693,7 +871,7 @@ def read_alert_history(db, project_id: str, limit: int = HISTORY_ROWS):
     rows = db.execute(select(m.Call.id, m.Call.call_id, m.Call.agent_id, m.Call.stack,
                              m.Call.scored_at, m.Call.alerts_fired)
                       .where(m.Call.project_id == project_id)
-                      .order_by(m.Call.scored_at.desc())).all()
+                      .order_by(m.Call.scored_at.desc()).execution_options(yield_per=100))
     history, total = [], 0
     for pk, call_id, agent, stack, at, fired in rows:
         rules = [str(r) for r in (fired if isinstance(fired, list) else [])]
@@ -748,8 +926,7 @@ def alert_test(request: Request, ctx: ProjectCtx = Depends(owner_ctx),
                     call_id=event["call_id"], stack=event["stack"], agent_id=event["agent_id"],
                     score=event["score"], started_at=None, incidents=event["incidents"],
                     test=True)
-                ok = _notify.post_notification(dest.webhook_url, payload,
-                                               secrets=dest.webhook_secrets)
+                ok = dest.post(dest.webhook_url, payload, secrets=dest.webhook_secrets)
             else:
                 ok = _mon._send_channel(dest, ch, rule, event, link, prefix="[TEST] ")
         except Exception:  # noqa: BLE001 - one broken channel never hides the others
@@ -940,7 +1117,7 @@ def _settings_ctx(request, ctx, user, db, **extra):
                  query_tokens=request.app.state.settings.query_tokens,
                  delete_grace_days=request.app.state.settings.delete_grace_days,
                  providers=connections.PROVIDERS, key_hints=connections.KEY_HINTS, base_url=str(request.base_url).rstrip("/"),
-                 new_token=None, invite_link=None, error=None,
+                 new_token=None, invite_link=None, invite_email=None, error=None,
                  **{**_monitor_settings(request, db, ctx), **extra})
 
 
@@ -954,9 +1131,13 @@ TOKEN_EXPIRY_DAYS = (30, 90, 365)   # the choices; blank = never expires
 ROTATE_OVERLAP_HOURS = 24
 
 
-def _new_token(db: DbSession, project_id: str, name: str, scopes, expires_at, user_id):
+def _new_token(request: Request, db: DbSession, ctx: ProjectCtx, name: str, scopes,
+               expires_at, user_id):
+    # Generate outside the workspace write lock. Admission and insertion still
+    # share one locked transaction, including the caller's final owner check.
     raw = new_secret_token(TOKEN_PREFIX)
-    tok = m.ApiToken(project_id=project_id, name=(name.strip() or "token")[:100],
+    bounds.issue_room(request, db, ctx)
+    tok = m.ApiToken(project_id=ctx.project.id, name=(name.strip() or "token")[:100],
                      token_hash=sha256_hex(raw), hint=raw[:8], scopes=",".join(scopes),
                      expires_at=expires_at, created_by=user_id)
     db.add(tok)
@@ -975,8 +1156,14 @@ async def token_create(request: Request, ctx: ProjectCtx = Depends(owner_ctx),
     if days and (not days.isdigit() or int(days) not in TOKEN_EXPIRY_DAYS):
         raise HTTPException(400, "expires_days: 30, 90, 365 or blank")
     exp = m.utcnow() + dt.timedelta(days=int(days)) if days else None
-    raw, _tok = _new_token(db, ctx.project.id, str(form.get("name") or ""), scopes, exp, user.id)
-    db.commit()
+
+    def make() -> str:      # in a thread, whole: the event loop must not wait for a lock
+        raw, _tok = _new_token(request, db, ctx, str(form.get("name") or ""), scopes, exp,
+                               user.id)
+        still_owner(request, db, ctx.org.id, user.id)
+        db.commit()
+        return raw
+    raw = await run_in_threadpool(make)
     c = _settings_ctx(request, ctx, user, db)
     c["new_token"] = raw
     return render(request, "settings.html", **c)
@@ -996,11 +1183,13 @@ def token_rotate(tok_id: str, request: Request, ctx: ProjectCtx = Depends(owner_
     if old.rotated_to:
         raise HTTPException(409, "this token was already rotated; rotate its successor")
     life = (old.expires_at - old.created_at) if old.expires_at else None
-    raw, new = _new_token(db, ctx.project.id, old.name, token_scopes(old),
+    raw, new = _new_token(request, db, ctx, old.name, token_scopes(old),
                           now + life if life else None, user.id)
     overlap = now + dt.timedelta(hours=ROTATE_OVERLAP_HOURS)
     old.expires_at = min(old.expires_at, overlap) if old.expires_at else overlap
     old.rotated_to = new.id
+    db.flush()
+    still_owner(request, db, ctx.org.id, user.id)
     db.commit()
     c = _settings_ctx(request, ctx, user, db)
     c["new_token"] = raw
@@ -1024,14 +1213,26 @@ class KeyRefused(Exception):
     """The key was not saved; ``args[0]`` is the sentence to show."""
 
 
+def _enable_monitor(db: DbSession, ctx: ProjectCtx, user, provider: str) -> None:
+    """The scheduled monitor goes ON for a newly connected platform (when nobody
+    set one)."""
+    mon = _monitor_row(db, ctx.project.id)
+    if mon.schedule == "off" and mon.provider in (None, provider):
+        mon.provider, mon.schedule, mon.next_run_at = provider, "hourly", None
+        mon.updated_at, mon.updated_by = m.utcnow(), user.id
+
+
 def connect_key(request: Request, ctx: ProjectCtx, user, db: DbSession, provider: str,
-                api_key: str):
+                api_key: str, first: Optional[dict] = None):
     """Test ``api_key`` against the platform through the app's connection test and
     save it only when the platform accepts it (KeyRefused otherwise: nothing is
     stored, so a rejected key never shows as saved). On success, a platform the
     monitor can pull from also gets the scheduled monitor ON (when nobody set one)
     and a backfill pull of its recent calls queued at once. Returns the pull job
-    id or None."""
+    id or None. ``first`` is the first import's choice (``{"since", "agents"}``,
+    see :func:`parse_first_import`): ``since`` of ``skip`` starts no pull and
+    the monitor follows from now; ``{"hold": True}`` saves the key and starts
+    nothing, so the page can offer the agents first."""
     if provider not in connections.PROVIDERS:
         raise HTTPException(400, "unknown provider")
     api_key = api_key.strip()
@@ -1060,16 +1261,22 @@ def connect_key(request: Request, ctx: ProjectCtx, user, db: DbSession, provider
     row.secret_enc, row.last_test_at, row.last_test_ok = enc, m.utcnow(), True
     row.last_test_detail = (detail or "")[:300]
     job_id = None
-    if provider in monitoring.PROVIDERS:
+    first = first or {}
+    if provider in monitoring.PROVIDERS and not first.get("hold"):
+        _enable_monitor(db, ctx, user, provider)
+    if provider in monitoring.PROVIDERS and first.get("since") == "skip":
         mon = _monitor_row(db, ctx.project.id)
-        if mon.schedule == "off" and mon.provider in (None, provider):
-            mon.provider, mon.schedule, mon.next_run_at = provider, "hourly", None
-            mon.updated_at, mon.updated_by = m.utcnow(), user.id
+        if mon.provider in (None, provider) and mon.cursor is None:
+            mon.provider, mon.cursor = provider, time.time()
     db.commit()
+    if first.get("hold") or first.get("since") == "skip":
+        return None
     if provider in monitoring.PROVIDERS and ctx.can_run:
+        payload = {"provider": provider}
+        if first.get("since"):
+            payload.update(since=first["since"], agents=first.get("agents") or [])
         try:
-            job, created = jobs.start(db, ctx.project.id, user.id, jobs.PULL,
-                                      {"provider": provider})
+            job, created = jobs.start(db, ctx.project.id, user.id, jobs.PULL, payload)
             if created:
                 jobs.submit(request.app.state, job.id)
             job_id = job.id
@@ -1079,11 +1286,15 @@ def connect_key(request: Request, ctx: ProjectCtx, user, db: DbSession, provider
 
 
 @router.post("/p/{pid}/settings/connections", dependencies=[Depends(csrf_guard)])
-def connection_save(request: Request, provider: str = Form(""), api_key: str = Form(""),
-                    ctx: ProjectCtx = Depends(owner_ctx), user=Depends(require_user),
-                    db: DbSession = Depends(get_db)):
+async def connection_save(request: Request, provider: str = Form(""), api_key: str = Form(""),
+                          ctx: ProjectCtx = Depends(owner_ctx), user=Depends(require_user),
+                          db: DbSession = Depends(get_db)):
     try:
-        job_id = connect_key(request, ctx, user, db, provider, api_key)
+        first = parse_first_import(await request.form())
+        job_id = connect_key(request, ctx, user, db, provider, api_key, first)
+    except ValueError as exc:
+        return render(request, "settings.html", 400, **_settings_ctx(
+            request, ctx, user, db, key_error=str(exc), key_error_provider=provider))
     except KeyRefused as exc:
         return render(request, "settings.html", 400, **_settings_ctx(
             request, ctx, user, db, key_error=str(exc), key_error_provider=provider))
@@ -1121,29 +1332,45 @@ def connection_delete(provider: str, ctx: ProjectCtx = Depends(owner_ctx),
 
 
 @router.post("/p/{pid}/settings/invites", dependencies=[Depends(csrf_guard)])
-def invite_create(request: Request, role: str = Form("member"), ctx: ProjectCtx = Depends(owner_ctx),
+def invite_create(request: Request, role: str = Form("member"), email: str = Form(""),
+                  ctx: ProjectCtx = Depends(owner_ctx),
                   user=Depends(require_user), db: DbSession = Depends(get_db)):
     if role not in ROLES:
         raise HTTPException(400, "role must be owner, member, viewer or auditor")
+    odd, email = odd_local_part(email), email.strip().lower()[:320]
+    if not _email_ok(email) or odd:
+        c = _settings_ctx(request, ctx, user, db)
+        c["error"] = ODD_EMAIL if odd else (
+            "Enter the email address of the person you invite: only that address can "
+            "accept the invitation.")
+        return render(request, "settings.html", 400, **c)
     raw = new_secret_token()
+    bounds.issue_room(request, db, ctx, invite=True)
     db.add(m.Invite(org_id=ctx.org.id, token_hash=sha256_hex(raw), role=role, created_by=user.id,
-                    expires_at=m.utcnow() + dt.timedelta(days=7)))
+                    email=email, expires_at=m.utcnow() + dt.timedelta(days=7)))
+    db.flush()
+    still_owner(request, db, ctx.org.id, user.id)
     db.commit()
     c = _settings_ctx(request, ctx, user, db)
     c["invite_link"] = f"{c['base_url']}/invite/{raw}"
+    c["invite_email"] = email
     return render(request, "settings.html", **c)
 
 
 @router.post("/p/{pid}/settings/members/{member_user_id}/remove", dependencies=[Depends(csrf_guard)])
 def member_remove(member_user_id: str, request: Request, ctx: ProjectCtx = Depends(owner_ctx),
                   user=Depends(require_user), db: DbSession = Depends(get_db)):
-    mem = db.scalar(select(m.Membership).where(m.Membership.org_id == ctx.org.id,
-                                               m.Membership.user_id == member_user_id))
+    owner_now(request, db, ctx.org.id, user.id)
+    mem = db.scalar(select(m.Membership).where(
+        m.Membership.org_id == ctx.org.id, m.Membership.user_id == member_user_id
+    ).execution_options(populate_existing=True))
     if mem is None:
+        db.rollback()
         raise HTTPException(404, "not found")
     owners = db.scalar(select(func.count()).select_from(m.Membership).where(
         m.Membership.org_id == ctx.org.id, m.Membership.role == "owner")) or 0
     if mem.role == "owner" and owners <= 1:
+        db.commit()
         c = _settings_ctx(request, ctx, user, db)
         c["error"] = "An organisation needs at least one owner."
         return render(request, "settings.html", 400, **c)
@@ -1152,7 +1379,7 @@ def member_remove(member_user_id: str, request: Request, ctx: ProjectCtx = Depen
         m.ProjectRole.user_id == member_user_id,
         m.ProjectRole.project_id.in_(select(m.Project.id).where(m.Project.org_id == ctx.org.id))
     ).delete(synchronize_session=False)
-    db.commit()
+    revoke_tokens_of(db, ctx.org.id, member_user_id)
     revoke_sessions(db, member_user_id)
     return redirect(f"/p/{ctx.project.id}/settings" if member_user_id != user.id else "/login")
 
@@ -1193,7 +1420,9 @@ def _monitor_settings(request, db, ctx) -> dict:
                mon_conns=_monitor_conns(db, ctx.project.id), monitor_error=None,
                monitor_saved=request.query_params.get("monitor_saved"), pull_result=None,
                pull_provider=None, pull_providers=monitoring.PROVIDERS,
-               ingest_providers=monitoring.WEBHOOK_PROVIDERS)
+               ingest_providers=monitoring.WEBHOOK_PROVIDERS,
+               agent_providers=tuple(connections.AGENT_LISTS),
+               import_limit=monitoring.FIRST_IMPORT_LIMIT)
     out.update(_pull_view(request, db, ctx))
     return out
 
@@ -1240,8 +1469,37 @@ def _onboarding_ctx(request, ctx, user, db, provider: str = "", **extra) -> dict
               key_error=None, pull_result=None, sample_error=None)
     c.update(_pull_view(request, db, ctx))
     c.update(_landing(request))
+    c.update(_import_view(request, db, ctx, provider, conns, c.get("pull_job")))
     c.update(extra)
     return c
+
+
+def _import_view(request, db, ctx, provider: str, conns: dict, pull_job) -> dict:
+    """What step 3's first-import form needs. It shows while the connection has
+    not imported yet (the monitor has no cursor for it, no pull is running) and
+    the member may run pulls; the agents come from the platform's own list. It
+    opens only when the owner asked to choose agents first (``?import_since=``)."""
+    out = dict(import_open=False, import_agents=None, import_agents_note=None,
+               import_since=request.query_params.get("import_since") or "7d",
+               import_limit=monitoring.FIRST_IMPORT_LIMIT,
+               agent_providers=tuple(connections.AGENT_LISTS),
+               skipped=request.query_params.get("skipped") == "1")
+    if provider not in conns or provider not in monitoring.PROVIDERS or not ctx.can_run \
+            or request.query_params.get("import_since") is None:
+        return out
+    mon = db.get(m.ProjectMonitor, ctx.project.id)
+    done = mon is not None and mon.cursor is not None and mon.provider == provider
+    if done or pull_job is not None or out["skipped"]:
+        return out
+    out["import_open"], out["import_agents"] = True, []
+    if provider in connections.AGENT_LISTS:
+        try:
+            key = request.app.state.vault.decrypt(conns[provider].secret_enc)
+            out["import_agents"] = list(_agent_lister(request)(provider, key) or [])
+        except ValueError as exc:
+            out["import_agents_note"] = (f"The agent list could not be read ({exc}); "
+                                         "the import takes every agent.")
+    return out
 
 
 @router.get("/p/{pid}/onboarding")
@@ -1251,20 +1509,85 @@ def onboarding(request: Request, ctx: ProjectCtx = Depends(project_ctx),
 
 
 @router.post("/p/{pid}/onboarding/connection", dependencies=[Depends(csrf_guard)])
-def onboarding_connection(request: Request, provider: str = Form(""), api_key: str = Form(""),
-                          ctx: ProjectCtx = Depends(owner_ctx), user=Depends(require_user),
-                          db: DbSession = Depends(get_db)):
+async def onboarding_connection(request: Request, provider: str = Form(""),
+                                api_key: str = Form(""),
+                                ctx: ProjectCtx = Depends(owner_ctx), user=Depends(require_user),
+                                db: DbSession = Depends(get_db)):
     """Step 2: test the key against the platform and save it only when accepted;
-    the backfill pull starts at once and the page follows it."""
+    the backfill pull starts at once and the page follows it. The form may also
+    say how far back that first import goes (``import_window``); nothing sent
+    keeps today's 7 days."""
     if provider not in connections.PROVIDERS:
         raise HTTPException(400, "pick a platform")
     try:
-        job_id = connect_key(request, ctx, user, db, provider, api_key)
+        first = parse_first_import(await request.form())
+    except ValueError as exc:
+        return render(request, "onboarding.html", 400, **_onboarding_ctx(
+            request, ctx, user, db, provider, key_error=str(exc)))
+    try:
+        job_id = connect_key(request, ctx, user, db, provider, api_key, first)
     except KeyRefused as exc:
         return render(request, "onboarding.html", 400, **_onboarding_ctx(
             request, ctx, user, db, provider, key_error=str(exc)))
     q = {"provider": provider, **({"job": job_id} if job_id else {})}
+    if first and first.get("hold"):
+        q["import_since"] = first.get("since") or ""
     return redirect(f"/p/{ctx.project.id}/onboarding?{urlencode(q)}#pull")
+
+
+def parse_first_import(form) -> Optional[dict]:
+    """The first-import choice of a connect form, or None when it sent none (the
+    default: the newest calls of the last 7 days). ``import_window`` is 7d, 30d,
+    90d, custom (with ``import_since``, YYYY-MM-DD) or skip; each ``import_agent``
+    narrows the import to that agent; ``import_pick`` saves the key and waits
+    for the agents to be chosen. Raises ValueError with the sentence to show."""
+    if "import_window" not in form:
+        return None
+    since = monitoring.import_since(form.get("import_window", ""), form.get("import_since", ""))
+    agents = []
+    for a in form.getlist("import_agent") if hasattr(form, "getlist") else []:
+        a = str(a).strip()
+        if a and len(a) <= 200 and a not in agents:
+            agents.append(a)
+    if len(agents) > 200:
+        raise ValueError("Pick up to 200 agents.")
+    return {"since": since, "agents": [] if since == "skip" else agents,
+            "hold": bool(form.get("import_pick")) and since != "skip"}
+
+
+@router.post("/p/{pid}/onboarding/import", dependencies=[Depends(csrf_guard)])
+async def onboarding_import(request: Request, provider: str = Form(""),
+                            ctx: ProjectCtx = Depends(member_ctx), user=Depends(require_user),
+                            db: DbSession = Depends(get_db)):
+    """Start the first import of a saved connection with the window and agents
+    the page chose (or skip it: the monitor then follows from now)."""
+    if provider not in monitoring.PROVIDERS or provider not in _conns(db, ctx.project.id):
+        raise HTTPException(404, "no saved connection for that platform")
+    form = await request.form()
+    try:
+        first = parse_first_import(form) or {"since": "7d", "agents": []}
+    except ValueError as exc:
+        return render(request, "onboarding.html", 400, **_onboarding_ctx(
+            request, ctx, user, db, provider, pull_error=str(exc)))
+    if first["since"] == "skip":
+        mon = _monitor_row(db, ctx.project.id)
+        if mon.provider in (None, provider) and mon.cursor is None:
+            mon.provider, mon.cursor = provider, time.time()
+        _enable_monitor(db, ctx, user, provider)
+        db.commit()
+        return redirect(f"/p/{ctx.project.id}/onboarding?{urlencode({'provider': provider, 'skipped': '1'})}#pull")
+    _enable_monitor(db, ctx, user, provider)
+    db.commit()
+    try:
+        job, created = jobs.start(db, ctx.project.id, user.id, jobs.PULL, {
+            "provider": provider, "since": first["since"], "agents": first["agents"]})
+    except jobs.RateLimited as exc:
+        return render(request, "onboarding.html", 429, **_onboarding_ctx(
+            request, ctx, user, db, provider, pull_error=exc.message))
+    if created:
+        jobs.submit(request.app.state, job.id)
+    params = {"provider": provider, "job": job.id, **({} if created else {"already": "1"})}
+    return redirect(f"/p/{ctx.project.id}/onboarding?{urlencode(params)}#pull")
 
 
 @router.post("/p/{pid}/onboarding/{provider}/test", dependencies=[Depends(csrf_guard)])
@@ -1318,6 +1641,7 @@ def onboarding_sample_run(request: Request, provider: str = Form(""), agent_id: 
     except simrun.FormError as exc:
         return render(request, "onboarding.html", 400, **_onboarding_ctx(
             request, ctx, user, db, provider, sample_error=str(exc)))
+    bounds.active_room(st.settings, db, ctx.org.id)
     tr = simrun.create_run(db, ctx.project, user, spec)
     db.commit()
     st.executor.submit(st, tr.id)
@@ -1335,10 +1659,11 @@ WEBHOOK_TOKEN_NAMES = {"vapi": "vapi webhook"}
 WEBHOOK_REGISTER_LIMIT = (6, 10)     # runs per project per minutes
 
 
-def _webhook_token(db, vault, project_id: str, provider: str, user_id: str):
+def _webhook_token(request, db, ctx, provider: str, user_id: str):
     """(raw token, ApiToken row, minted) for a platform's webhook header: the one
     stored for the project while it is still live, else a new one (kept encrypted
     on the monitor row so a re-run reuses it instead of minting another)."""
+    project_id, vault = ctx.project.id, request.app.state.vault
     row = _monitor_row(db, project_id)
     st = dict(row.state) if isinstance(row.state, dict) else {}
     enc = (st.get("webhook_tokens") or {}).get(provider)
@@ -1352,7 +1677,7 @@ def _webhook_token(db, vault, project_id: str, provider: str, user_id: str):
             m.ApiToken.revoked_at.is_(None)))
         if live is not None and live:
             return raw, live, False
-    raw, tok = _new_token(db, project_id, WEBHOOK_TOKEN_NAMES[provider], ["ingest"], None,
+    raw, tok = _new_token(request, db, ctx, WEBHOOK_TOKEN_NAMES[provider], ["ingest"], None,
                           user_id)
     st["webhook_tokens"] = dict(st.get("webhook_tokens") or {}, **{provider: vault.encrypt(raw)})
     row.state = json.loads(json.dumps(st))
@@ -1403,8 +1728,10 @@ def webhook_register(provider: str, request: Request, back: str = Form("onboardi
         try:
             token = None
             if provider in WEBHOOK_TOKEN_NAMES:  # Retell signs its calls; Vapi needs a header
-                token, token_row, minted = _webhook_token(
-                    db, request.app.state.vault, ctx.project.id, provider, user.id)
+                token, token_row, minted = _webhook_token(request, db, ctx, provider, user.id)
+                db.flush()
+                still_owner(request, db, ctx.org.id, user.id)
+            db.commit()   # nothing stays locked while the platform answers
             key = request.app.state.vault.decrypt(row.secret_enc)
             registrar = getattr(request.app.state, "webhook_registrar", None) \
                 or connections.register_webhook
@@ -1420,6 +1747,7 @@ def webhook_register(provider: str, request: Request, back: str = Form("onboardi
         if token_row is not None and minted and not result["updated"]:
             token_row.revoked_at = m.utcnow()   # nothing uses it: drop it and forget it
             mrow = _monitor_row(db, ctx.project.id)
+            db.refresh(mrow)                    # it may have changed during the call
             st = dict(mrow.state) if isinstance(mrow.state, dict) else {}
             st["webhook_tokens"] = {k: v for k, v in (st.get("webhook_tokens") or {}).items()
                                     if k != provider}
@@ -1468,7 +1796,8 @@ class CappedUploadRoute(APIRoute):
 
         async def handler(request: Request):
             declared = request.headers.get("content-length", "")
-            if declared.isdigit() and int(declared) > upload.MAX_BODY_BYTES:
+            if declared and (len(declared) > 20 or not declared.isdecimal() or
+                             int(declared) > upload.MAX_BODY_BYTES):
                 raise HTTPException(413, "the upload is larger than "
                                          f"{upload.MAX_BODY_BYTES // (1024 * 1024)} MB")
             return await inner(_CappedRequest(request.scope, request.receive))
@@ -1489,8 +1818,9 @@ def upload_recordings(request: Request, files: list[UploadFile] = File(default=[
         return _upload_page(request, ctx, user, db, 400, upload_error=(
             f"Upload at most {upload.MAX_FILES} recordings at a time."))
     results = []
-    with _tf.TemporaryDirectory(prefix="hotato-up-") as work:
-        for i, f in enumerate(files):
+    decoder = upload.Decoder(request.app.state.settings)
+    for i, f in enumerate(files):
+        with _tf.TemporaryDirectory(prefix="hotato-up-") as work:
             name = upload.safe_name(f.filename)
             if not upload.extension_ok(name):
                 results.append({"name": name, "status": "unsupported", "pk": None})
@@ -1499,7 +1829,7 @@ def upload_recordings(request: Request, files: list[UploadFile] = File(default=[
             # open-ok: a path we just made inside our own temp folder
             with open(dest, "wb") as out:
                 while True:
-                    chunk = f.file.read(1 << 20)
+                    chunk = f.file.read(min(1 << 20, upload.MAX_BYTES - size + 1))
                     if not chunk:
                         break
                     size += len(chunk)
@@ -1509,7 +1839,7 @@ def upload_recordings(request: Request, files: list[UploadFile] = File(default=[
             if size > upload.MAX_BYTES:
                 results.append({"name": name, "status": "too_big", "pk": None})
                 continue
-            got = upload.score_file(request.app.state, db, ctx.project, dest, name)
+            got = upload.score_file(request.app.state, db, ctx.project, dest, name, decoder=decoder)
             results.append({"name": name, **got})
     return _upload_page(request, ctx, user, db, results=results)
 
@@ -1549,7 +1879,7 @@ def agent_page(stack: str, agent_ref: str, request: Request,
     return render(request, "agent.html", **_base(
         request, ctx, user, db, "agents", stack=stack, agent_id=agent_id, calls=calls,
         platform=connections.stack_label(stack),
-        stats=s.get((stack, agent_id)) or {"last_ts": None, "calls_7d": 0, "pass_rate": None}))
+        stats=s.get((stack, agent_id)) or {"last_ts": None, "calls_7d": 0}))
 
 
 # ------------------------------------------------------------ webhook receiver
@@ -1642,9 +1972,9 @@ async def ingest_webhook(pid: str, provider: str, request: Request,
     try:
         if provider not in monitoring.WEBHOOK_PROVIDERS:
             raise HTTPException(404, "no webhook receiver for that platform")
-        raw_body = await request.body()
+        raw_body = await read_limited(request)
         project = _ingest_project(request, pid, db, provider, raw_body)
-        body = await _json_body(request)
+        body = await _json_body(request, raw_body)
         try:
             item = monitoring.webhook_item(provider, body)
         except monitoring.WebhookError as exc:
@@ -1657,6 +1987,14 @@ async def ingest_webhook(pid: str, provider: str, request: Request,
     except HTTPException as exc:
         return JSONResponse({"ok": False, "error": exc.detail}, status_code=exc.status_code)
     st = request.app.state
+    slot = jobs.webhook_slot(project.id, str(item["id"]))
+    if db.scalar(select(m.Job.id).where(m.Job.slot == slot)):
+        return JSONResponse({"ok": True, "queued": True, "call_id": item["id"]}, status_code=202,
+                            headers=_deprecation(request))
+    try:
+        await run_in_threadpool(bounds.active_room, st.settings, db, project.org_id, webhook=True)
+    except HTTPException as exc:
+        return JSONResponse({"ok": False, "error": exc.detail}, status_code=exc.status_code)
     job = jobs.enqueue_webhook(db, project.id, provider, item)
     if job is not None:
         jobs.submit(st, job.id)
@@ -1708,14 +2046,14 @@ def _call_page(request, ctx, user, db, c: m.Call, status: int = 200, **extra):
     tl = c.timeline if isinstance(c.timeline, dict) else None
     # a call is offered as a CI test when it carries a critical barge-in or
     # talk-over: the moment `hotato pin` turns into a yield contract
-    target = turns.pin_target((tl or {}).get("incidents") or [])
-    critical = any(i.get("type") in turns.PINNABLE and i.get("severity") == "critical"
+    target = turns.pin_target((tl or {}).get("incidents") or [], (tl or {}).get("onset"))
+    critical = any(turns.is_pinnable(i) and i.get("severity") == "critical"
                    for i in c.incidents or [])
     pin_cmd = None
     if critical and audio and target and target.get("ref") \
             and target.get("severity") == "critical":
         pin_cmd = turns.pin_commands(target["ref"], "yield", filename=f"{c.call_id}.wav")
-    elif critical:
+    elif critical and not tl:
         pin_cmd = turns.monitor_pin_command(c.call_id, c.report_path)
     n_warn = sum(1 for i in c.incidents or [] if i.get("severity") != "critical")
     pk = callview.peaks(audio)
@@ -1873,7 +2211,10 @@ def call_to_testset(call_pk: str, request: Request, expect: str = Form("yield"),
                     user=Depends(require_user), db: DbSession = Depends(get_db)):
     c = _call(db, ctx, call_pk)
     try:
-        _item, created = _pin_call(request, ctx, user, db, c, expect, _float_or_none(at_s))
+        onset = _float_or_none(at_s)
+        if at_s.strip() and onset is None:
+            raise testset.TestSetError("Invalid incident time; no moment was pinned.")
+        _item, created = _pin_call(request, ctx, user, db, c, expect, onset)
     except testset.TestSetError as exc:
         db.rollback()
         return _call_page(request, ctx, user, db, c, 400, testset_error=str(exc))
@@ -1908,6 +2249,60 @@ async def calls_to_testset(request: Request, ctx: ProjectCtx = Depends(writer_ct
     return _testset_done(ctx, request, db, added, notes, user)
 
 
+def _bulk_back(ctx, form, notice: str):
+    """Back to the list with the filters the bulk form was sent from."""
+    from urllib.parse import parse_qsl
+    keep = {k: v for k, v in parse_qsl(str(form.get("back_qs") or "")[:2000])
+            if k in CALL_FILTER_KEYS}
+    return redirect(f"/p/{ctx.project.id}/calls?" + urlencode({**keep, "notice": notice}))
+
+
+def _bulk_calls(db, ctx, form) -> list:
+    pks = list(dict.fromkeys(str(v) for v in form.getlist("call")))[:100]
+    if not pks:
+        return []
+    return list(db.scalars(select(m.Call).where(m.Call.id.in_(pks),
+                                                m.Call.project_id == ctx.project.id)))
+
+
+@router.post("/p/{pid}/calls/tags", dependencies=[Depends(csrf_guard)])
+async def calls_tag(request: Request, ctx: ProjectCtx = Depends(writer_ctx),
+                    db: DbSession = Depends(get_db)):
+    """Bulk: one tag on each selected call of this project."""
+    form = await request.form()
+    chosen = _bulk_calls(db, ctx, form)
+    if not chosen:
+        return _bulk_back(ctx, form, "Select one or more calls first.")
+    try:
+        tag = comments.normalise_tag(str(form.get("tag") or ""))
+        for c in chosen:
+            comments.add_tag(db, c, tag)
+    except comments.ReviewError as exc:
+        db.rollback()
+        return _bulk_back(ctx, form, str(exc))
+    db.commit()
+    return _bulk_back(ctx, form, f"Tagged {len(chosen)} call{'s' * (len(chosen) != 1)} "
+                                 f"\"{tag}\".")
+
+
+@router.post("/p/{pid}/calls/review", dependencies=[Depends(csrf_guard)])
+async def calls_to_review(request: Request, ctx: ProjectCtx = Depends(member_ctx),
+                          user=Depends(require_user), db: DbSession = Depends(get_db)):
+    """Bulk: send each selected call of this project to the review queue."""
+    form = await request.form()
+    chosen = _bulk_calls(db, ctx, form)
+    if not chosen:
+        return _bulk_back(ctx, form, "Select one or more calls first.")
+    new = 0
+    for c in chosen:
+        _item, created = review.flag(db, ctx.project.id, "call", c.id,
+                                     title=f"Call {c.call_id}", user_id=user.id)
+        new += int(created)
+    db.commit()
+    return _bulk_back(ctx, form, f"Sent {len(chosen)} call{'s' * (len(chosen) != 1)} to review"
+                                 f" ({new} new).")
+
+
 @router.post("/p/{pid}/tests/{run_pk}/cases/{case_pk}/testset",
              dependencies=[Depends(csrf_guard)])
 def case_to_testset(run_pk: str, case_pk: str, request: Request,
@@ -1917,10 +2312,7 @@ def case_to_testset(run_pk: str, case_pk: str, request: Request,
     sc = db.get(m.SimCase, c.id)
     tl = sc.timeline if sc is not None and isinstance(sc.timeline, dict) else {}
     pin = tl.get("pin") or {}
-    incident = None
-    if pin.get("ref"):
-        incident = next((i for i in tl.get("incidents") or [] if i.get("ref") == pin["ref"]),
-                        None)
+    incident = turns.timeline_pin(tl)
     try:
         _item, created = testset.add(
             request.app.state.settings, db, ctx.project, user, source_kind="case",
@@ -1940,6 +2332,7 @@ def testset_page(request: Request, ctx: ProjectCtx = Depends(project_ctx),
     settings = request.app.state.settings
     rows = testset.items(db, ctx.project.id)
     runs = testset.latest_runs(db, ctx.project.id)
+    set_runs = repeats.set_runs(db, ctx.project.id, settings=request.app.state.settings)
     last = {}
     if runs:
         last = {c.case_id: c for c in db.scalars(select(m.TestCaseRow).where(
@@ -1959,7 +2352,8 @@ def testset_page(request: Request, ctx: ProjectCtx = Depends(project_ctx),
         verify_cmd=testset.verify_command, repo_dir=testset.REPO_DIR,
         has_bundle={it.id: bool(testset.bundle_dir(settings, it)) for it in rows},
         expect_text=testset.EXPECT_TEXT, can_write=ctx.can_run,
-        gone=gone_sources(db, ctx, rows)))
+        set_runs=set_runs, groups=repeats.groups(db, ctx.project.id),
+        max_repeats=repeats.MAX_REPEATS, gone=gone_sources(db, ctx, rows)))
 
 
 @router.post("/p/{pid}/testset/run", dependencies=[Depends(csrf_guard)])
@@ -1978,6 +2372,23 @@ def testset_run(request: Request, ctx: ProjectCtx = Depends(writer_ctx),
     return redirect(f"/p/{ctx.project.id}/testset?" + urlencode(params))
 
 
+@router.post("/p/{pid}/testset/{item_id}/recheck", dependencies=[Depends(csrf_guard)])
+def testset_recheck(item_id: str, request: Request, ctx: ProjectCtx = Depends(writer_ctx),
+                    db: DbSession = Depends(get_db)):
+    """Repair a known failure only if the restored bundle actually passes."""
+    item = testset.get_item(db, ctx.project.id, item_id)
+    if item is None:
+        raise HTTPException(404, "not found")
+    testset.ensure_kinds(db, ctx.project.id)  # the page also shows kinds from legacy runs
+    baseline = db.get(testset.TestSetKind, item.id)
+    if (baseline and baseline.kind == testset.KNOWN_FAILING
+            and testset.measure_pin(request.app.state.settings, item) is True):
+        baseline.kind = testset.EXPECTED_PASS
+        baseline.recorded_at = m.utcnow()
+        db.commit()
+    return redirect(f"/p/{ctx.project.id}/testset")
+
+
 @router.post("/p/{pid}/testset/{item_id}/delete", dependencies=[Depends(csrf_guard)])
 def testset_remove(item_id: str, request: Request, ctx: ProjectCtx = Depends(writer_ctx),
                    db: DbSession = Depends(get_db)):
@@ -1992,13 +2403,13 @@ def testset_remove(item_id: str, request: Request, ctx: ProjectCtx = Depends(wri
 def testset_bundle(item_id: str, request: Request, ctx: ProjectCtx = Depends(project_ctx),
                    db: DbSession = Depends(get_db)):
     item = testset.get_item(db, ctx.project.id, item_id)
-    data = testset.bundle_zip(request.app.state.settings, item) if item else None
-    if data is None:
+    from . import export
+    settings = request.app.state.settings
+    path = testset.bundle_dir(settings, item) if item else None
+    if path is None:
         raise HTTPException(404, "not found")
-    name = f"{item.contract_id}.hotato.zip"
-    return Response(data, media_type="application/zip", headers={
-        "Content-Disposition": f'attachment; filename="{name}"',
-        "Cache-Control": "private, no-store"})
+    return export.archive(f"{item.contract_id}.hotato.zip", lambda zf: testset.write_bundle(
+        zf, path, bounds.Budget(settings)))
 
 
 # --------------------------------------------------------------- sample data
@@ -2037,7 +2448,7 @@ def samples_remove(request: Request, ctx: ProjectCtx = Depends(owner_ctx),
 
 from sqlalchemy.exc import IntegrityError  # noqa: E402
 
-from . import evaluators, review, simcases  # noqa: E402
+from . import evaluators, review, scenario_files, simcases  # noqa: E402
 from .deps import is_demo, member_ctx  # noqa: E402
 
 SCENARIO_TABS = ("scenarios", "redteam", "personas", "import", "schedule")
@@ -2049,11 +2460,12 @@ def _saved_providers(db, project_id) -> set:
         m.Connection.project_id == project_id)))
 
 
-def _scenario_rows(db, project_id, kind=None):
+def _scenario_rows(db, project_id, kind=None, *, limit=2000):
     q = select(m.Scenario).where(m.Scenario.project_id == project_id)
     if kind:
         q = q.where(m.Scenario.kind == kind)
-    return db.scalars(q.order_by(m.Scenario.name)).all()
+    bounds.check_rows(db, q.with_only_columns(m.Scenario.id), limit, f"more than {limit} scenarios")
+    return db.scalars(q.order_by(m.Scenario.name).limit(limit).execution_options(yield_per=32))
 
 
 def _scenario(db, ctx, sid) -> m.Scenario:
@@ -2069,7 +2481,7 @@ def _target_values(src) -> dict:
 
 
 def _scenarios_ctx(request, ctx, user, db, tab, **extra):
-    rows = _scenario_rows(db, ctx.project.id)
+    rows = list(_scenario_rows(db, ctx.project.id, limit=request.app.state.settings.max_scenarios))
     sched = db.get(m.ScenarioSchedule, ctx.project.id)
     left = None
     tv = _target_values(sched.target if sched is not None and sched.target else {})
@@ -2078,6 +2490,7 @@ def _scenarios_ctx(request, ctx, user, db, tab, **extra):
         tv["ws_url"] = sched.target.get("url", "")
     c = _base(
         request, ctx, user, db, "scenarios", tab=tab, rows=rows,
+        drafts={r.id: scenario_files.draft_reason(simcases.scenario_snapshot(r)) for r in rows},
         shown=[r for r in rows if r.kind == ("redteam" if tab == "redteam" else "scenario")],
         n_scenarios=sum(1 for r in rows if r.kind == "scenario"),
         n_redteam=sum(1 for r in rows if r.kind == "redteam"),
@@ -2088,11 +2501,11 @@ def _scenarios_ctx(request, ctx, user, db, tab, **extra):
                                       simcases.DEFAULT_DURATION_S),
                chosen=list(sched.scenario_ids or []) if sched else []),
         run_v={"target_kind": "", "max_duration_s": str(simcases.DEFAULT_DURATION_S),
-               "chosen": []},
+               "chosen": [], "repeat": ""}, max_repeats=repeats.MAX_REPEATS,
         sched=sched, cadences=simrun.SCENARIO_CADENCES, min_dur=simcases.MIN_DURATION_S,
         max_dur=simcases.MAX_DURATION_S, max_cases=simcases.MAX_CASES,
         minutes_left=None if left is None else round(left / 60.0, 1),
-        error=None, notice=request.query_params.get("notice"),
+        error=None, pending=None, notice=request.query_params.get("notice"),
         tool_lines=simcases.tool_lines)
     c.update(extra)
     return c
@@ -2106,9 +2519,12 @@ def scenarios(request: Request, tab: str = "scenarios", ctx: ProjectCtx = Depend
 
 
 def _editor(request, ctx, user, db, scenario, values, *, error=None, status=200):
+    from .scenario_checks import judge_configured
     kind = values.get("kind") or "scenario"
     return render(request, "scenario.html", status, **_base(
         request, ctx, user, db, "scenarios", scenario=scenario, v=values, error=error,
+        local_judge=judge_configured(),
+        draft=scenario_files.draft_reason(simcases.scenario_snapshot(scenario)) if scenario else "",
         library=simcases.personas() if kind == "scenario" else simcases.probes(),
         labels=simcases.CATEGORY_LABELS, kinds=simcases.SCENARIO_KINDS,
         custom=simcases.CUSTOM, max_count=simcases.MAX_COUNT,
@@ -2168,6 +2584,7 @@ async def scenario_create(request: Request, ctx: ProjectCtx = Depends(member_ctx
             raise simcases.FormError("A scenario with that name exists; pick another name.")
     except simcases.FormError as exc:
         return _editor(request, ctx, user, db, None, values, error=str(exc), status=400)
+    await run_in_threadpool(bounds.scenario_room, request, db, ctx, 1)
     row = m.Scenario(project_id=ctx.project.id)
     _apply_spec(row, spec, user)
     db.add(row)
@@ -2182,21 +2599,23 @@ def _case_file_name(name: str) -> str:
 @router.get("/p/{pid}/scenarios/export.zip")
 def scenarios_export(request: Request, kind: str = "", ctx: ProjectCtx = Depends(project_ctx),
                      db: DbSession = Depends(get_db)):
-    """Every scenario as a ``hotato test run`` case file, one per file, in a zip
-    whose folder ``hotato test run scenarios/ --agent ...`` reads."""
-    import io
-    import zipfile
-    buf, used = io.BytesIO(), set()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        for s in _scenario_rows(db, ctx.project.id, kind or None):
+    """One YAML case per scenario, under scenarios/ in the archive."""
+    from . import export
+    budget = bounds.Budget(request.app.state.settings)
+
+    def write(z):
+        used, next_number = set(), {}
+        for s in _scenario_rows(db, ctx.project.id, kind or None, limit=budget.rows):
             fn = _case_file_name(s.name)
-            stem, n = fn[:-5], 2
+            stem, n = fn[:-5], next_number.get(fn, 2)
             while fn in used:
                 fn, n = f"{stem}-{n}.yaml", n + 1
+            next_number[f"{stem}.yaml"] = n
             used.add(fn)
-            z.writestr(f"scenarios/{fn}", simcases.dump_yaml(simcases.scenario_snapshot(s)))
-    return Response(buf.getvalue(), media_type="application/zip", headers={
-        "Content-Disposition": 'attachment; filename="hotato-scenarios.zip"'})
+            data = simcases.dump_yaml(simcases.scenario_snapshot(s)).encode("utf-8")
+            budget.charge(rows=1, size=len(data))
+            z.writestr(f"scenarios/{fn}", data)
+    return export.archive("hotato-scenarios.zip", write)
 
 
 @router.post("/p/{pid}/scenarios/import", dependencies=[Depends(csrf_guard)])
@@ -2204,20 +2623,27 @@ async def scenarios_import(request: Request, ctx: ProjectCtx = Depends(member_ct
                            user=Depends(require_user), db: DbSession = Depends(get_db)):
     form = await request.form()
     text = str(form.get("cases_text") or "")
-    upload = form.get("cases_file")
-    if hasattr(upload, "read") and getattr(upload, "filename", ""):
-        raw = await upload.read(simcases.MAX_IMPORT_BYTES + 1)
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            text = None
     try:
-        if text is None:
-            raise simcases.FormError("The uploaded file is not UTF-8 text.")
-        specs = simcases.parse_cases_text(text, "import")
+        texts = [text] if text.strip() else []
+        remaining = simcases.MAX_IMPORT_BYTES - len(text.encode("utf-8"))
+        for picked in form.getlist("cases_file"):
+            if not hasattr(picked, "read") or not getattr(picked, "filename", ""):
+                continue
+            if remaining < 0 or len(texts) >= 2 * simcases.MAX_IMPORT + 1:
+                raise simcases.FormError("Choose up to 200 cases and 500 KB in total.")
+            raw = await picked.read(remaining + 1)
+            remaining -= len(raw)
+            if remaining < 0:
+                raise simcases.FormError("The selected files and text exceed 500 KB.")
+            try:
+                texts.append(raw.decode("utf-8-sig"))
+            except UnicodeDecodeError:
+                raise simcases.FormError("Use UTF-8 text for every file.") from None
+        specs = simcases.parse_case_files(texts)
     except simcases.FormError as exc:
         return render(request, "scenarios.html", 400, **_scenarios_ctx(
-            request, ctx, user, db, "import", error=str(exc), import_text=text or ""))
+            request, ctx, user, db, "import", error=str(exc), import_text=text[:simcases.MAX_IMPORT_BYTES]))
+    await run_in_threadpool(bounds.scenario_room, request, db, ctx, len(specs))
     taken = set(db.scalars(select(m.Scenario.name).where(
         m.Scenario.project_id == ctx.project.id)))
     for spec in specs:
@@ -2238,6 +2664,8 @@ def _run_target(request, db, ctx, form) -> dict:
 
 
 def _chosen(db, ctx, ids) -> list:
+    if len(ids) > simcases.MAX_CASES:
+        raise HTTPException(413, f"select at most {simcases.MAX_CASES} scenarios")
     ids = [i for i in dict.fromkeys(ids) if i]
     rows = db.scalars(select(m.Scenario).where(m.Scenario.project_id == ctx.project.id,
                                                m.Scenario.id.in_(ids))).all() if ids else []
@@ -2258,19 +2686,25 @@ async def scenarios_run(request: Request, ctx: ProjectCtx = Depends(member_ctx),
     tab = str(form.get("tab") or "scenarios")
     tab = tab if tab in ("scenarios", "redteam") else "scenarios"
     run_v = dict(_target_values(form), max_duration_s=str(form.get("max_duration_s") or ""),
-                 chosen=form.getlist("scenario"))
+                 chosen=form.getlist("scenario"), repeat=str(form.get("repeat") or ""))
     try:
+        rep = repeats.parse_repeat(form.get("repeat"), blank_ok=True)
         target = _run_target(request, db, ctx, form)
-        tr = simrun.create_scenario_run(db, ctx.project, user.id, target,
-                                        _chosen(db, ctx, form.getlist("scenario")),
-                                        _duration(form))
-    except simcases.FormError as exc:
+        chosen = _chosen(db, ctx, form.getlist("scenario"))
+        tr = simrun.create_scenario_run(db, ctx.project, user.id, target, chosen,
+                                        _duration(form), rep)
+    except (simcases.FormError, repeats.RepeatError) as exc:
         db.rollback()
         return render(request, "scenarios.html", 400, **_scenarios_ctx(
             request, ctx, user, db, tab, error=str(exc), run_v=run_v))
     db.rollback()  # validated; the 402 check runs before anything is stored
-    tr = simrun.create_scenario_run(db, ctx.project, user.id, target,
-                                    _chosen(db, ctx, form.getlist("scenario")), _duration(form))
+    if rep and not form.get("confirm"):   # the total, before anything starts
+        total = sum(simrun.scenario_calls(s, rep) for s in chosen)
+        return render(request, "scenarios.html", **_scenarios_ctx(
+            request, ctx, user, db, tab, run_v=run_v, pending=total))
+    await run_in_threadpool(bounds.active_room, request.app.state.settings, db, ctx.org.id)
+    tr = simrun.create_scenario_run(db, ctx.project, user.id, target, chosen,
+                                    _duration(form), rep)
     db.commit()
     request.app.state.executor.submit(request.app.state, tr.id)
     return redirect(f"/p/{ctx.project.id}/tests/{tr.id}")
@@ -2518,8 +2952,14 @@ def review_fixture(item_id: str, request: Request, ctx: ProjectCtx = Depends(pro
     files = review.fixture_files(request.app.state.settings, item)
     if not files:
         raise HTTPException(404, "no fixture was written for this item")
-    return Response(review.fixture_zip(files), media_type="application/zip", headers={
-        "Content-Disposition": f'attachment; filename="{item.fixture_id}.zip"'})
+    from . import export
+    budget = bounds.Budget(request.app.state.settings)
+
+    def write(zf):
+        for path, arc in files:
+            budget.copy_file(zf, path, arc)
+
+    return export.archive(f"{item.fixture_id}.zip", write)
 
 
 # ------------------------------------------------------- alert rules as a form
@@ -2530,26 +2970,73 @@ RULE_INCIDENT_TYPES = ("any", "barge-in", "talk-over", "dead-air", "latency-spik
 
 def rule_form_ctx() -> dict:
     from .. import monitor as _mon
-    return {"rule_metrics": _mon.METRICS, "rule_ops": tuple(_mon.OPS),
+    return {"rule_metrics": rules_mod.form_metrics(), "rule_ops": rules_mod.form_ops(),
+            "rule_stats": tuple(rules_mod.STAT_LABELS.items()),
             "rule_incidents": RULE_INCIDENT_TYPES, "rule_severities": _mon.SEVERITIES,
             "rule_error": None, "rule_v": {"kind": "metric", "cooldown_min": "15",
-                                           "channels": []}}
+                                           "channels": [], "agents": [], "resolve": True,
+                                           "trend_dir": "falls", "trend_unit": "units",
+                                           "baseline_calls": "50", "recent_calls": "20"}}
 
 
-def parse_rule_form(form, existing: list) -> dict:
-    """One alert rule from the form fields, in the saved-rules shape."""
+def _whole(form, key: str, what: str, *, lo: int = 1) -> int:
+    text = str(form.get(key) or "").strip()
+    try:
+        n = int(text)
+    except ValueError:
+        raise schemas.SchemaError(f"{what} is a whole number.") from None
+    if n < lo:
+        raise schemas.SchemaError(f"{what} is at least {lo}.")
+    return n
+
+
+def parse_rule_form(form, existing: list, *, preview: bool = False) -> dict:
+    """One alert rule from the form fields, in the saved-rules shape. ``preview``
+    asks for the rule as far as it is filled in: no channel needed, no id clash."""
     from .. import monitor as _mon
     kind = str(form.get("kind") or "metric")
     rid = str(form.get("rule_id") or "").strip()[:100]
+    window = None
+    if kind in ("metric", "trend"):
+        metric = str(form.get("metric") or "")
+        if metric not in _mon.METRICS:
+            raise schemas.SchemaError("Pick a metric from the list.")
+        if metric in schemas.RETIRED_METRICS:
+            raise schemas.SchemaError("The stability score is retired; pick another metric.")
     if kind == "metric":
-        metric, op = str(form.get("metric") or ""), str(form.get("op") or "")
-        if metric not in _mon.METRICS or op not in _mon.OPS:
-            raise schemas.SchemaError("Pick a metric and an operator from the lists.")
+        op = str(form.get("op") or "")
+        if op not in _mon.OPS:
+            raise schemas.SchemaError("Pick an operator from the list.")
         val = _float_or_none(str(form.get("value") or ""))
         if val is None:
             raise schemas.SchemaError("The threshold is a number.")
         when = {"metric": metric, "op": op, "value": val}
-        rid = rid or metric.replace("_", "-")
+        stat = str(form.get("stat") or "")
+        if stat:
+            if stat not in _mon.STATS:
+                raise schemas.SchemaError("Pick a statistic from the list.")
+            when["stat"] = stat
+            window = {"calls": _whole(form, "window_calls",
+                                      f"The number of calls the {rules_mod.STAT_LABELS[stat]} "
+                                      "is taken over")}
+            if str(form.get("window_min_calls") or "").strip():
+                window["min_calls"] = _whole(form, "window_min_calls", "The call count to wait for")
+                if window["min_calls"] > window["calls"]:
+                    raise schemas.SchemaError("Wait for no more calls than the window holds.")
+        rid = rid or metric.replace("_", "-") + (f"-{stat}" if stat else "")
+    elif kind == "trend":
+        amount = _float_or_none(str(form.get("trend_amount") or ""))
+        if amount is None or amount <= 0:
+            raise schemas.SchemaError("The change is a number above zero.")
+        if str(form.get("trend_dir") or "") not in ("rises", "falls"):
+            raise schemas.SchemaError("Say whether the metric rises or falls.")
+        sign = 1 if form.get("trend_dir") == "rises" else -1
+        key = "delta_pct" if str(form.get("trend_unit") or "") == "percent" else "delta"
+        when = {"drift": {"metric": metric,
+                          "baseline_calls": _whole(form, "baseline_calls", "The baseline size"),
+                          "recent_calls": _whole(form, "recent_calls", "The recent window"),
+                          key: sign * amount}}
+        rid = rid or f"{metric.replace('_', '-')}-trend"
     elif kind == "incident":
         itype, sev = str(form.get("incident_type") or ""), str(form.get("severity") or "")
         if itype not in RULE_INCIDENT_TYPES or sev not in _mon.SEVERITIES:
@@ -2559,8 +3046,7 @@ def parse_rule_form(form, existing: list) -> dict:
     else:
         raise schemas.SchemaError("Pick a metric or an incident condition.")
     calls, hits = (str(form.get(k) or "").strip() for k in ("window_calls", "window_hits"))
-    window = None
-    if calls or hits:
+    if kind in ("incident", "metric") and window is None and (calls or hits):
         try:
             window = {"calls": int(calls), "min_hits": int(hits or 1)}
         except ValueError:
@@ -2570,11 +3056,55 @@ def parse_rule_form(form, existing: list) -> dict:
     except ValueError:
         raise schemas.SchemaError("The cooldown is a whole number of minutes.") from None
     chans = [c for c in form.getlist("channels") if c]
-    if not chans:
+    if not chans and not preview:
         raise schemas.SchemaError("Pick at least one channel.")
     rule = {"id": rid, "when": when, "window": window, "channels": chans,
             "cooldown_min": cooldown}
-    return schemas.validate_rules(list(existing) + [rule])[-1]
+    agents = [a.strip() for a in form.getlist("rule_agent") if a and a.strip()]
+    if agents:
+        rule["agents"] = agents
+    if form.get("resolve_sent") and not form.get("resolve"):
+        rule["resolve"] = False
+    return schemas.validate_rules(([] if preview else list(existing)) + [rule])[-1]
+
+
+@router.get("/p/{pid}/alerts/rules/preview")
+def alert_rule_preview(request: Request, ctx: ProjectCtx = Depends(project_ctx),
+                       db: DbSession = Depends(get_db)):
+    """The rule the form describes so far, as one plain sentence (JSON), for the
+    form's live preview. Reads nothing but the query; any member of the project
+    may ask."""
+    try:
+        rule = parse_rule_form(request.query_params, [], preview=True)
+    except schemas.SchemaError as exc:
+        msg = str(exc).split(": ", 1)[-1]
+        return JSONResponse({"sentence": None, "error": f"{msg[:1].upper()}{msg[1:]}"})
+    names = _agent_names(request, db, ctx)[0]
+    return JSONResponse({"sentence": rules_mod.sentence(rule, metric_label, names),
+                         "error": None})
+
+
+def _agent_names(request, db, ctx) -> tuple:
+    """({agent id: name}, [{"id", "name"}]): the agents of this project's saved
+    connections and stored calls, for the rule form and the tables. A platform
+    that cannot be listed leaves its agents shown by id."""
+    try:
+        rows, _notes = agents_mod.rows(db, request.app.state.vault, ctx.project.id,
+                                       lister=_agent_lister(request))
+    except Exception:  # noqa: BLE001 - names are a nicety; the page never fails for them
+        rows = []
+    names, choices = {}, []
+    for r in rows:
+        if not r["agent_id"]:
+            continue
+        if r["name"] and not names.get(r["agent_id"]):
+            names[r["agent_id"]] = r["name"]
+        # one choice per platform and agent: the same id on two platforms stays apart
+        if not any(c["id"] == r["agent_id"] and c["stack"] == r["stack"] for c in choices):
+            choices.append({"id": r["agent_id"], "name": r["name"] or "",
+                            "stack": r["stack"], "platform": r["platform"],
+                            "ref": f"{r['stack']}:{r['agent_id']}"})
+    return {k: v for k, v in names.items() if v}, choices[:200]
 
 
 @router.post("/p/{pid}/alerts/rules", dependencies=[Depends(csrf_guard)])
@@ -2592,8 +3122,11 @@ async def alert_rule_add(request: Request, ctx: ProjectCtx = Depends(member_ctx)
             msg = f"Rule: {msg[:1].upper()}{msg[1:]}."
         v = {k: str(form.get(k) or "") for k in (
             "kind", "rule_id", "metric", "op", "value", "incident_type", "severity",
-            "window_calls", "window_hits", "cooldown_min")}
+            "window_calls", "window_hits", "cooldown_min", "stat", "window_min_calls",
+            "trend_dir", "trend_unit", "trend_amount", "baseline_calls", "recent_calls")}
         v["channels"] = form.getlist("channels")
+        v["agents"] = form.getlist("rule_agent")
+        v["resolve"] = bool(form.get("resolve")) or not form.get("resolve_sent")
         return render(request, "alerts.html", 400, **_alerts_ctx(
             request, ctx, user, db, rule_error=msg, rule_v=v))
     if row is None:
@@ -2683,21 +3216,14 @@ def agents_refresh(request: Request, ctx: ProjectCtx = Depends(project_ctx),
 # "uvicorn.access" logger, which the app's serve command leaves off but a
 # deployment may turn on) is filtered to redact it.
 
-_TOKEN_QUERY = re.compile(r"((?:^|[?&])token=)[^&#\s\"']*", re.IGNORECASE)
-REDACTED = "[redacted]"
 ACCESS_LOGGERS = ("uvicorn.access", "gunicorn.access")
 
 
-def redact_token_query(text: str) -> str:
-    """``text`` with every ``token=`` query value replaced by ``[redacted]``."""
-    return _TOKEN_QUERY.sub(lambda mo: mo.group(1) + REDACTED, text)
-
-
 class TokenRedactFilter(logging.Filter):
-    """Redacts ``token=`` query values in a log record's message and args."""
+    """Redacts link and webhook secrets in a log record's message and args."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.msg, str) and "token=" in record.msg.lower():
+        if isinstance(record.msg, str):
             record.msg = redact_token_query(record.msg)
         if isinstance(record.args, tuple):
             record.args = tuple(redact_token_query(a) if isinstance(a, str) else a

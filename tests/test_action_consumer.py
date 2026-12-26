@@ -21,10 +21,11 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 
 import pytest
+
+from tests._hang import run_process
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ACTION_DIR = os.path.join(ROOT, "ci", "action")
@@ -92,6 +93,12 @@ def test_summary_all_pass_suite():
     assert "### Failure headline" not in md
 
 
+def test_summary_of_a_suite_with_nothing_scored_is_inconclusive():
+    doc = {"counts": {"tests": 1, "not_scored_tests": 1}, "dimensions": {}}
+    assert summary._suite_status(doc, 2) == "inconclusive"
+    assert "1 not scored" in " ".join(summary._suite_header(doc))
+
+
 def test_summary_mixed_fail_suite():
     doc = _recorded("suite-run.mixed-fail.json")
     md, status = _render(doc, 1)
@@ -148,13 +155,13 @@ def test_summary_contract_verify():
     assert status == "pass"
     # the contract's own lane leads; lanes with no embedded check are named
     # once as not run (never PASS) instead of five NOT_RUN rows
-    assert "PASS" in _lane_line(md, "Turn-taking")
+    assert "RE-SCORED" in _lane_line(md, "Turn-taking")
     for lane in ("Outcome", "Policy", "Conversation", "Speech", "Reliability"):
         with pytest.raises(AssertionError):
             _lane_line(md, lane)
     assert ("Not run: Outcome, Policy, Conversation, Speech, Reliability"
             in md)
-    assert "fixture-yield-001 PASS" in md
+    assert "fixture-yield-001 RE-SCORED" in md
     assert "1 contracts" in md
 
 
@@ -218,9 +225,9 @@ def _run_gate(tmp_path, ws, inputs):
         name = "VERSION" if key == "hotato-version" else (
             key.upper().replace("-", "_"))
         env[f"HOTATO_ACTION_{name}"] = value
-    proc = subprocess.run(
+    proc = run_process(
         [sys.executable, os.path.join(ACTION_DIR, "gate.py")],
-        env=env, capture_output=True, text=True, cwd=str(ws), timeout=300,
+        env=env, capture_output=True, text=True, cwd=str(ws),
     )
     outputs = {}
     if gh_output.exists():
@@ -309,7 +316,7 @@ def test_action_yaml_parses():
         assert name in doc["outputs"], name
     for name in ("contracts", "release", "output", "hotato-version"):
         assert name in doc["inputs"], name
-    for name in ("suite", "test", "agent", "parallel", "gate-advisory", "app-url"):
+    for name in ("suite", "test", "agent", "parallel", "gate-advisory"):
         assert name not in doc["inputs"], name
 
 
@@ -341,9 +348,9 @@ def test_gate_action_mode_runs_zero_egress_via_pythonpath(tmp_path):
     env["HOTATO_ACTION_PATH"] = ROOT
     env["HOTATO_ACTION_CONTRACTS"] = contracts
     env["HOTATO_ACTION_RELEASE"] = "harness-release"
-    proc = subprocess.run(
+    proc = run_process(
         [sys.executable, os.path.join(ACTION_DIR, "gate.py")],
-        env=env, capture_output=True, text=True, cwd=str(ws), timeout=300)
+        env=env, capture_output=True, text=True, cwd=str(ws))
     assert proc.returncode == 0, proc.stderr
     summary = gh_summary.read_text() if gh_summary.exists() else ""
     assert "PYTHONPATH, zero-egress" in summary, summary
@@ -371,10 +378,10 @@ def _verify_record_valid(ws, record_json_rel):
            if not k.startswith(("HOTATO_ACTION_", "GITHUB_"))}
     env["PYTHONPATH"] = os.path.join(ROOT, "src") + os.pathsep + env.get(
         "PYTHONPATH", "")
-    proc = subprocess.run(
+    proc = run_process(
         [sys.executable, "-m", "hotato", "record", "verify",
          record_json_rel, "--format", "json"],
-        env=env, capture_output=True, text=True, cwd=str(ws), timeout=120)
+        env=env, capture_output=True, text=True, cwd=str(ws))
     return proc.returncode, json.loads(proc.stdout)
 
 
@@ -490,13 +497,44 @@ def _create_contract_bundle(ws, cid, *extra):
         "PYTHONPATH", "")
     out = ws / "qa" / "contracts"
     out.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run(
+    proc = run_process(
         [sys.executable, "-m", "hotato", "contract", "create",
          "--stereo", hard, "--id", cid, "--onset", "2.40",
          "--expect", "yield", "--out", str(out), *extra],
-        env=env, capture_output=True, text=True, timeout=300)
+        env=env, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
     return "qa/contracts"
+
+
+def test_gate_keeps_transcript_when_prove_is_available(tmp_path, monkeypatch):
+    gate = _load_gate()
+    (tmp_path / "contracts").mkdir()
+    transcript = "call notes & timing.json"
+    (tmp_path / transcript).write_text("[]", encoding="utf-8")
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("HOTATO_ACTION_CONTRACTS", "contracts")
+    monkeypatch.setenv("HOTATO_ACTION_TRANSCRIPT", transcript)
+    monkeypatch.setenv("HOTATO_ACTION_VERSION", "preinstalled")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    commands = []
+
+    def run(argv, **kwargs):
+        if "--help" in argv:
+            text = "--contracts-result" if "prove" in argv else "--transcript"
+        elif "--junit" in argv or "--contracts-junit" in argv:
+            commands.append(argv[3:])
+            text = json.dumps(_recorded("contract-verify.pass.json"))
+        else:
+            text = ""
+        return gate.subprocess.CompletedProcess(argv, 0, text, "")
+
+    monkeypatch.setattr(gate, "_run", run)
+    rc = gate.main()
+    argv, = commands
+    assert argv[:2] == ["contract", "verify"]
+    assert argv[argv.index("--transcript") + 1] == transcript
+    assert rc == 0
 
 
 def test_contracts_argv_step_summary_only_when_supported():
@@ -546,7 +584,7 @@ def test_gate_contracts_step_summary_appends_tight_markdown(tmp_path):
     assert outputs["status"] == "pass"
     # hotato's own tight verify Markdown lands ahead of the five-lane summary
     assert "### hotato contract verify" in step_summary
-    assert "**PASS**: 1/1 contracts pass (exit code 0)" in step_summary
+    assert "**RE-SCORED**: 1/1 contracts within limits (exit code 0)" in step_summary
     assert step_summary.index("hotato contract verify") < step_summary.index(
         "VOICE CONVERSATION REGRESSION")
     # the leaf itself sits inside the private output directory
@@ -564,7 +602,7 @@ def test_gate_contracts_step_summary_fail_preserves_exit(tmp_path):
     # the summary is additive: hotato's exit code flows through untouched
     assert proc.returncode == 1, proc.stderr
     assert outputs["exit-code"] == "1"
-    assert "**FAIL**: 0/1 contracts pass, 1 failing (exit code 1)" in step_summary
+    assert "**FAIL**: 0/1 contracts within limits, 1 failing (exit code 1)" in step_summary
     assert "`gate-ss-bad-001`" in step_summary
     assert "seconds_to_yield" in step_summary
 
@@ -711,7 +749,7 @@ def test_gate_contracts_exposes_pr_comment_leaf(tmp_path):
     assert leaf == ".hotato/results/contract-pr-comment.md"
     body = (ws / leaf).read_text(encoding="utf-8")
     assert body.startswith("<!-- hotato-contract-verify -->")
-    assert "**PASS**: 1 of 1 contract pass (exit code 0)" in body
+    assert "**RE-SCORED**: 1 of 1 contract within limits (exit code 0)" in body
     assert "```text" in body  # the ASCII barge-in timeline shipped
     # the job summary points at the share-safe leaf as a separate, opt-in post
     assert "PR-comment block (share-safe)" in step_summary
@@ -726,7 +764,7 @@ def test_gate_contracts_pr_comment_fail_preserves_exit(tmp_path):
     assert proc.returncode == 1, proc.stderr
     assert outputs["exit-code"] == "1"
     body = (ws / outputs["pr-comment"]).read_text(encoding="utf-8")
-    assert "**FAIL**: 0 of 1 contract pass (exit code 1)" in body
+    assert "**FAIL**: 0 of 1 contract within limits (exit code 1)" in body
     assert "Caught `gate-pc-bad-001`" in body
 
 
@@ -883,6 +921,17 @@ def test_pr_comment_post_imports_no_shell_or_gh(monkeypatch):
     for banned in ("subprocess", "os.system", "shell=True", "gh api",
                    "import requests", "requests.post", "requests.get"):
         assert banned not in src, banned
+
+
+def test_action_comments_on_a_failed_gate():
+    yaml = pytest.importorskip("yaml")
+    with open(os.path.join(ROOT, "action.yml"), "r", encoding="utf-8") as fh:
+        steps = yaml.safe_load(fh)["runs"]["steps"]
+    condition = next(s["if"] for s in steps if s.get("id") == "comment")
+    # Without a status check GitHub adds success() and skips the failure report.
+    assert "always() && inputs.comment-pr == 'true'" in condition
+    assert "steps.gate.outputs.pr-report != ''" in condition
+    assert "steps.gate.outputs.pr-comment != ''" in condition
 
 
 def test_action_yaml_pr_comment_wiring():

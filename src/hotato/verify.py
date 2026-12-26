@@ -133,7 +133,7 @@ def _load_side(path: str, label: str) -> Tuple[list, list]:
 
     if not envelopes:
         raise ValueError(
-            f"--{label} {path!r} had no hotato run envelopes to verify"
+            f"--{label} {path!r} had no run envelopes to verify"
         )
 
     events = []
@@ -255,7 +255,8 @@ def verify_sides(
         expect_yield = bool(b.get("expected_yield"))
         result = _compare.classify_pair(expect_yield, b, a)
         counts[result] += 1
-        bv, av = b.get("verdict") or {}, a.get("verdict") or {}
+        bv = b["verdict"] if _scorable(b) else {}
+        av = a["verdict"] if _scorable(a) else {}
         per_fixture.append({
             "fixture": key,
             "expect": "yield" if expect_yield else "hold",
@@ -408,7 +409,7 @@ def render_text(v: dict, *, superseded_by: Optional[str] = None) -> str:
     ra = v["regression_axis"]
     ha = v["hold_axis"]
     lines = [
-        f"hotato verify: {v['paired']} fixtures paired (before -> after)",
+        f"hotato prove: {v['paired']} fixtures paired (before -> after)",
         f"  {ra['now_pass']} of {ra['used_to_fail']} that used to fail now pass; "
         f"{ha['still_pass']} of {ha['hold_guards']} hold fixtures still pass",
         "  results: "

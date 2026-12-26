@@ -305,6 +305,8 @@ def _configure_ingest(p: argparse.ArgumentParser) -> None:
     p.add_argument("--stereo", default=None, metavar="FILE", help="[deepgram] two-channel WAV")
     p.add_argument("--caller", default=None, metavar="FILE", help="[deepgram] caller mono WAV")
     p.add_argument("--agent", default=None, metavar="FILE", help="[deepgram] agent mono WAV")
+    p.add_argument("--aligned", action="store_true",
+                   help="[deepgram] attest that both mono files start together (required if lengths differ by >0.5 s)")
     p.add_argument("--keep", default=None, metavar="DIR",
                    help="[deepgram] write deepgram__<id>.wav and its call record into DIR")
 
@@ -316,12 +318,15 @@ def _run_ingest(args) -> int:
         caller_channel=args.caller_channel, agent_channel=args.agent_channel,
         allow_mono=args.allow_mono, out=args.out, fmt=args.format, top=args.top,
         min_gap=args.min_gap, stereo=args.stereo, caller=args.caller, agent=args.agent,
-        keep=args.keep)
+        keep=args.keep, aligned=args.aligned)
 
 
 COMMANDS = [
     Command(
         name="monitor",
+        exit_codes=((0, "completed or stopped"),
+                    (1, "test alert delivery or cluster promotion failed"),
+                    (2, "invalid configuration or unusable input")),
         help="score every new call on your voice platform as it arrives and alert Slack, email "
              "or a webhook on your rules",
         description="Production call monitoring. `monitor run` lists new calls on a Vapi, "
@@ -343,6 +348,8 @@ COMMANDS = [
         configure=_configure_monitor, run=_run_monitor),
     Command(
         name="ingest",
+        exit_codes=((0, "listed candidates (possibly none)"),
+                    (2, "unusable input, fetch error or unscorable recording")),
         help="point a call-completed webhook at hotato to scan each call for candidate moments",
         description="Parses a platform webhook payload for the call id or recording locator, "
                     "fetches the dual-channel recording the way `hotato scan --from` does and "

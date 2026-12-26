@@ -282,7 +282,7 @@ def test_ingest_events_and_call_pages(alice):
     assert "agent-a" in calls and "barge_in" in calls
     # the retired score column is gone; the timing columns replace it
     assert "Reply P95" in calls and "0.10" not in calls
-    cid = re.search(rf"{p}/calls/([0-9a-f]+)", calls).group(1)
+    cid = re.search(rf"{p}/calls/([0-9a-f]{{24}})", calls).group(1)
     assert alice.page(f"{p}/calls/{cid}").status_code == 200
     ov = alice.page(f"{p}/").text
     assert "barge_in" in ov and "not enough data" not in ov
@@ -535,7 +535,8 @@ def test_one_org_cannot_read_or_write_another(app, alice):
 
 def test_invite_flow_and_member_limits(app, alice):
     p = f"/p/{alice.pid}"
-    r = alice.post(f"{p}/settings/invites", {"role": "member"}, form_page=f"{p}/settings")
+    r = alice.post(f"{p}/settings/invites", {"role": "member", "email": "carol@example.com"},
+                   form_page=f"{p}/settings")
     link = re.search(r"http://testserver(/invite/[A-Za-z0-9_\-]+)", r.text).group(1)
     carol = Browser(app)
     assert "Join Alice Org" in carol.page(link).text
@@ -561,7 +562,8 @@ def test_invite_flow_and_member_limits(app, alice):
 
 def test_expired_invite_rejected(app, alice):
     p = f"/p/{alice.pid}"
-    r = alice.post(f"{p}/settings/invites", {"role": "member"}, form_page=f"{p}/settings")
+    r = alice.post(f"{p}/settings/invites", {"role": "member", "email": "carol@example.com"},
+                   form_page=f"{p}/settings")
     link = re.search(r"(/invite/[A-Za-z0-9_\-]+)", r.text).group(1)
     with app.state.sessions() as db:
         inv = db.query(m.Invite).one()

@@ -28,7 +28,7 @@ The verdict is FAIL-CLOSED:
 * Zero activated lanes is a usage error (exit 2): a proof of nothing is
   refused, not an empty pass.
 
-Share-safe by construction: the proof carries verdicts, counts, relative
+Share-safe by construction: the proof carries verdicts, counts, timings, relative
 input names, and sha256 digests only -- no transcript text, no audio bytes,
 no absolute path, no environment value. ``content_id`` is a full content
 address (the failure-record pattern): sha256 over the canonical proof JSON
@@ -42,11 +42,10 @@ import hashlib
 import json
 import os
 import re
-import shlex
 from typing import Any, Dict, List, Optional
 
 from . import __version__
-from .demo_agent import demo_replay_target
+from . import evidence_mode as _em
 from .errors import open_regular
 
 __all__ = [
@@ -288,6 +287,27 @@ def _lane(lane: str, verdict: str, counts: Dict[str, Any],
     return entry
 
 
+def _replay_issue(row: dict) -> str:
+    """Never copy agent stderr, target details or free text into a proof."""
+    error = (row.get("replay") or {}).get("error")
+    if error:
+        if error.startswith("the agent process"):
+            return "replay failed: agent process stopped early; check its stderr"
+        if error.startswith("the agent did not answer"):
+            return "replay failed: frame timeout; flush one reply per caller frame"
+        if error.startswith("extra bytes"):
+            return "replay failed: extra stdout bytes; send logs to stderr"
+        if error.startswith(("the agent failed after", "the agent did not exit",
+                             "the agent did not close stdout")):
+            return "replay failed: agent did not shut down cleanly after the last frame"
+        if error.startswith("replay needs a two-channel"):
+            return "replay failed: pin a two-channel recording with a separate caller channel"
+        return "replay failed: no recording scored; check the target and docs/REPLAY.md"
+    if "not talking at the caller onset" in (row.get("not_scorable_reason") or ""):
+        return "not scorable: agent not talking at caller onset; start it mid-answer"
+    return "not scorable: check the caller onset and channel mapping"
+
+
 def _lane_contracts(path: str, replay: Optional[Dict[str, Any]] = None,
                     sink: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     from . import contract as _contract
@@ -295,6 +315,8 @@ def _lane_contracts(path: str, replay: Optional[Dict[str, Any]] = None,
     evidence = [_input_evidence(path)]
     try:
         res = _contract.verify_contracts(path, replay=replay)
+    except _contract.IncompleteBundle as exc:
+        return _lane("contracts", VERDICT_REFUSED, {}, evidence, refusal=str(exc))
     except ValueError:
         # verify_contracts raises for a missing/corrupt contract or a
         # directory with no contracts. The message can carry the caller's
@@ -319,17 +341,25 @@ def _lane_contracts(path: str, replay: Optional[Dict[str, Any]] = None,
     verdict = VERDICT_PASS if res["exit_code"] == 0 else VERDICT_FAIL
     entry = _lane("contracts", verdict, counts, evidence)
     # "frozen": the stored clip was re-scored, the agent was not tested.
-    entry["mode"] = "replay" if replay is not None else "frozen"
+    entry["mode"] = _em.of(res)
+    if replay is not None and res["count"] == 1:
+        row = res["results"][0]
+        if not row["scorable"]:
+            entry["replay_issue"] = _replay_issue(row)
+        elif row["verdict_eligible"] and not res["tampered"]:
+            # One pin only: no identifiers needed to match a timing to a call.
+            entry["measurement"] = {k: row["measurement"][k] for k in
+                                    ("did_yield", "seconds_to_yield", "talk_over_sec")}
     return entry
 
 
 def _lane_variants(path: str, replay: Dict[str, Any], n: int,
-                   seed: Optional[int]) -> Dict[str, Any]:
+                   seed: Optional[int], noise=None) -> Dict[str, Any]:
     from . import variants as _variants
 
     evidence = [_input_evidence(path)]
     try:
-        res = _variants.run_variants(path, replay, n, seed=seed)
+        res = _variants.run_variants(path, replay, n, seed=seed, noise=noise)
     except ValueError:
         return _lane("variants", VERDICT_REFUSED, {}, evidence,
                      refusal="the variants lane refused the input: no usable "
@@ -374,12 +404,17 @@ def _lane_suite(suite_path: str, agent: str) -> Dict[str, Any]:
         "passed_tests": res["counts"]["passed_tests"],
         "failed_tests": res["counts"]["failed_tests"],
         "refused_tests": res["counts"]["refused_tests"],
+        "not_scored_tests": res["counts"]["not_scored_tests"],
         "simulator_invalid": res["counts"]["simulator_invalid"],
     }
-    if res["exit_code"] == 0:
-        verdict = VERDICT_PASS
-    elif res["exit_code"] == 1:
+    if res["exit_code"] == 1:
         verdict = VERDICT_FAIL
+    elif not res["checks"]["scored"] and not res["counts"]["refused_tests"]:
+        # Nothing could be scored: not a pass, even under a policy that lets an
+        # INCONCLUSIVE check through (suite run exits 0 there).
+        verdict = VERDICT_INCONCLUSIVE
+    elif res["exit_code"] == 0:
+        verdict = VERDICT_PASS
     else:
         verdict = VERDICT_REFUSED
     return _lane("suite", verdict, counts, evidence)
@@ -470,6 +505,7 @@ def run_prove(
     replay: Optional[Dict[str, Any]] = None,
     variants: Optional[int] = None,
     variants_seed: Optional[int] = None,
+    noise: Optional[List[str]] = None,
     sink: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run every activated evidence lane through its existing module function
@@ -492,6 +528,11 @@ def run_prove(
         raise ValueError("--variants N needs --contracts DIR and --replay-agent "
                          "TARGET: variants are new callers built from the "
                          "pinned call, run against the agent")
+    if noise:
+        if variants is None:
+            raise ValueError("--noise needs --variants N: scenes are applied to the variants")
+        from . import noise_scenes as _scenes
+        noise = _scenes.parse(noise)
     if contracts is None and suite is None and before is None and not gauntlet:
         raise ValueError(
             "no evidence lane activated. hotato prove composes lanes you "
@@ -508,11 +549,17 @@ def run_prove(
             "and its default output directory"
         )
 
+    if replay is not None and contracts is not None:
+        from .replay_hosted import reserve_calls
+        from .variants import check_noise_target
+        check_noise_target(noise, replay["target"])
+        reserve_calls([replay], contracts, variants or 0)
+
     lanes: List[Dict[str, Any]] = []
     if contracts is not None:
         lanes.append(_lane_contracts(contracts, replay, sink))
     if variants is not None:
-        lanes.append(_lane_variants(contracts, replay, variants, variants_seed))
+        lanes.append(_lane_variants(contracts, replay, variants, variants_seed, noise))
     if suite is not None:
         lanes.append(_lane_suite(suite, agent))
     if before is not None:
@@ -582,10 +629,29 @@ def _table_rows(proof: Dict[str, Any]) -> List[Dict[str, str]]:
     for entry in proof["lanes"]:
         rows.append({
             "lane": entry["lane"],
-            "verdict": entry["verdict"],
+            "verdict": ("re-scored" if entry["lane"] == "contracts" and entry["verdict"] == VERDICT_PASS
+                        and _em.of(proof) == _em.FROZEN else entry["verdict"]),
             "counts": _counts_cell(entry["counts"]),
         })
     return rows
+
+
+def _replay_line(entry: dict) -> Optional[str]:
+    if entry["lane"] != "contracts":
+        return None
+    m = entry.get("measurement")
+    if not m:
+        return entry.get("replay_issue")
+    return "Pinned call: " + measurement_line(m)
+
+
+def measurement_line(m: Dict[str, Any]) -> str:
+    """One replayed call's timing in words."""
+    from .report import _s
+
+    yielded = (f"yielded after {_s(m['seconds_to_yield'])}" if m["did_yield"]
+               else "did not yield")
+    return f"agent {yielded}; talk-over {_s(m['talk_over_sec'])}"
 
 
 def _scope_subline(proof: Dict[str, Any]) -> str:
@@ -611,32 +677,32 @@ STORED_EVIDENCE_NOTE = (
 
 
 REPLAY_NOTE = (
-    "The contracts lane replayed each contract's pinned caller audio against "
+    "The contracts lane replayed pinned caller audio against "
     "the agent under test and scored the new recording (docs/REPLAY.md)."
 )
 
 
 def _contracts_note(proof: Dict[str, Any]) -> Optional[str]:
     """The lane boundary, whenever the contracts lane ran."""
-    for entry in proof["lanes"]:
-        if entry["lane"] == "contracts":
-            return REPLAY_NOTE if entry.get("mode") == "replay" else STORED_EVIDENCE_NOTE
-    return None
+    return {_em.REPLAY: REPLAY_NOTE, _em.FROZEN: STORED_EVIDENCE_NOTE,
+            _em.NONE: _em.LINE[_em.NONE]}.get(_em.of(proof))
+
+
+def _headline_verdict(proof):
+    return (_em.success(_em.of(proof)) if proof["overall"] == VERDICT_PASS
+            else proof["overall"].upper())
 
 
 def _contracts_headline(proof: Dict[str, Any]) -> Optional[str]:
-    """The one plain sentence that opens a contracts run: did this test the
-    agent, or re-score the frozen clip. ``None`` when no contracts lane ran
-    (the claim-scope title then headlines, as before)."""
-    for entry in proof["lanes"]:
-        if entry["lane"] == "contracts":
-            overall = proof["overall"].upper()
-            if entry.get("mode") == "replay":
-                return (f"{overall}: this tested your agent (the pinned "
-                        "caller was replayed against it and the new "
-                        "recording scored).")
-            return (f"{overall} (FROZEN CLIP): this re-scored the frozen "
-                    "clip; it did not test your agent.")
+    mode = _em.of(proof)
+    verdict = _headline_verdict(proof)
+    if mode == _em.REPLAY:
+        return f"{verdict}: {_em.LINE[mode]}."
+    if mode == _em.FROZEN:
+        return (f"{verdict} (FROZEN CLIP): this re-scored the frozen "
+                "clip; it did not test your agent.")
+    if mode == _em.NONE:
+        return f"{verdict}: {_em.LINE[mode]}."
     return None
 
 
@@ -648,7 +714,7 @@ def render_text(proof: Dict[str, Any],
     evidence_authority stay in proof.json / proof.md."""
     lines = [_contracts_headline(proof)
              or f"{SCOPE_TITLE[proof['claim_scope']]}: "
-                f"{proof['overall'].upper()}"]
+                f"{_headline_verdict(proof)}"]
     if _contracts_headline(proof) is None:
         lines.append(f"  {_scope_subline(proof)}")
     rows = _table_rows(proof)
@@ -663,22 +729,16 @@ def render_text(proof: Dict[str, Any],
     for entry in proof["lanes"]:
         if entry.get("refusal"):
             lines.append(f"  {entry['lane']} refused: {entry['refusal']}")
+        if detail := _replay_line(entry):
+            lines.append(f"  {detail}")
     if proof_path:
         lines.append(f"proof: {proof_path}")
-    lines.append(f"content_id: {proof['content_id']}")
     for entry in proof["lanes"]:
         if entry["lane"] == "variants" and "variants" in entry:
             from . import variants as _variants
             lines.extend(_variants.render_lines(entry))
-    for entry in proof["lanes"]:
-        if entry["lane"] == "contracts" and entry.get("mode") != "replay":
-            lines.append(
-                "to test the agent itself: add --replay-agent "
-                "'livekit:ws://HOST:PORT', 'pipecat:ws://HOST:PORT' or "
-                "'cmd:<command that runs your agent>' (docs/REPLAY.md)")
-            lines.append(
-                "to see it go green first, use the bundled stand-in agent: "
-                "--replay-agent " + shlex.quote(demo_replay_target("--fixed")))
+    if _em.of(proof) == _em.FROZEN:
+        lines.append("To test your agent, add --replay-agent (docs/REPLAY.md)")
     return "\n".join(lines) + "\n"
 
 
@@ -687,16 +747,19 @@ def render_brief(proof: Dict[str, Any]) -> str:
     says how many contracts pass and whether the agent was run; a refused
     lane says why. The full table, the content address and the proof path
     stay in the default output and in proof.json."""
-    overall = proof["overall"].upper()
+    overall = _headline_verdict(proof)
+    mode = _em.of(proof)
     lines = []
     for entry in proof["lanes"]:
         counts = entry.get("counts") or {}
-        if entry["lane"] == "contracts" and "contracts" in counts:
-            how = ("pinned caller replayed against the agent"
-                   if entry.get("mode") == "replay"
-                   else "frozen clip re-scored; agent not run")
+        if entry["lane"] == "contracts" and mode == _em.NONE:
+            lines.append(f"{overall}  contracts: {_em.LINE[mode]}")
+        elif entry["lane"] == "contracts" and mode == _em.FROZEN:
+            lines.append(f"{overall}  {counts.get('passed', 0)} of {counts['contracts']} within limits"
+                         f"  ({_em.LINE[mode]})")
+        elif entry["lane"] == "contracts" and mode == _em.REPLAY:
             lines.append(f"{overall}  {counts.get('passed', 0)} of "
-                         f"{counts['contracts']} contracts pass  ({how})")
+                         f"{counts['contracts']} contracts pass  ({_em.LINE[mode]})")
         else:
             lines.append(f"{overall}  {entry['lane']}: {entry['verdict']}")
         if entry.get("refusal"):
@@ -710,17 +773,16 @@ def render_md(proof: Dict[str, Any]) -> str:
     """proof.md: the same per-lane table, overall verdict, and content
     address as the text rendering, in markdown."""
     title = SCOPE_TITLE[proof["claim_scope"]]
-    if any(e["lane"] == "contracts" and e.get("mode") == "frozen"
-           for e in proof["lanes"]):
+    if _em.of(proof) == _em.FROZEN:
         title += " (FROZEN CLIP)"
     lines = [
         f"# hotato proof: {proof['name']}",
         "",
-        f"## {title}: {proof['overall'].upper()}",
+        f"## {title}: {_headline_verdict(proof)}",
         "",
         _scope_subline(proof),
         "",
-        f"Overall: **{proof['overall'].upper()}** "
+        f"Overall: **{_headline_verdict(proof)}** "
         f"(exit {proof['exit_code']}). Pass requires every activated lane "
         "to pass; an inconclusive or refused lane exits non-zero.",
         "",
@@ -729,6 +791,9 @@ def render_md(proof: Dict[str, Any]) -> str:
     ]
     for r in _table_rows(proof):
         lines.append(f"| {r['lane']} | {r['verdict']} | {r['counts']} |")
+    for entry in proof["lanes"]:
+        if detail := _replay_line(entry):
+            lines += ["", detail]
     lines += [
         "",
         f"- claim_scope: {proof['claim_scope']}",
@@ -739,7 +804,7 @@ def render_md(proof: Dict[str, Any]) -> str:
         "",
         "Every number above is one existing command's own measurement "
         "(contract verify, suite run, verify, gauntlet); the proof carries "
-        "verdicts, counts, relative input names, and sha256 digests only.",
+        "verdicts, counts, timings, relative input names, and sha256 digests only.",
     ]
     note = _contracts_note(proof)
     if note:
@@ -788,18 +853,28 @@ def render_junit(proof: Dict[str, Any]) -> str:
             case += (f'\n      <error message="{_jesc(reason)}">'
                      f"{counts_body}</error>\n    ")
         case += "</testcase>"
-        suites.append((lane, case, failures, errors))
-    total_failures = sum(f for _, _, f, _ in suites)
-    total_errors = sum(e for _, _, _, e in suites)
+        suites.append((lane, case, failures, errors, entry))
+    total_failures = sum(s[2] for s in suites)
+    total_errors = sum(s[3] for s in suites)
     out = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         f'<testsuites name="hotato prove: {_jesc(proof["name"])}" '
         f'tests="{len(suites)}" failures="{total_failures}" '
         f'errors="{total_errors}">',
     ]
-    for lane, case, failures, errors in suites:
-        out.append(f'  <testsuite name="{_jesc(lane)}" tests="1" '
+    for lane, case, failures, errors, entry in suites:
+        suite_name = lane
+        props = None
+        mode = _em.of(proof) if lane == "contracts" else None
+        if mode is not None:
+            suite_name = {_em.FROZEN: "contracts (stored clips, agent not run)",
+                          _em.REPLAY: "contracts (replayed against the agent)"}.get(mode, lane)
+            props = ('    <properties><property name="hotato.evidence" '
+                     f'value="{mode}"/></properties>')
+        out.append(f'  <testsuite name="{_jesc(suite_name)}" tests="1" '
                    f'failures="{failures}" errors="{errors}">')
+        if props:
+            out.append(props)
         out.append(case)
         out.append("  </testsuite>")
     out.append("</testsuites>")

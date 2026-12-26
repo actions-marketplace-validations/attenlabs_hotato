@@ -5,23 +5,25 @@ each moment -- barge-in, talk-over, dead air, a latency spike -- with its
 timestamp and magnitude, one HTML report, and an `apx-` id from its bytes.
 
 ```bash
-hotato check call .wav
+hotato check call.wav
 ```
 
 ```
-hotato check : call.wav  (12.0s, 2 channels, stereo)
+hotato check: call.wav  (12.0s, 2 channels, stereo)
   [WARNING]  DEAD AIR       t=6.65s  trailing silence=1.94s  no caller energy within 0.50s
       the agent went quiet for 1.94 s with no caller energy nearby
   [CRITICAL] BARGE-IN       t=2.99s  overlap=1.80s  agent did not go silent within 3.0s
       the caller took the floor and the agent kept talking over them for 1.80 s without going quiet within 3.0 s
   2 incidents: 1 critical, 1 warning
-  report: hotato-output/autopsy-apx-cc33f46fad58.html
+  report: hotato-output/local/listen-apx-cc33f46fad58.html
   pin: apx-cc33f46fad58  (incidents apx-cc33f46fad58#1..#2)
 ```
 
-WAV reads natively (PCM, mu-law, A-law, 24-bit and float included); FLAC, Ogg, Opus, MP3 and M4A convert through `ffmpeg` when it is on PATH
+WAV and RF64 read natively (PCM, mu-law, A-law, 24-bit and float included); FLAC, Ogg, Opus, MP3 and M4A convert through `ffmpeg` when it is on PATH
 (when it is not, the one-line message names the install command).
-Everything runs offline; no audio leaves the machine. `hotato check`
+See [recording formats and limits](GETTING-STARTED.md#recording-formats-and-limits)
+for streamed headers, metadata budgets and conversion limits.
+Scoring runs offline; hotato connects only to services you configure. `hotato check`
 with no recording prints the quick start on the bundled rendered example.
 
 ## Quick start from your platform (Vapi, Retell, Twilio, Telnyx, Bland, Synthflow, Millis, ElevenLabs, Cartesia)
@@ -36,7 +38,7 @@ hotato scan --from vapi
 ```
 
 ```
-hotato scan --from vapi : pulled 38 of 38 listed calls (0 skipped, last 7d) -> hotato-output/vapi-calls
+Vapi: pulled 38 of 38 listed calls (0 skipped, last 7d) -> hotato-output/vapi-calls
 hotato scan: vapi-calls  (38 recordings: 38 analyzed, 0 refused)
   Voice Stability Score: 74/100  (38 dual-channel calls; policy 9412d82c1328)
   health: 28 of 38 dual-channel calls had no critical incidents (74%)
@@ -57,6 +59,10 @@ hotato scan --from millis                  # MILLIS_API_KEY / hotato connect mil
 hotato scan --from elevenlabs              # ELEVENLABS_API_KEY / hotato connect elevenlabs
 hotato scan --from cartesia                # CARTESIA_API_KEY + CARTESIA_AGENT_ID / hotato connect cartesia
 ```
+
+For `scan --from` on Ultravox, Vocode, Daily, Plivo, Genesys, Amazon Connect,
+Dialogflow CX and Kore, see [INTEGRATIONS.md](INTEGRATIONS.md). Those stacks
+require `--allow-mono` except for Amazon Connect.
 
 Synthflow lists calls per model and Cartesia per agent, so the list step
 needs the second variable (Cartesia also takes `--agent-id`; `--call-id`
@@ -163,7 +169,7 @@ note.
 
 ## The report
 
-One self-contained HTML file under `./hotato-output/`, in the
+One private listening file under `./hotato-output/local/`, in the
 [report](REPORTS.md) house style: the per-channel energy
 waveform with one labeled marker per incident, then a card per incident
 with the same measured numbers the CLI printed. Zero external requests
@@ -173,7 +179,7 @@ on every run.
 ## With a voice trace: `--trace voice_trace.jsonl`
 
 ```bash
-hotato check call .wav --trace voice_trace.jsonl
+hotato check call.wav --trace voice_trace.jsonl
 ```
 
 The file is a `hotato.voice_trace.v1` JSONL, with its
@@ -214,12 +220,15 @@ content-derived, so the same recording gets the same id on any machine,
 whatever the file is named (an mp3 hashes its own bytes, so the id is
 independent of the local ffmpeg build). Incidents are addressed as
 `<autopsy-id>#<rank>` -- the `pin:` line prints both -- and the report is
-`hotato-output/autopsy-<id>.html`.
+`hotato-output/local/listen-<id>.html` (private; may contain audio).
 
 ## The persisted envelope
 
-Every autopsy also writes `hotato-output/autopsy-<id>.json` next to the
-HTML: the machine-readable result envelope -- the source path, the mode
+Every check writes `hotato-output/autopsy-<id>.json`. Only the local sidecar
+`hotato-output/local/autopsy-<id>.json` holds `source_path`. Keep the pair
+on the machine where you pin; `--from DIR` looks under `DIR/local/` too.
+Older envelopes with an inline locator still work. The recording must
+still match the id. The top-level envelope holds the mode
 (stereo or mono), and the incidents with their onset, kind, and (on the
 stereo path) the underlying scan candidate kind. Like the report it is
 content-addressed and deterministic: the same recording writes the same
@@ -384,7 +393,7 @@ through the same contract machinery (`hotato contract create` on the
 recording at the incident's onset):
 
 ```bash
-hotato pin apx-cc33f46fad58        # the call's top critical incident
+hotato pin apx-cc33f46fad58        # the first eligible critical incident
 hotato pin apx-cc33f46fad58#2      # one specific incident
 ```
 
@@ -417,7 +426,7 @@ Cost lines render only when you supply your own per-incident figures;
 hotato ships no default dollar amount:
 
 ```bash
-hotato check call .wav --cost-config costs.json
+hotato check call.wav --cost-config costs.json
 ```
 
 ```json
@@ -455,6 +464,7 @@ The labeled-review path does the same through `hotato check --rank`:
 
 ```bash
 hotato check call.wav --rank                  # ranked candidates + the label command
+# Use #1 only if that row shows a pin command.
 hotato pin --promote .hotato/investigate-state.json#1 --expect yield
 hotato contract verify contracts/ --junit hotato.xml   # the CI gate
 ```
@@ -467,10 +477,20 @@ floor-holding, not intent or transcription -- the scanner cannot know
 whether a caller sound was "mhm" or "stop", so what it reports is measured
 timing, not an accuracy score. See [METHODOLOGY.md](../METHODOLOGY.md).
 
+## Calls that could not be judged
+
+When a voice is too quiet against the noise, or is also heard on the other
+channel loudly enough to hide the other voice, the report says "not judged" with the reason
+and what to change in the recording, and `hotato check` exits 2 if nothing was
+found. Read it as "unknown", never as "clean". A caller sound of up to 1.0 s
+that the agent talked through is shown as a short overlap to listen to and is
+not counted. The limits are in
+[METHODOLOGY.md](../METHODOLOGY.md#when-a-recording-is-not-judged).
+
 ## Which channel is the caller
 
-Autopsy reads the caller on the left channel (channel 0) and the agent on the right (channel 1) unless told otherwise: `hotato check call.wav --caller-channel right` reads the other way round. No voice platform documents its channel order, so every report says which side it took as the caller and why: a `channels:` line in the terminal, `channel_mapping` in the JSON, a "channel map" row in the HTML. Folder reports (`hotato scan DIR`) say it once and count the calls that look swapped.
+Autopsy reads the caller on the left channel (channel 0) and the agent on the right (channel 1) unless told otherwise: `hotato check call.wav --caller-channel right` reads the other way round. Channel order can vary by recording type. Every report says which side it took as the caller and why: a `channels:` line in the terminal, `channel_mapping` in the JSON, a "channel map" row in the HTML. Folder reports (`hotato scan DIR`) say it once and count the calls that look swapped.
 
-Reading a swapped recording the wrong way turns a missed interruption into a talk-over and a warning into a critical, with no error. So the report warns when the recording looks swapped: the channel taken as the caller speaks first, at least 1.0 s before the other channel, and speaks for longer overall. It only warns; it never swaps for you.
+Reading a swapped recording the wrong way turns a missed interruption into a talk-over and a warning into a critical, with no error. So the report warns when the recording looks swapped: the channel taken as the caller speaks first, at least 1.0 s before the other channel, and speaks for longer overall (at least 1.5 times as long once each side has 2 turns, since about equal talk time is an ordinary call the caller opened). It only warns; it never swaps for you.
 
-Measured on 196 two-channel recordings (the repository's fixture sets, bundled calls and the 12 real Vapi probe calls), in their right order and with the channels swapped: 0 false warnings in the right order; the warning fired on 161 swapped copies (82.1%; 69% to 100% per set). The fixture sets are agent-first by design, so an outbound call that the human answers first falls outside that measurement and can trigger a false warning; a call the warning misses reads as a normal recording, so check the mapping once per platform.
+Measured on 196 two-channel recordings (the repository's fixture sets, bundled calls and the 12 real Vapi probe calls), in their right order and with the channels swapped: 0 false warnings in the right order; the warning fired on 161 swapped copies (82.1%; 69% to 100% per set). The 1.5 margin came later: on 300 labelled calls where the caller often opens, false warnings fell from 82 to 21 and swaps caught from 141 to 119; on 186 recordings of this repository it stays at 0 false warnings and catches 135 swaps instead of 152. The fixture sets are agent-first by design, so an outbound call that the human answers first falls outside that measurement and can trigger a false warning; a call the warning misses reads as a normal recording, so check the mapping once per platform.

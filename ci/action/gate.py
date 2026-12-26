@@ -60,7 +60,7 @@ _RESULT_NAME = {
 _REMOVED_INPUT = (
     "input {name!r} was removed in hotato 2.0.0: the suite and conversation-test"
     " runners moved to a private repo; for access write to"
-    " contact@attentionlabs.ai, or pin attenlabs/hotato@v1 and"
+    " contact@hotato.dev, or pin attenlabs/hotato@v1 and"
     " hotato-version 1.x. Use the 'contracts' input."
 )
 
@@ -922,8 +922,9 @@ def main() -> int:
         version = hotato_version()
         meta["hotato_version"] = version
         outputs["hotato-version"] = version
-        if cfg["mode"] == "contracts" and _prove_flag_supported(
-                "--contracts-result"):
+        # Only contract verify passes a transcript to the embedded checks.
+        if (cfg["mode"] == "contracts" and not cfg.get("transcript")
+                and _prove_flag_supported("--contracts-result")):
             cfg["use_prove"] = True
             meta["reproduce"] = shlex.join(["hotato"] + build_argv(cfg))
         if cfg.get("replay_agent") and not (

@@ -6,7 +6,9 @@ import base64
 import hashlib
 import hmac
 import ipaddress
+import re
 import secrets
+import unicodedata
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
@@ -26,8 +28,11 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(stored: str | None, password: str) -> bool:
+    # Link-only, directory and reset accounts have a marker, not an Argon2
+    # hash. Give them the same work as a missing account, never a match.
+    usable = bool(stored and not stored.startswith("!"))
     try:
-        return _hasher.verify(stored or _DUMMY_HASH, password) and stored is not None
+        return _hasher.verify(stored if usable else _DUMMY_HASH, password) and usable
     except (VerificationError, InvalidHashError):
         return False
 
@@ -60,7 +65,8 @@ class Vault:
         return hmac.new(self._csrf_key, binding.encode(), hashlib.sha256).hexdigest()
 
     def csrf_ok(self, binding: str, supplied: str) -> bool:
-        return bool(binding) and hmac.compare_digest(self.csrf_token(binding), supplied or "")
+        return bool(binding and supplied) and supplied.isascii() and hmac.compare_digest(
+            self.csrf_token(binding), supplied)
 
     def demo_token(self, expires_at: int) -> str:
         """A signed, stateless demo-session token valid until ``expires_at`` (epoch
@@ -80,6 +86,14 @@ CHECKOUT_REF_SIG_LEN = 32
 
 def sha256_hex(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+_LINK_SECRET = re.compile(r"((?:^|[?&])(?:token|t)=|/invite/)[^/?&#\s\"']+", re.I)
+
+
+def redact_token_query(text: str) -> str:
+    """Strip email links, invitations and legacy webhook secrets from log text."""
+    return _LINK_SECRET.sub(r"\1[redacted]", text)
 
 
 def new_secret_token(prefix: str = "") -> str:
@@ -108,6 +122,29 @@ q1w2e3r4t5 zaq12wsx3 zaq1zaq1zaq1 1qazxsw23edc qazwsxedc123 password01 summer202
 summer2025 summer2026 winter2024 winter2025 winter2026 spring2025 autumn2025
 hotato12345 hotatohotato correcthorse correcthorsebatterystaple
 """.split())
+
+
+ODD_EMAIL = ("The part of this email address before the @ has a character in an unusual or "
+             "invisible form, such as a full-width letter, or one that plain addresses do not "
+             "have, such as a comma. Write it in plain characters.")
+_NOT_PLAIN = frozenset('"(),:;<>[\\]@')      # only a quoted or a second address has these
+# Characters a page shows as nothing, outside the categories Cf and Cc: Unicode's
+# Default_Ignorable_Code_Point ranges, and the blank Braille pattern.
+_UNSEEN = ((0x034F, 0x034F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F),
+           (0x2065, 0x2065), (0x2800, 0x2800), (0x3164, 0x3164), (0xFE00, 0xFE0F),
+           (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0xE0000, 0xE0FFF))
+
+
+def odd_local_part(email: str) -> bool:
+    """True when the part before the @ is another spelling of an address: it
+    changes under Unicode NFKC (a full-width letter, a Kelvin sign), or holds an
+    invisible character, a space or a character only a quoted address can have. Ask it of the address as received: lower-casing alone
+    turns some of these into a plain letter. Such an address is refused, never
+    read as the plain one, which may be another person's."""
+    local = (email or "").strip().rpartition("@")[0]
+    return (unicodedata.normalize("NFKC", local) != local
+            or any(c in _NOT_PLAIN or c.isspace() or unicodedata.category(c) in ("Cf", "Cc")
+                   or any(lo <= ord(c) <= hi for lo, hi in _UNSEEN) for c in local))
 
 
 def new_login_refusal(password: str, email: str = "") -> str | None:

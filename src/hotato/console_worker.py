@@ -184,7 +184,7 @@ def _verify_evidence_schema(db: sqlite3.Connection) -> None:
         ).fetchone()
     except sqlite3.Error as exc:
         raise ConsoleWorkerError(
-            "selected database is not a hotato production evidence store"
+            "selected database is not a production evidence store for hotato"
         ) from exc
     if row is None or row[0] != _EVIDENCE_SCHEMA_VERSION:
         observed = None if row is None else row[0]
@@ -497,6 +497,9 @@ def score_session(
         record["reason"] = str(exc)
         return record
     candidates = scan["candidates"]
+    if not candidates and not scan["signal_check"]["judged"]:
+        record["reason"] = scan["signal_check"]["message"]
+        return record
     record["state"] = "SCORED"
     record["reason"] = (
         candidate_plain_english(candidates[0]) if candidates else None

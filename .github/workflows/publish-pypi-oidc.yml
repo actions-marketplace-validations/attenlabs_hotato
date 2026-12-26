@@ -6,6 +6,15 @@
 # workflow file and the `pypi` environment. A successful run starts
 # mcp-registry.yml, which publishes server.json to the MCP registry.
 #
+# Its last job, github-release, makes the tag's GitHub Release public. release.yml
+# (the tag push) only builds that Release as a draft with its five files; this job
+# waits until PyPI's JSON API serves the version of BOTH packages and the draft has
+# every file, then publishes it (marked Latest only for the highest version tag).
+# So the Release page never offers a version that pip cannot install yet. A Release
+# that is already public is left alone. If this job fails (say the draft was not
+# finished in time), re-run it: PyPI keeps the uploads, and the re-run's success
+# starts mcp-registry.yml as usual.
+#
 # This workflow is how a release reaches PyPI: docs/RELEASE-CHECKLIST.md,
 # "The release path" step 5, dispatched after the release tag is pushed. The
 # manual twine upload with a project-scoped API token is the documented
@@ -17,6 +26,9 @@
 #   - it requires a `version` input that must match pyproject.toml AND
 #     packages/hotato-mcp/pyproject.toml exactly (the job fails before
 #     building anything if either doesn't), AND
+#   - the run was started from the tag v<version>, and the `tests` run of that exact
+#     commit on that tag ended green (scripts/tag_tests_green.py asks once; it does not
+#     wait, so start this workflow after the tests on the tag are done), AND
 #   - the publish step needs PyPI's "Trusted Publisher" configured for THIS
 #     exact repo + workflow filename + environment name before GitHub's
 #     short-lived OIDC token will be accepted by PyPI at all. Until an
@@ -31,7 +43,8 @@
 # this workflow mint a short-lived OIDC token that PyPI exchanges for a
 # scoped, single-use upload token at publish time (PEP 740 / PyPA Trusted
 # Publishing). That permission is granted ONLY on the publish job below,
-# never at the workflow level, and the job that grants it is gated behind
+# never at the workflow level (the github-release job gets `contents: write`
+# and nothing else), and the job that grants it is gated behind
 # both the confirm/version checks above AND a `pypi` GitHub Environment
 # (Settings > Environments), which an operator can additionally protect with
 # required reviewers for a human-approval gate on top of the input checks.
@@ -53,20 +66,37 @@ on:
 permissions:
   contents: read
 
+# One publish per tag at a time; a second start waits and then uploads only what is missing.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-and-verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read # read the result of the `tests` run on this tag
     outputs:
       version: ${{ steps.check-version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Confirmation input must be exactly PUBLISH
+        env:
+          CONFIRM: ${{ inputs.confirm }}
         run: |
-          if [ "${{ inputs.confirm }}" != "PUBLISH" ]; then
-            echo "::error::confirm input was '${{ inputs.confirm }}', not the required literal 'PUBLISH'. Aborting before any build step." >&2
+          if [ "$CONFIRM" != "PUBLISH" ]; then
+            echo "::error::the confirm input is not the required literal 'PUBLISH'. Aborting before any build step." >&2
             exit 1
           fi
+
+      - name: Started from the tag of this version, and its tests are green
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: python3 scripts/tag_tests_green.py --version "$REQUESTED_VERSION"
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -103,7 +133,7 @@ jobs:
         run: python -m pip install --upgrade pip && pip install -e ".[dev]"
 
       - name: Full test suite
-        run: python -m pytest -q
+        run: python -m pytest -q -rs
 
       # The release sanity job and trusted publisher share this exact pinned
       # toolchain. The action also exports its commit-derived
@@ -228,6 +258,7 @@ jobs:
   publish:
     needs: build-and-verify
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     environment:
       name: pypi
     permissions:
@@ -284,3 +315,82 @@ jobs:
         with:
           packages-dir: dist-mcp/
           skip-existing: true
+
+  # The tag's GitHub Release goes public only now: after both uploads above succeeded and
+  # PyPI serves the version of both packages. release.yml leaves it a draft with its files.
+  github-release:
+    needs: [build-and-verify, publish]
+    if: ${{ github.repository == 'attenlabs/hotato' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write # publish the draft Release; granted ONLY on this job
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Wait until PyPI serves this version of hotato and hotato-mcp
+        env:
+          VERSION: ${{ needs.build-and-verify.outputs.version }}
+        run: |
+          for pkg in hotato hotato-mcp; do
+            ok=0
+            for i in $(seq 1 20); do
+              if curl -fsS "https://pypi.org/pypi/${pkg}/${VERSION}/json" | python3 -c '
+          import json, os, sys
+          d = json.load(sys.stdin)
+          sys.exit(0 if d["info"]["version"] == os.environ["VERSION"] and d["urls"] else 1)' 2> /dev/null; then
+                echo "${pkg} ${VERSION} is on PyPI"; ok=1; break
+              fi
+              echo "waiting for ${pkg} ${VERSION} on PyPI (${i}/20)"; sleep 30
+            done
+            if [ "$ok" != 1 ]; then
+              echo "::error::${pkg} ${VERSION} is not on PyPI 10 minutes after the upload; the GitHub Release stays a draft."
+              exit 1
+            fi
+          done
+
+      - name: Make the draft GitHub Release public
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build-and-verify.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          missing=""
+          for i in $(seq 1 60); do
+            state=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+            if [ "$state" = false ]; then
+              echo "release $tag is already public; nothing to do"
+              exit 0
+            fi
+            if [ "$state" = true ]; then
+              have=$(gh release view "$tag" --json assets --jq '.assets[].name')
+              missing=""
+              for want in "hotato-$VERSION-*.whl" "hotato-$VERSION.tar.gz" \
+                          "hotato_mcp-$VERSION-*.whl" "hotato_mcp-$VERSION.tar.gz" "hotato-$VERSION-sbom.zip"; do
+                found=0
+                while IFS= read -r name; do
+                  # shellcheck disable=SC2053 # $want is a glob on purpose
+                  if [[ "$name" == $want ]]; then found=1; fi
+                done <<< "$have"
+                if [ "$found" = 0 ]; then missing="$missing $want"; fi
+              done
+              if [ -z "$missing" ]; then break; fi
+              echo "the draft $tag has no$missing yet (${i}/60)"
+            else
+              missing=" the whole Release"
+              echo "no Release for $tag yet; release.yml's github-release job makes the draft (${i}/60)"
+            fi
+            sleep 30
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::the draft $tag is still missing$missing after 30 minutes; it stays a draft. Re-run this job once release.yml's github-release job has finished."
+            exit 1
+          fi
+          # Only the highest version tag becomes "Latest" (a backport does not).
+          git fetch --tags --quiet origin
+          newest=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | sort -V | tail -1)
+          latest=--latest=false
+          if [ "$tag" = "$newest" ]; then latest=--latest; fi
+          gh release edit "$tag" --draft=false "$latest"
+          echo "release $tag is public"

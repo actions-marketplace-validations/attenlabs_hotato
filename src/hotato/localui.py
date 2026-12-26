@@ -220,7 +220,7 @@ def create_local_app(root: Path, *, demo: bool = False, allow_any_host: bool = F
         with st.sessions() as db:
             user = db.get(m.User, owner.user_id)
             resp = deps.redirect(deps.safe_next(nxt) if nxt else owner.landing)
-            deps.start_session(request, db, user, resp)
+            deps.start_session(request, db, user, resp, method="local")   # the printed link
         return resp
 
     def login_page(request):
@@ -322,8 +322,9 @@ def _recording(env: dict, json_path: Path) -> Optional[Path]:
 
     name = os.path.basename(str(env.get("source") or ""))
     candidates = []
-    if env.get("source_path"):
-        candidates.append(Path(str(env["source_path"])))
+    locator = _autopsy.local_source(env, str(json_path))
+    if locator:
+        candidates.append(Path(locator))
     if name:
         candidates += [json_path.parent / name, json_path.parent.parent / name]
     for c in candidates:

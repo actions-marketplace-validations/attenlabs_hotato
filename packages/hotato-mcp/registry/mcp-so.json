@@ -1,8 +1,8 @@
 {
   "name": "hotato",
   "title": "hotato: find where your voice agent cuts callers off",
-  "version": "2.3.0",
-  "description": "Find where your voice agent cuts callers off, pin it, and prove the fix in CI. Local, MIT.",
+  "version": "2.11.1",
+  "description": "Find where your voice agent cuts callers off, pin it, and replay the caller against your agent in CI. Local, MIT.",
   "url": "https://github.com/attenlabs/hotato",
   "homepage": "https://hotato.dev",
   "docs": "https://github.com/attenlabs/hotato#use-it-from-your-agent",

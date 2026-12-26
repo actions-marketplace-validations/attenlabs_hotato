@@ -1,5 +1,5 @@
 """hotato cloud, saved scenarios, evaluators and the review queue, below the web
-layer: the scenario <-> ``hotato test run`` case round trip (with and without
+layer: the saved scenario round trip (with and without
 PyYAML), the editor's validation, scenario runs and schedules on the console
 run tables, evaluator results, review flagging, labels and fixtures, and the
 new templates rendered with Jinja. No network."""
@@ -241,7 +241,8 @@ def _scenario(db, m, project, spec, name=None):
     return row
 
 
-def test_scenario_run_executes_custom_and_library_scenarios(tmp_path):
+def test_scenario_run_executes_custom_and_library_scenarios(tmp_path, monkeypatch):
+    monkeypatch.delenv("HOTATO_CLOUD_SCENARIO_JUDGE", raising=False)
     m, evaluators, review, simrun = _db_mods()
     state = _state(tmp_path, m, simrun)
     with state.sessions() as db:
@@ -269,7 +270,9 @@ def test_scenario_run_executes_custom_and_library_scenarios(tmp_path):
         assert turns_said[0] == "Hi, order A-1001 arrived damaged."
         crit = [v["criterion"] for v in first.runs[0]["verdicts"]]
         assert "tool_call: lookup_order" in crit and sc.REPLIED in crit
-        assert cases[0].status == "passed"
+        # A tool match and a reply cannot certify the two unjudged lines.
+        assert cases[0].status == "completed"
+        assert not first.pass_all
         probe_case = rows[cases[2].test_case_pk]
         packs = [v for v in probe_case.runs[0]["verdicts"]
                  if v["criterion"].startswith(sc.probes()[0]["assert_pack"] + ":")]
@@ -430,7 +433,8 @@ def test_review_flags_by_rule_once_and_labels_write_a_fixture(tmp_path):
         assert "No recording" in manual.fixture_detail
         review.label(db, state.settings, item, u, correct=False, expected="yield",
                      note="talked over the caller", make_fixture=True)
-        assert item.fixture_id is None and "not talking at the caller onset" in item.fixture_detail
+        # 3.00 s is not a moment the recording has, so the shared pin rule refuses it
+        assert item.fixture_id is None and "No matching moment was found at 3.00 s" in item.fixture_detail
         assert "--force" not in item.fixture_detail
         assert review._files_for(state.settings, p.id, review.fixture_id(item)) == [], \
             "a refused fixture leaves no files behind"
@@ -552,7 +556,7 @@ def test_evaluators_review_and_alerts_templates_render(tmp_path):
     groups = [(k, label, [e for e in evals if e["group"] == k]) for k, label in evaluators.GROUPS]
     html = env.get_template("evaluators.html").render(**_page(
         groups=groups, ops=list(evaluators.OPS), applies_labels=evaluators.APPLIES_LABELS,
-        cli=["hotato rubric run --pack x --transcript call.json"]))
+        cli=["hotato judge run --pack task-completion --transcript call.json"]))
     assert "Save evaluators" in html and "Assertion kinds" in html and 'name="th:talk_over_s"' in html
     item = SimpleNamespace(id="i1", title="Call c1", source="call", reason="rule:critical_count",
                            flagged_at="now", status="done", correct=False, expected="yield",
@@ -573,9 +577,11 @@ def test_evaluators_review_and_alerts_templates_render(tmp_path):
     assert "Nothing to review" in html
     from hotato import monitor as mon
     from hotato.cloud import web
-    html = env.get_template("alerts.html").render(**_page(
-        text="[]", rules=[{"id": "r1", "when": {"metric": "score", "op": "<", "value": 0.5},
-                           "window": None, "channels": ["slack"], "cooldown_min": 5}],
+    rule = {"id": "r1", "when": {"metric": "score", "op": "<", "value": 0.5},
+            "window": None, "channels": ["slack"], "cooldown_min": 5}
+    alerts_page = dict(
+        text="[]", rules=[rule], rule_rows=[(rule, "Score is below 0.5.", "every agent")],
+        default_rules=[],
         example="[]", base_url="http://x", mon=None, mon_notes=[],
         schedules={"off": "Off"}, mon_conns=[], monitor_error=None, monitor_saved=None,
         dest_fields=[], dest_set={}, email_to="", smtp_ready=False, dest_error=None,
@@ -583,9 +589,14 @@ def test_evaluators_review_and_alerts_templates_render(tmp_path):
         rule_ops=tuple(mon.OPS), rule_incidents=("any",), rule_severities=mon.SEVERITIES,
         rule_error="Rule: bad.", rule_v={"kind": "metric", "channels": ["slack"]},
         rule_kind="metric", history=[], fired_total=0, test_alerts=[], tested=None,
-        metric_label=web.metric_label, fault_names=web.FAULT_NAMES))
+        metric_label=web.metric_label, fault_names=web.FAULT_NAMES)
+    html = env.get_template("alerts.html").render(**_page(**alerts_page))
     assert "Add rule" in html and "Advanced: edit the rules as JSON" in html
     assert "/alerts/rules/r1/delete" in html and "Rule: bad." in html
+    # a viewer (cannot run) reads the rules but is not offered the Delete button
+    viewer = env.get_template("alerts.html").render(**_page(
+        ctx=SimpleNamespace(can_run=False, is_owner=False), **alerts_page))
+    assert "Score is below 0.5." in viewer and "/alerts/rules/r1/delete" not in viewer
 
 
 def test_evaluator_partials_render():
@@ -598,3 +609,17 @@ def test_evaluator_partials_render():
     html = env.get_template("_run_evals.html").render(**_page(run_evals=[
         {"label": "Talk-over", "rule": "<= 1", "pass": 2, "fail": 1, "other": 0}]))
     assert "Evaluators across this run" in html
+
+
+def test_alert_rule_routes_refuse_the_people_the_delete_button_is_hidden_from():
+    """The Delete button shows only when ctx.can_run; the route's dependency is
+    member_ctx, which refuses exactly the same people."""
+    pytest.importorskip("fastapi")
+    from fastapi import HTTPException
+
+    from hotato.cloud import deps
+    ok = SimpleNamespace(can_run=True)
+    assert deps.member_ctx(ok) is ok
+    with pytest.raises(HTTPException) as e:
+        deps.member_ctx(SimpleNamespace(can_run=False))
+    assert e.value.status_code == 403

@@ -57,6 +57,7 @@ __all__ = [
     "SuiteResult",
     "Summary",
     "Event",
+    "PairEvent",
     "Verdict",
     # contracts (hotato contract verify)
     "verify_contracts",
@@ -108,8 +109,9 @@ def _opt_path(value: Optional[PathArg]) -> Optional[str]:
 class Verdict:
     """One event's timing verdict, mirroring ``event["verdict"]`` in the JSON.
 
-    ``did_yield`` / ``seconds_to_yield`` / ``talk_over_sec`` are ``None`` on a
-    not-scorable event, where there is no recording to measure.
+    All three readings are ``None`` on an unmeasured placeholder (v2).
+    Other refusals may retain raw readings. Check ``Event.scorable`` before
+    interpreting them or counting ``passed=False`` as a measured failure.
     """
 
     passed: bool
@@ -169,7 +171,7 @@ class Event:
 
     @classmethod
     def from_json(cls, d: Mapping[str, Any]) -> "Event":
-        return cls(
+        fields: dict[str, Any] = dict(
             event_id=d["event_id"],
             verdict=Verdict.from_json(d["verdict"]),
             scenario_id=d.get("scenario_id"),
@@ -182,6 +184,16 @@ class Event:
             signals=dict(d.get("signals", {})),
             fix=(dict(d["fix"]) if d.get("fix") is not None else None),
         )
+        if d.get("pair_alignment") is not None:
+            return PairEvent(**fields, pair_alignment=dict(d["pair_alignment"]))
+        return cls(**fields)
+
+
+@dataclass(frozen=True)
+class PairEvent(Event):
+    """A split recording. Ordinary stereo and suite events keep their JSON shape."""
+
+    pair_alignment: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -216,7 +228,8 @@ class SuiteResult:
     is the count of failed scorable events, so ``run_suite`` reads as a boolean
     pass plus a failure count without re-deriving the exit code. :attr:`suite`
     is the suite id on a suite run and ``None`` on a single-recording run,
-    matching the key's presence in the JSON.
+    matching the key's presence in the JSON. ``exit_code`` is the frozen
+    2.7 score bit, not a coverage check; use ``passed`` to gate a build.
     """
 
     tool: str
@@ -235,7 +248,14 @@ class SuiteResult:
 
     @property
     def passed(self) -> bool:
-        return self.exit_code == 0
+        return self.process_exit_code == 0
+
+    @property
+    def process_exit_code(self) -> int:
+        """Unlike the raw envelope's exit_code, 2 denotes incomplete coverage."""
+        return _core.process_exit_code({
+            "mode": self.mode, "summary": vars(self.summary), "exit_code": self.exit_code,
+        })
 
     @property
     def failed(self) -> int:
@@ -295,7 +315,7 @@ def run_suite(
             "pass both `scenarios` and `audio` for a custom set, "
             "or neither to run the bundled battery"
         )
-    env = _core.run_suite(
+    env = _core._score_suite(
         suite=suite,
         stack=stack,
         scenarios_dir=_opt_path(scenarios),
@@ -316,6 +336,7 @@ def run_single(
     mono: Optional[PathArg] = None,
     caller_channel: int = 0,
     agent_channel: int = 1,
+    aligned: bool = False,
     onset_sec: Optional[float] = None,
     expect: str = "yield",
     stack: Optional[str] = None,
@@ -341,13 +362,14 @@ def run_single(
         result = run_single(stereo=wav, expect="yield", onset_sec=0.3)
         print(result.events[0].seconds_to_yield)
     """
-    env = _core.run_single(
+    env = _core._score_single(
         stereo=_opt_path(stereo),
         caller=_opt_path(caller),
         agent=_opt_path(agent),
         mono=_opt_path(mono),
         caller_channel=caller_channel,
         agent_channel=agent_channel,
+        aligned=aligned,
         onset_sec=onset_sec,
         expect=expect,
         stack=stack,
@@ -497,8 +519,9 @@ def replay(
     seed: Optional[int] = None,
     pace: str = "lockstep",
     frame_ms: int = 20,
-    timeout: float = 10.0,
+    timeout: Optional[float] = None,
     allow_remote: bool = False,
+    max_calls: Optional[int] = None,
     transcript_path: Optional[PathArg] = None,
 ) -> ContractVerifyResult:
     """Replay each pinned contract's caller audio against the agent under test
@@ -515,7 +538,16 @@ def replay(
       ``LIVEKIT_API_SECRET``; options ``room=``, ``agent=``, ``agent_name=``);
     * ``"pipecat:ws://127.0.0.1:8765"``: a Pipecat bot on a WebSocket
       transport with ``ProtobufFrameSerializer`` (needs ``hotato[pipecat]``;
-      option ``rate=``).
+      option ``rate=``);
+    * ``"vapi:<assistantId>"``: an assistant hosted on Vapi, called over its
+      WebSocket transport. One paid call per contract, needs
+      ``allow_remote=True`` and ``VAPI_API_KEY`` (or ``hotato connect vapi``).
+      ``max_calls`` (``--replay-max-calls``, default 20) refuses a run that
+      would place more calls.
+    * ``"elevenlabs:<agentId>"``: an agent hosted on ElevenLabs Agents, called
+      over its WebSocket. One billed conversation per contract, needs
+      ``allow_remote=True`` and ``ELEVENLABS_API_KEY`` (or ``hotato connect
+      elevenlabs``). ``max_calls`` caps the calls for either hosted target.
 
     The keyword arguments are the CLI's replay flags: ``out_dir``
     (``--replay-out``, where each new two-channel recording is written),
@@ -523,7 +555,8 @@ def replay(
     ``pace`` (``--replay-pace``: ``"lockstep"`` or ``"realtime"``; the LiveKit
     and Pipecat targets always run in real time), ``frame_ms``
     (``--replay-frame-ms``: 10, 20, 40 or 60), ``timeout``
-    (``--replay-timeout``, seconds per step: connect, agent join, one frame),
+    (``--replay-timeout``, seconds per step: connect, agent join, one frame;
+    default 10, and 60 for the first answer of a ``cmd:`` agent),
     ``allow_remote`` (``--replay-allow-remote``: required for a non-loopback
     target, which must then use ``wss://``) and ``transcript_path``
     (``--transcript``, for embedded assertions).
@@ -552,14 +585,17 @@ def replay(
         raise ValueError(f"pace must be one of {_replay.PACES}")
     if isinstance(frame_ms, bool) or frame_ms not in (10, 20, 40, 60):
         raise ValueError("frame_ms must be one of (10, 20, 40, 60)")
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0:
+    if timeout is not None and (
+            isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0):
         raise ValueError("timeout must be a positive number of seconds")
     if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int) or seed < 0):
         raise ValueError("seed must be a non-negative integer")
     v = _contract.verify_contracts(
         _as_path(path), transcript_path=_opt_path(transcript_path),
         replay={"target": target, "out_dir": _as_path(out_dir), "seed": seed,
-                "frame_ms": frame_ms, "pace": pace, "timeout": float(timeout)},
+                "frame_ms": frame_ms, "pace": pace,
+                "timeout": None if timeout is None else float(timeout),
+                "max_calls": max_calls},
     )
     return ContractVerifyResult.from_json(v)
 

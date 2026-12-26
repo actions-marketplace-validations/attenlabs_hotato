@@ -19,6 +19,7 @@ forms are hidden and the request routes answer 404.
 from __future__ import annotations
 
 import datetime as dt
+import hmac
 import json
 import logging
 import os
@@ -29,6 +30,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session as DbSession
+from starlette.background import BackgroundTask
 
 from .. import monitor as _mon
 from . import db as m
@@ -36,10 +38,12 @@ from .deps import (
     client_ip,
     csrf_guard,
     get_db,
+    keep_only_the_mailbox,
+    refuse_without_sso,
     render,
     safe_next,
 )
-from .security import new_secret_token, sha256_hex
+from .security import ODD_EMAIL, new_secret_token, odd_local_part, sha256_hex
 
 router = APIRouter()
 
@@ -161,9 +165,13 @@ def issue(db: DbSession, email: str, purpose: str, org_name: str = "",
 
 def claim(db: DbSession, row: m.EmailLink) -> bool:
     """Mark the link used, atomically: True for exactly one of two racing requests."""
+    now = m.utcnow()
     n = db.execute(update(m.EmailLink).where(m.EmailLink.id == row.id,
+                                             m.EmailLink.email == row.email,
+                                             m.EmailLink.token_hash == row.token_hash,
+                                             m.EmailLink.expires_at > now,
                                              m.EmailLink.used_at.is_(None))
-                   .values(used_at=m.utcnow())).rowcount
+                   .values(used_at=now)).rowcount
     db.flush()
     return n == 1
 
@@ -172,8 +180,10 @@ def valid(db: DbSession, raw: str) -> Optional[m.EmailLink]:
     """The unused, unexpired link this token names, else None."""
     if not raw or len(raw) > 200:
         return None
-    row = db.scalar(select(m.EmailLink).where(m.EmailLink.token_hash == sha256_hex(raw)))
-    if row is None or row.used_at is not None or row.expires_at <= m.utcnow():
+    digest = sha256_hex(raw)
+    row = db.scalar(select(m.EmailLink).where(m.EmailLink.token_hash == digest))
+    if (row is None or not hmac.compare_digest(row.token_hash, digest)
+            or row.used_at is not None or row.expires_at <= m.utcnow()):
         return None
     return row
 
@@ -194,15 +204,23 @@ def _request_link(request: Request, db: DbSession, email: str, purpose: str,
         raise HTTPException(429, "Too many email links requested. Wait an hour and try again.")
     if verdict == "cap":
         return _sent_page(request, email)  # same answer; the alert went to the operator
-    user = db.scalar(select(m.User).where(m.User.email == email))
-    if user is not None:
-        purpose, subject = "login", "Your hotato sign-in link"
-    elif purpose == "signup":
-        subject = "Confirm your email to open your hotato workspace"
-    else:
-        return _sent_page(request, email)  # no account: nothing to send, same answer
-    raw = issue(db, email, purpose, org_name, next_path)
-    url = f"{_base_url(request)}/auth/email?t={quote(raw)}"
+    # Neither the account lookup nor SMTP latency belongs on the response path.
+    response = _sent_page(request, email)
+    response.background = BackgroundTask(_deliver_link, request.app.state.sessions, st,
+                                         _base_url(request), email, purpose, org_name, next_path)
+    return response
+
+
+def _deliver_link(sessions, st, base_url, email, purpose, org_name, next_path):
+    with sessions() as db:
+        if db.scalar(select(m.User.id).where(m.User.email == email)) is not None:
+            purpose, subject = "login", "Your hotato sign-in link"
+        elif purpose == "signup":
+            subject = "Confirm your email to open your hotato workspace"
+        else:
+            return
+        raw = issue(db, email, purpose, org_name, next_path)
+    url = f"{base_url}/auth/email?t={quote(raw)}"
     # a fixed text: nothing the requester typed goes into mail to someone else's address
     what = "open your hotato workspace" if purpose == "signup" else "sign in to hotato"
     body = (f"Open this link to {what}:\n\n{url}\n\n"
@@ -211,7 +229,6 @@ def _request_link(request: Request, db: DbSession, email: str, purpose: str,
     if not send(st, email, subject, body):
         # same answer as a sent link: a 503 here would tell an asker this email has an account
         log.error("sign-in link email could not be handed to the relay (%s link)", purpose)
-    return _sent_page(request, email)
 
 
 def _need_links(request: Request) -> None:
@@ -226,9 +243,13 @@ def signup_email(request: Request, email: str = Form(""), org_name: str = Form("
     _need_links(request)
     if not web.link_signup_open(request, db):
         raise HTTPException(403, "signup is closed")
+    odd = odd_local_part(email)
     email, org_name = email.strip().lower()[:320], org_name.strip()[:200]
+    refuse_without_sso(db, email)
     if not web._email_ok(email):
         return web.signup_page(request, db, 400, error="Enter a valid email address.")
+    if odd:
+        return web.signup_page(request, db, 400, error=ODD_EMAIL)
     if not org_name:
         return web.signup_page(request, db, 400, error="Name your organisation.")
     return _request_link(request, db, email, "signup", org_name=org_name)
@@ -240,6 +261,7 @@ def login_email(request: Request, email: str = Form(""), next: str = Form("/"),
     from . import web
     _need_links(request)
     email = email.strip().lower()[:320]
+    refuse_without_sso(db, email, safe_next(next))
     if not web._email_ok(email):
         return render(request, "login.html", 400, next=safe_next(next),
                       error="Enter a valid email address.", **web._login_landing(request, db))
@@ -264,6 +286,7 @@ def link_use(request: Request, t: str = Form(""), db: DbSession = Depends(get_db
         return render(request, "error.html", 400, status=400,
                       message="This link has expired or was already used. "
                               "Ask for a new one on the sign-in page.")
+    refuse_without_sso(db, row.email, safe_next(row.next_path))   # before the link is used up
     if not claim(db, row):  # one use, whatever happens next; a racing second use loses
         db.rollback()
         return render(request, "error.html", 400, status=400,
@@ -282,6 +305,18 @@ def link_use(request: Request, t: str = Form(""), db: DbSession = Depends(get_db
     else:
         proj = None
     from . import mfa
+    if user.mailbox_proved_at is None and mfa.enabled(db, user.id) is None:
+        # The first proof that this person owns the address. Whoever set the
+        # account's password may have been somebody else, and the server cannot tell
+        # them from a forgetful owner: the password, every other session and sign-on
+        # link, and the tokens and invitations made with the account go, as at a
+        # password reset. The person is told, and can set a new password.
+        if not user.pw_hash.startswith("!"):
+            keep_only_the_mailbox(db, user)
+            target = "/account?notice=password-removed"
+        user.mailbox_proved_at = user.mailbox_proved_at or m.utcnow()
+    # With a second factor nothing is removed, the factor is still asked for, and
+    # the mailbox counts as proved only once it passes (mfa.mfa_submit).
     db.commit()  # the account and the link's use, whatever the second factor does
     if proj is not None:  # the demo's failing calls, so the new project has one to pin
         from . import samples

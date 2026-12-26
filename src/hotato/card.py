@@ -387,7 +387,7 @@ def _render_candidate(cand: dict, *, include_identifiers: bool,
     spec = _CANDIDATE_CARDS.get(kind)
     if spec is None:
         raise ValueError(
-            f"candidate kind {kind!r} has no card; hotato card renders "
+            f"candidate kind {kind!r} has no card; the card renderer supports "
             "talk-over, false-stop, and slow-response candidates"
         )
     tag, headline, dur_key, desc, mode, eyebrow = spec
@@ -494,11 +494,11 @@ def _bowtie() -> List[str]:
 def _render_funnel(plan: dict, *, font_css: str = "") -> str:
     fix_class = ((plan.get("recommended_fix") or {}).get("class")
                  or "engagement-control")
-    body = [_kind_tag("THRESHOLD FUNNEL")]
+    body = [_kind_tag("ONE SETTING, TWO FAILURES")]
     body += _headline(["NO SINGLE THRESHOLD CAN FIX THIS"], top=176, size=46)
     body += _bowtie()
     body.append(_text(
-        _M, 486, "One sensitivity dial cannot satisfy both axes at once.",
+        _M, 486, "One sensitivity setting cannot fix both calls.",
         size=25, fill=_C["muted"], weight="500"))
     body.append(_text(_M, 524, "Hotato refused threshold tuning.", size=27,
                       fill=_C["cream"], weight="700", family=_DISPLAY))
@@ -551,7 +551,7 @@ def _render_verify(v: dict) -> str:
         raise ValueError(
             "this verify result does not support a claim (too few "
             "previously-failing fixtures, or nothing now passes); no card. "
-            "Run hotato verify with enough paired fixtures first."
+            "Use enough paired fixtures with hotato prove --before before.json --after after.json."
         )
     if (hold.get("regressed") or 0) > 0:
         raise ValueError(
@@ -685,9 +685,9 @@ def _render_contract(contract: dict, *, include_identifiers: bool = False) -> st
         sub = "measured talk-over while the agent held the floor"
 
     status_word = ("NOT SCORABLE" if not scorable
-                   else "PASSED" if passed else "FAILED")
+                   else "WITHIN LIMITS" if passed else "FAILED")
     status_color = (_C["muted"] if not scorable
-                    else _C["green"] if passed else _C["crimson"])
+                    else _C["cream"] if passed else _C["crimson"])
 
     body = [_kind_tag("FAILURE CONTRACT")]
     body += _headline(_wrap(f"CONTRACT: EXPECT {expect.upper()}", 24), top=200)
@@ -704,11 +704,11 @@ def _render_contract(contract: dict, *, include_identifiers: bool = False) -> st
             body.append(_text(_W - _M, 506, f"sha256 {sha[:16]}...", size=18,
                               fill=_C["muted"], weight="500", anchor="end",
                               family=_MONO))
-    body.append(_footer("A human labeled this contract; Hotato measured the timing."))
+    body.append(_footer("Stored clip; agent not run. Hotato measured the timing."))
     a11y_title = f"Failure contract expect {expect}: {status_word}"
     a11y_desc = (f"Contract {contract.get('id', '')}, expected behavior "
-                 f"{expect}: {status_word}. {num_text} {sub}. A human labeled "
-                 "this contract; Hotato measured the timing.")
+                 f"{expect}: {status_word}. {num_text} {sub}. Stored clip; agent not run. "
+                 " Hotato measured the timing.")
     return _frame(body, title=a11y_title, desc=a11y_desc)
 
 
@@ -740,9 +740,8 @@ def _render_saydo(result: dict, *, font_css: str = "") -> str:
     if not isinstance(results, list):
         raise ValueError(
             "this test-run result carries no evaluated assertions envelope; "
-            "the say-do card renders a hotato test run result saved with "
-            "--format json (hotato start --demo writes one at "
-            "saydo/test-run.json)"
+            "the say-do card renders a test-run result saved with "
+            "--format json"
         )
     fails = [r for r in results
              if isinstance(r, dict) and r.get("status") == "FAIL"
@@ -877,7 +876,7 @@ def render_plan_card(plan: dict, *, font_css: str = "") -> str:
     gallery assets are built); the runtime card leaves it empty."""
     if plan.get("decision") != "do_not_tune_single_threshold":
         raise ValueError(
-            "hotato card renders the threshold-funnel plan (decision "
+            "the card renderer supports the threshold-funnel plan (decision "
             f"do_not_tune_single_threshold); this plan's decision is "
             f"{plan.get('decision')!r}. It is not a card."
         )
@@ -908,7 +907,7 @@ def make_card(input_arg: str, *, include_identifiers: bool = False,
             doc = json.load(fh)
         except json.JSONDecodeError as exc:
             raise ValueError(
-                f"{input_arg!r} is not JSON ({exc}); pass a hotato fix plan, a "
+                f"{input_arg!r} is not JSON ({exc}); pass a fix plan, a "
                 "verify result, or a sweep/analyze candidate ref (FILE#N)"
             ) from exc
     if not isinstance(doc, dict):
@@ -928,7 +927,7 @@ def make_card(input_arg: str, *, include_identifiers: bool = False,
     if kind == "analyze":
         raise ValueError(_ANALYZE_HINT.format(p=input_arg))
     raise ValueError(
-        f"{input_arg!r} is not a card input (kind={kind!r}); pass a hotato fix "
+        f"{input_arg!r} is not a card input (kind={kind!r}); pass a fix "
         "plan (kind 'fix-plan'), a verify result (kind 'verify'), a failure "
         "contract (kind 'voice-turn-taking-contract'), a test-run result "
         "(kind 'hotato.test-run'), or a sweep/analyze candidate ref (FILE#N)"

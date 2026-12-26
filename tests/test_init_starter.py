@@ -11,13 +11,14 @@ generated docs tell a human to run is a real, currently-registered hotato
 CLI flag (cross-checked against `hotato describe`'s own manifest, so the
 starter's docs cannot silently drift from the CLI)."""
 
-import json
 import os
 import re
+import shlex
 
 import pytest
 
 from hotato import cli, initcmd
+from tests._cli import cli_json
 
 
 def _scaffold(tmp_path, stack="vapi", *extra):
@@ -117,9 +118,8 @@ def test_unknown_stack_is_exit_2(tmp_path):
     assert not (tmp_path / "w2").exists()
 
 
-def test_json_output_shape(tmp_path, capsys):
-    assert _scaffold(tmp_path, "vapi", "--format", "json") == 0
-    out = json.loads(capsys.readouterr().out)
+def test_json_output_shape(tmp_path):
+    out = cli_json(["init", "starter", "--stack", "vapi", "--out", str(tmp_path)])
     assert out["kind"] == "init-starter"
     assert out["stack"] == "vapi"
     assert set(out["files"]) == EXPECTED_FILES
@@ -134,9 +134,8 @@ def test_json_output_shape(tmp_path, capsys):
     ("livekit", False, []),
     ("pipecat", False, []),
 ])
-def test_json_output_shape_per_stack(tmp_path, capsys, stack, auto_pull, env):
-    assert _scaffold(tmp_path / stack, stack, "--format", "json") == 0
-    out = json.loads(capsys.readouterr().out)
+def test_json_output_shape_per_stack(tmp_path, stack, auto_pull, env):
+    out = cli_json(["init", "starter", "--stack", stack, "--out", str(tmp_path / stack)])
     assert out["auto_pull"] is auto_pull
     assert out["credential_env"] == env
 
@@ -182,7 +181,11 @@ def test_workflow_is_valid_yaml(tmp_path, stack):
     assert "verify" in jobs
     steps = jobs["verify"]["steps"]
     run_steps = "\n".join(s.get("run", "") for s in steps if "run" in s)
-    assert "hotato contract verify contracts --junit hotato.xml" in run_steps
+    # The same command the README teaches, writing the per-contract JUnit,
+    # JSON result and job summary.
+    assert ("hotato prove --contracts contracts --contracts-junit hotato.xml "
+            "--contracts-result contracts-verify.json --step-summary") in run_steps
+    assert "hotato contract verify" not in run_steps
     assert "hotato run" not in run_steps
     # Never hard-fails on a fresh repo with no contracts yet.
     assert "compgen -G" in run_steps or "if [ -d" in run_steps
@@ -247,17 +250,6 @@ def test_gitignore_keeps_pinned_audio_committed(tmp_path, stack):
 
 # --- README stubs reference REAL, currently-registered CLI flags -----------
 
-def _describe_manifest():
-    out = cli.main
-    import contextlib
-    import io
-
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        cli._dispatch(["describe", "--format", "json"])
-    return json.loads(buf.getvalue())
-
-
 def _find_subcommand(manifest, dotted_name):
     for c in manifest["subcommands"]:
         if c["name"] == dotted_name:
@@ -277,11 +269,13 @@ def test_contracts_readme_flags_are_real(tmp_path, stack):
     assert _scaffold(tmp_path, stack) == 0
     text = (tmp_path / "contracts" / "README.md").read_text(encoding="utf-8")
     flags_used = set(re.findall(r"--[a-z][a-z-]*", text))
-    manifest = _describe_manifest()
+    manifest = cli_json(["describe"])
     pin = _find_subcommand(manifest, "pin")
     verify = _find_subcommand(manifest, "contract verify")
     assert pin is not None and verify is not None
-    real_flags = _flag_names(pin) | _flag_names(verify)
+    check = _find_subcommand(manifest, "check")
+    real_flags = (_flag_names(pin) | _flag_names(verify) | _flag_names(check)
+                  | _flag_names(_find_subcommand(manifest, "prove")))
     assert flags_used <= real_flags, flags_used - real_flags
 
 
@@ -290,7 +284,7 @@ def test_hotato_md_flags_are_real(tmp_path, stack):
     assert _scaffold(tmp_path, stack) == 0
     text = (tmp_path / "HOTATO.md").read_text(encoding="utf-8")
     flags_used = set(re.findall(r"--[a-z][a-z-]*", text))
-    manifest = _describe_manifest()
+    manifest = cli_json(["describe"])
     names = (
         ["connect", "scan", "pin", "prove", "init starter"]
     )
@@ -358,3 +352,27 @@ def test_no_generated_file_names_a_removed_command(tmp_path):
                                  p.read_text(encoding="utf-8")):
                 words = [w for w in m.groups() if w]
                 assert retire.removed_row(words) is None, (p, m.group(0))
+
+
+def test_gate_command_matches_contract_verify_in_ci(tmp_path, monkeypatch):
+    """The workflow's `prove --contracts` gate fails the same job and writes
+    the same JUnit and JSON documents `contract verify` wrote."""
+    from hotato import __file__ as pkg
+
+    wav = os.path.join(os.path.dirname(pkg), "data", "demo", "failing", "audio",
+                       "fd-01-missed-interruption.example.wav")
+    monkeypatch.chdir(tmp_path)
+    assert _scaffold(tmp_path, "generic") == 0
+    assert cli._dispatch(["contract", "create", "--stereo", wav, "--onset", "2.0",
+                          "--expect", "yield", "--id", "one", "--out", "contracts"]) == 0
+    text = (tmp_path / ".github" / "workflows" / "hotato-contracts.yml").read_text(
+        encoding="utf-8")
+    line = next(x.strip() for x in text.splitlines()
+                if x.strip().startswith("hotato prove --contracts"))
+    argv = shlex.split(line.replace("$GITHUB_STEP_SUMMARY", "summary.md"))[1:]
+    new_exit = cli._dispatch(argv)
+    old_exit = cli._dispatch(["contract", "verify", "contracts", "--junit", "old.xml"])
+    assert new_exit == old_exit == 1
+    assert (tmp_path / "hotato.xml").read_text() == (tmp_path / "old.xml").read_text()
+    assert (tmp_path / "contracts-verify.json").is_file()
+    assert (tmp_path / "summary.md").read_text().strip()

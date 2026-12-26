@@ -38,8 +38,14 @@ agent:
 * ``pipecat:ws://host:port[/path][?rate=HZ]`` -- a Pipecat bot on a
   WebSocket transport with ``ProtobufFrameSerializer``
   (:mod:`hotato.replay_stacks`, the ``hotato[pipecat]`` extra).
+* ``vapi:<assistantId>`` -- an assistant hosted on Vapi, called over Vapi's
+  WebSocket transport (:mod:`hotato.replay_vapi`, standard library only). One
+  paid call per replayed contract; needs ``--replay-allow-remote``.
+* ``elevenlabs:<agentId>`` -- an agent hosted on ElevenLabs Agents, called over
+  its WebSocket (:mod:`hotato.replay_elevenlabs`, standard library only). One
+  billed conversation per replayed contract; needs ``--replay-allow-remote``.
 
-The two stack targets run in real time (a LiveKit or Pipecat agent runs on a
+The stack and hosted targets run in real time (a LiveKit or Pipecat agent runs on a
 wall clock), so ``pace`` does not apply to them, and an agent that sends no
 sound at all during the call is a :class:`ReplayError`, never a pass.
 
@@ -65,6 +71,7 @@ import os
 import queue
 import shlex
 import shutil
+import struct
 import subprocess
 import threading
 import time
@@ -90,6 +97,8 @@ SCHEMA = "hotato.replay.v1"
 PACES = ("lockstep", "realtime")
 DEFAULT_FRAME_MS = 20
 DEFAULT_TIMEOUT_SEC = 10.0
+# A cmd: agent loads its models before the first answer; --replay-timeout replaces both.
+DEFAULT_START_TIMEOUT_SEC = 60.0
 _ALLOWED_FRAME_MS = (10, 20, 40, 60)
 _STDERR_TAIL_BYTES = 2000
 
@@ -130,7 +139,8 @@ def parse_target(spec: str, *, allow_remote: bool = False) -> dict:
     optional extra is not installed, before anything is started or dialled."""
     if not isinstance(spec, str) or not spec.strip():
         raise ValueError("--agent needs a replay target: cmd:<command>, ws://host:port/path, "
-                         "livekit:ws://host:port or pipecat:ws://host:port")
+                         "livekit:ws://host:port, pipecat:ws://host:port, vapi:<assistantId> or "
+                         "elevenlabs:<agentId>")
     spec = spec.strip()
     if spec in ("demo", "demo:fixed", "demo:buggy"):
         # The bundled stand-in agent (hotato.demo_agent), run with the
@@ -145,6 +155,12 @@ def parse_target(spec: str, *, allow_remote: bool = False) -> dict:
         prefix, rest = spec.split(":", 1)
         parse = _stacks.parse_livekit if prefix == "livekit" else _stacks.parse_pipecat
         return parse(rest, allow_remote=allow_remote)
+    if spec.startswith("vapi:"):
+        from . import replay_vapi as _vapi
+        return _vapi.parse_vapi(spec[5:], allow_remote=allow_remote)
+    if spec.startswith("elevenlabs:"):
+        from . import replay_elevenlabs as _el
+        return _el.parse_elevenlabs(spec[11:], allow_remote=allow_remote)
     if spec.startswith("cmd:"):
         try:
             argv = _split_command(spec[4:])
@@ -185,7 +201,9 @@ def parse_target(spec: str, *, allow_remote: bool = False) -> dict:
     raise ValueError(
         f"--agent {spec.split(':', 1)[0]!r} is not a replay target hotato can drive. "
         "Use cmd:<command> for a local agent process, livekit:ws://host:port for a "
-        "LiveKit Agents room, pipecat:ws://host:port for a Pipecat bot, or "
+        "LiveKit Agents room, pipecat:ws://host:port for a Pipecat bot, "
+        "vapi:<assistantId> for an assistant hosted on Vapi, "
+        "elevenlabs:<agentId> for an agent hosted on ElevenLabs, or "
         f"ws://host:port/path for a bridge speaking {SCHEMA}; see docs/REPLAY.md.")
 
 
@@ -259,8 +277,10 @@ def agent_env(*, sample_rate: int, frame_ms: int, frame_bytes: int, frames: int,
 class _PipeAgent:
     """A local agent process: caller frames on stdin, agent frames on stdout."""
 
-    def __init__(self, argv, env, timeout):
+    def __init__(self, argv, env, timeout, start_timeout=None):
         self._timeout = timeout
+        # allowed for the first answer, which includes starting the process
+        self._next_timeout = start_timeout or timeout
         self._buf = bytearray()
         self._q: "queue.Queue[Optional[bytes]]" = queue.Queue()
         self._stderr = bytearray()
@@ -323,12 +343,13 @@ class _PipeAgent:
             self._settle()
             raise ReplayError(self._why(f"the agent process stopped reading audio ({exc})")) from exc
         need = len(frame)
-        deadline = time.monotonic() + self._timeout
+        allowed, self._next_timeout = self._next_timeout, self._timeout
+        deadline = time.monotonic() + allowed
         while len(self._buf) < need:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise ReplayError(self._why(
-                    f"the agent did not answer a {need}-byte frame within {self._timeout:g} s"))
+                    f"the agent did not answer a {need}-byte frame within {allowed:g} s"))
             try:
                 chunk = self._q.get(timeout=remaining)
             except queue.Empty:
@@ -344,23 +365,42 @@ class _PipeAgent:
         del self._buf[:need]
         return out
 
-    def close(self) -> None:
+    def close(self, *, check=False) -> None:
         try:
             if self._proc.stdin and not self._proc.stdin.closed:
                 self._proc.stdin.close()
         except OSError:
             pass
+        timed_out = False
         try:
             self._proc.wait(timeout=self._timeout)
         except subprocess.TimeoutExpired:
+            timed_out = True
             self._proc.kill()
             self._proc.wait()
-        for stream in (self._proc.stdout, self._proc.stderr):
+        try:
+            if not check:
+                return  # don't mask an earlier exchange error
+            if timed_out:
+                raise ReplayError("the agent did not exit after stdin closed")
+            if self._proc.returncode:
+                self._err_reader.join(timeout=1.0)
+                raise ReplayError(self._why(
+                    f"the agent failed after the last frame (exit code {self._proc.returncode})"))
+            # Excess output can be in the last read or still in the pipe.
+            # Require the reader's EOF marker, not just a momentarily empty queue.
             try:
-                if stream:
-                    stream.close()
-            except OSError:
-                pass
+                if self._buf or self._q.get(timeout=self._timeout) is not None:
+                    raise ReplayError("extra bytes on agent stdout; write logs to stderr")
+            except queue.Empty:
+                raise ReplayError("the agent did not close stdout") from None
+        finally:
+            for stream in (self._proc.stdout, self._proc.stderr):
+                try:
+                    if stream:
+                        stream.close()
+                except OSError:
+                    pass
 
 
 class _WsAgent:
@@ -444,17 +484,29 @@ def replay_call(
     seed: Optional[int] = None,
     frame_ms: int = DEFAULT_FRAME_MS,
     pace: str = "lockstep",
-    timeout: float = DEFAULT_TIMEOUT_SEC,
+    timeout: Optional[float] = None,
     ws_connector: Optional[Callable] = None,
     sleep: Callable[[float], None] = time.sleep,
+    echo: Optional[dict] = None,
 ) -> dict:
     """Replay the caller channel of ``bundle_audio`` against ``target``, write
     the new two-channel call to ``out_wav``, and return the replay receipt.
-    Raises :class:`ReplayError` when the call cannot be completed."""
+    Raises :class:`ReplayError` when the call cannot be completed.
+
+    ``timeout`` bounds every step. Left out, a step gets 10 s and the first answer
+    of a ``cmd:`` agent 60 s, which includes starting the process.
+
+    ``echo`` (``{"delay_ms", "atten_db"}``) leaks the agent's own output back
+    into the caller audio it is sent, delayed and attenuated, as a speakerphone
+    does. The delay is raised to one frame when shorter (the agent's audio
+    for a later instant does not exist yet); the recorded caller channel is
+    the contaminated one and the receipt carries ``echo`` with the delay used."""
     if frame_ms not in _ALLOWED_FRAME_MS:
         raise ValueError(f"--replay-frame-ms must be one of {_ALLOWED_FRAME_MS}")
     if pace not in PACES:
         raise ValueError(f"--replay-pace must be one of {PACES}")
+    start_timeout = DEFAULT_START_TIMEOUT_SEC if timeout is None else timeout
+    timeout = DEFAULT_TIMEOUT_SEC if timeout is None else timeout
     src = read_caller_channel(bundle_audio)
     rate = src["sample_rate"]
     if (rate * frame_ms) % 1000:
@@ -468,6 +520,9 @@ def replay_call(
     params = dict(sample_rate=rate, frame_ms=frame_ms, frame_bytes=frame_bytes,
                   frames=n_frames, seed=seed, onset_sec=onset_sec,
                   contract_id=contract_id, expect=expect)
+    if echo and target["kind"] in ("livekit", "pipecat"):
+        raise ReplayError("echo needs a cmd: or ws:// target: a livekit or pipecat "
+                          "target takes the whole call at once")
     if target["kind"] in ("livekit", "pipecat"):
         from . import replay_stacks as _stacks
         started = time.monotonic()
@@ -477,8 +532,24 @@ def replay_call(
         return _finish(out_wav, caller, agent_full, src, target, rate=rate,
                        frame_ms=frame_ms, n_frames=n_frames, seed=seed,
                        pace="realtime", started=started, extra=stack_info)
+    if target["kind"] in ("vapi", "elevenlabs"):
+        if target["kind"] == "vapi":
+            from .replay_vapi import run_vapi_call as _run_hosted
+        else:
+            from .replay_elevenlabs import run_elevenlabs_call as _run_hosted
+        started = time.monotonic()
+        agent_full, vapi_info = _run_hosted(
+            target, padded, rate=rate, frame_ms=frame_ms, timeout=timeout,
+            contract_id=contract_id, echo=echo)
+        if echo:
+            # the recorded caller channel is the one the assistant heard
+            d, gain, vapi_info["echo"] = _echo_params(echo, rate, frame_ms)
+            caller = _leak(padded, agent_full, 0, d, gain)[:len(caller)]
+        return _finish(out_wav, caller, agent_full, src, target, rate=rate,
+                       frame_ms=frame_ms, n_frames=n_frames, seed=seed,
+                       pace="realtime", started=started, extra=vapi_info)
     if target["kind"] == "cmd":
-        agent = _PipeAgent(target["argv"], agent_env(**params), timeout)
+        agent = _PipeAgent(target["argv"], agent_env(**params), timeout, start_timeout)
     else:
         hello = {"schema": SCHEMA, "type": "hello", "encoding": "pcm16le",
                  "channels": 1, **params}
@@ -486,6 +557,12 @@ def replay_call(
                          target.get("allow_remote", False), connector=ws_connector)
     started = time.monotonic()
     agent_pcm = bytearray()
+    sent = bytearray()
+    fs = frame_bytes // 2
+    echo_used = None
+    if echo:
+        d, gain, echo_used = _echo_params(echo, rate, frame_ms)
+    complete = False
     try:
         for i in range(n_frames):
             if pace == "realtime":
@@ -493,12 +570,50 @@ def replay_call(
                 if wait > 0:
                     sleep(wait)
             frame = padded[i * frame_bytes:(i + 1) * frame_bytes]
+            if echo_used:
+                frame = _leak(frame, agent_pcm, i * fs, d, gain)
+            sent += frame
             agent_pcm += agent.exchange(frame)
+        complete = True
     finally:
-        agent.close()
+        if target["kind"] == "cmd":
+            agent.close(check=complete)
+        else:
+            agent.close()
+    if echo_used:
+        return _finish(out_wav, bytes(sent[:len(caller)]), bytes(agent_pcm), src,
+                       target, rate=rate, frame_ms=frame_ms, n_frames=n_frames,
+                       seed=seed, pace=pace, started=started,
+                       extra={"echo": echo_used})
     return _finish(out_wav, caller, bytes(agent_pcm), src, target, rate=rate,
                    frame_ms=frame_ms, n_frames=n_frames, seed=seed, pace=pace,
                    started=started)
+
+
+def _echo_params(echo: dict, rate: int, frame_ms: int) -> tuple:
+    """``(delay in samples, linear gain, what the receipt says)`` for an echo at
+    ``rate``. The delay is at least one frame."""
+    d = max(rate * frame_ms // 1000, int(round(echo["delay_ms"] * rate / 1000.0)))
+    gain = 10.0 ** (float(echo["atten_db"]) / 20.0)
+    return d, gain, {"delay_ms": int(round(d * 1000.0 / rate)),
+                     "atten_db": int(echo["atten_db"])}
+
+
+def _leak(frame: bytes, agent_pcm, start: int, delay: int,
+          gain: float) -> bytes:
+    """``frame`` (caller samples from sample ``start``) plus the agent's output
+    ``delay`` samples earlier at ``gain``, clamped to int16. ``delay`` is at
+    least one frame, so that output already exists."""
+    n = len(frame) // 2
+    ys = list(struct.unpack("<%dh" % n, frame))
+    for j in range(n):
+        t = start + j - delay
+        if t >= 0 and 2 * t + 1 < len(agent_pcm):
+            a = agent_pcm[2 * t] | (agent_pcm[2 * t + 1] << 8)
+            if a >= 32768:
+                a -= 65536
+            ys[j] = max(-32768, min(32767, int(round(ys[j] + gain * a))))
+    return struct.pack("<%dh" % n, *ys)
 
 
 def _finish(out_wav, caller, agent_pcm, src, target, *, rate, frame_ms, n_frames,

@@ -6,7 +6,7 @@
 {% if error %}<p class="err" role="alert">{{ error }}</p>{% endif %}
 {% if new_token %}<div class="ok" role="status"><strong>Copy this token now. It is shown once.</strong>
 <p class="secret mono">{{ new_token }}</p></div>{% endif %}
-{% if invite_link %}<div class="ok" role="status"><strong>Send this link to the person you invite. It works once and expires in 7 days.</strong>
+{% if invite_link %}<div class="ok" role="status"><strong>Send this link to {{ invite_email }}. Only that address can accept it. It works once and expires in 7 days.</strong>
 <p class="secret mono">{{ invite_link }}</p></div>{% endif %}
 
 <section class="card" aria-labelledby="tok"><h2 id="tok">API tokens</h2>
@@ -53,6 +53,7 @@
   <input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="provider" value="{{ key }}">
   <div><label for="k-{{ key }}">{{ 'Replace' if c else 'Save' }} {{ label }} API key ({{ key_hints[key] }})</label>
   <input id="k-{{ key }}" name="api_key" type="password" autocomplete="off" required></div>
+  {% if key in pull_providers and not c %}{% with provider = key, import_agents = none, import_since = '7d' %}{% include "_import_choice.html" %}{% endwith %}{% endif %}
   <div class="fit"><button type="submit">Save key</button></div>
 </form>
 {% endif %}
@@ -136,6 +137,7 @@
 {% if ctx.is_owner %}
 <form method="post" action="/p/{{ project.id }}/settings/invites" class="inline">
   <input type="hidden" name="csrf_token" value="{{ csrf }}">
+  <div><label for="invite-email">Email of the person you invite</label><input id="invite-email" name="email" type="email" autocomplete="off" required></div>
   <div><label for="role">Invite as</label><select id="role" name="role"><option value="member">member</option><option value="viewer">viewer (read only)</option><option value="auditor">auditor (read only + audit log)</option><option value="owner">owner</option></select></div>
   <div class="fit"><button type="submit">Create invite link</button></div>
 </form>
@@ -143,7 +145,7 @@
 </section>
 {% if ctx.is_owner %}
 <section class="card" aria-labelledby="del"><h2 id="del">Delete this project</h2>
-<p>Schedules the project, its calls, recordings and runs for deletion after {{ delete_grace_days }} days. An owner can cancel it on the workspace Security page until then.</p>
+<p>Closes the project now, including exports and reports. The scheduled purge removes its data, including pinned contracts, after {{ delete_grace_days }} days. An owner can cancel it on the workspace Security page until then.</p>
 <form method="post" action="/p/{{ project.id }}/settings/delete" class="inline">
   <input type="hidden" name="csrf_token" value="{{ csrf }}">
   <div><label for="del-name">Type the project name to confirm</label><input id="del-name" name="confirm" autocomplete="off" required></div>

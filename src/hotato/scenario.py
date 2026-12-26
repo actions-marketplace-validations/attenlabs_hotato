@@ -73,6 +73,23 @@ VERSION = 1
 
 DEFAULT_SPEAKING_RATE = 1.0
 
+#: The ``goal.type`` ``hotato import`` writes.
+IMPORTED_GOAL_TYPE = "imported"
+
+
+class NeedsCallerLine(ValueError):
+    """A caller turn has an empty ``say``. ``hotato import`` writes it that way
+    when the source describes the caller and gives no words; the person fills in
+    ``field``."""
+
+    def __init__(self, index: int) -> None:
+        self.field = f"caller.script[{index}].say"
+        what = ("this scenario needs the caller's opening line. Write there, in the caller's own "
+                "words, the first thing the caller says (goal.target says what the caller wants)"
+                if index == 0 else
+                "write there, in the caller's own words, what the caller says at that turn")
+        super().__init__(f"{self.field} is empty: {what}; it must be a non-empty string")
+
 # The OPTIONAL ``persona`` block's members and the closed set of interruption
 # styles it may declare (see :func:`_validate_persona`).
 PERSONA_FIELDS = ("name", "version", "accent", "speaking_rate", "interruption",
@@ -287,6 +304,8 @@ def _validate_caller(caller: Any) -> None:
     if not isinstance(script, list) or not script:
         raise ValueError("caller.script is required and must be a non-empty list of turns")
     for idx, turn in enumerate(script):
+        if isinstance(turn, dict) and turn.get("say") == "":
+            raise NeedsCallerLine(idx)
         _validate_turn(idx, turn)
     _validate_behavior(caller.get("behavior"))
 
@@ -817,6 +836,21 @@ def validate_scenario_doc(doc: Any) -> Dict[str, Any]:
             "variation_matrix.barge_in_shift_ms shifts the declared interruption "
             "offsets, but caller.behavior declares no interruptions")
     _validate_agent_mock(doc.get("agent_mock"))
+    if "mock_backend" in doc:
+        from .sim.toolmock import validate_backend
+        validate_backend(doc["mock_backend"])
+        if "state" in (doc.get("agent_mock") or {}):
+            raise ValueError("use mock_backend.state instead of also setting agent_mock.state")
+    if "assertions" in doc:
+        from .assert_ import validate_assertions_doc
+        block = doc["assertions"]
+        _, rules = validate_assertions_doc(block)
+        if set(block) - {"version", "assertions", "inconclusive_policy"}:
+            raise ValueError("unknown scenario assertions field; use version, assertions, inconclusive_policy")
+        for rule in rules:
+            if rule["kind"] not in ("tool_call", "state"):
+                raise ValueError(f"scenario assertion {rule['id']!r}: use tool_call or state; "
+                                 "use --matrix --conversation-test for other kinds")
     _validate_variables(doc.get("variables"))
     _validate_branches(doc.get("branches"))
 

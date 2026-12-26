@@ -39,7 +39,9 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from . import _markdown as _md
 from . import attribution as _attribution
+from . import evidence_mode as _evidence_mode
 from .errors import open_regular
 
 __all__ = [
@@ -81,11 +83,7 @@ _AMBER = frozenset({INCONCLUSIVE, REFUSED, NOT_SCORABLE})
 _STATUS_ORDER = (FAIL, TAMPERED, ERROR, REFUSED, NOT_SCORABLE, INCONCLUSIVE,
                  PASS)
 
-# GitHub rejects an issue comment above 65,536 characters. The row cap keeps a
-# large run readable; the byte budget is the hard backstop under the limit.
 DEFAULT_MAX_ROWS = 25
-_MAX_BODY_CHARS = 60000
-_CELL_CAP = 160
 
 
 def _class(status: str) -> str:
@@ -100,30 +98,8 @@ def _class(status: str) -> str:
 # Markdown safety
 # ---------------------------------------------------------------------------
 
-# Markdown punctuation a result-file value could use to open a link, an
-# image, emphasis, or strikethrough. Each is backslash-escaped, which
-# CommonMark and GitHub honour for any ASCII punctuation.
-_MD_PUNCT = frozenset("\\[]()!*_~")
-
-
-def _cell(value: Any, cap: int = _CELL_CAP) -> str:
-    """One table cell or inline phrase read off a result file, rendered as
-    inert text: whitespace collapsed, backticks dropped, ``&`` ``<`` ``>``
-    entity-escaped, Markdown link, image and emphasis punctuation
-    backslash-escaped, pipes escaped, and ``@``, ``://`` and ``www.``
-    neutralised so a value can never break the table, inject markup, render a
-    link or an image, autolink a URL, or mention a user from the comment."""
-    text = " ".join(str("" if value is None else value).split())
-    if len(text) > cap:
-        text = text[: cap - 3].rstrip() + "..."
-    text = (text.replace("&", "&amp;").replace("<", "&lt;")
-            .replace(">", "&gt;").replace("`", "'"))
-    text = "".join("\\" + ch if ch in _MD_PUNCT else ch for ch in text)
-    # ``|`` breaks a table row; ``@`` mentions a user or autolinks an email;
-    # ``://`` and ``www.`` are where GitHub's bare-URL autolinks start.
-    text = re.sub(r"(?i)\bwww\.", lambda m: m.group(0)[:3] + "&#46;", text)
-    return (text.replace("|", "\\|").replace("@", "&#64;")
-            .replace("://", "&#58;//"))
+def _cell(value: Any, cap: int = 160) -> str:
+    return _md.text(value, cap=cap, strict=True)
 
 
 _SAFE_URL_RE = re.compile(
@@ -137,17 +113,11 @@ def safe_url(value: Any) -> Optional[str]:
     backslashes), else ``None``."""
     if not isinstance(value, str) or len(value) > 2000:
         return None
-    return value if _SAFE_URL_RE.match(value) else None
+    return value if _SAFE_URL_RE.fullmatch(value) else None
 
 
 def _code(value: Any, cap: int = 120) -> str:
-    """An identifier as inline code. Inside a code span GitHub renders no
-    mention and no markup, so only the backtick and the pipe need care."""
-    text = " ".join(str("" if value is None else value).split())
-    if len(text) > cap:
-        text = text[: cap - 3] + "..."
-    text = text.replace("`", "'").replace("|", "\\|")
-    return f"`{text}`" if text else "`?`"
+    return _md.code(value, cap)
 
 
 def _sec(value: Any) -> Optional[str]:
@@ -218,12 +188,16 @@ def _suite_units(doc: Dict[str, Any]) -> List[Dict[str, Any]]:
             status = PASS
         elif raw == "refuse":
             status = REFUSED
+        elif raw == "not_scored":
+            status = INCONCLUSIVE
         elif raw == "fail":
             status = FAIL if failing or not inconclusive else INCONCLUSIVE
         else:
             status = ERROR
         if status == PASS:
             what = "all checks pass"
+        elif raw == "not_scored" or (t.get("reason") and not failing):
+            what = f"nothing was scored: {t.get('reason')}"
         elif failing:
             what = ", ".join(failing) + (" check failed" if len(failing) == 1
                                          else " checks failed")
@@ -382,7 +356,7 @@ def verdict_of(doc: Dict[str, Any], units: Sequence[Dict[str, Any]]) -> str:
     red = bool(statuses & _RED)
     amber = bool(statuses & _AMBER)
     if code == 0:
-        return "inconclusive" if amber else "pass"
+        return "inconclusive" if amber or _evidence_mode.of(doc) == _evidence_mode.NONE else "pass"
     if code == 1:
         return "fail" if red or not amber else "inconclusive"
     if code == 2 and amber:
@@ -534,13 +508,14 @@ def render_cards(doc: Dict[str, Any], cards_dir: str, *,
 # rendering
 # ---------------------------------------------------------------------------
 
-def _count_line(kind: str, units: Sequence[Dict[str, Any]]) -> str:
+def _count_line(kind: str, units: Sequence[Dict[str, Any]], mode: Optional[str]) -> str:
     one, many = _KIND_NOUN[kind]
     n = len(units)
     counts = {s: 0 for s in _STATUS_ORDER}
     for u in units:
         counts[u["status"]] = counts.get(u["status"], 0) + 1
-    parts = [f"{counts[PASS]} pass"]
+    label = "within limits" if mode in (_evidence_mode.FROZEN, _evidence_mode.NONE) else "pass"
+    parts = [f"{counts[PASS]} {label}"]
     for s in _STATUS_ORDER:
         if s != PASS and counts.get(s):
             parts.append(f"{counts[s]} {s.lower().replace('_', ' ')}")
@@ -553,6 +528,8 @@ def _subject(doc: Dict[str, Any]) -> str:
         s = f"Suite {_code(doc.get('suite_id'))}"
         if doc.get("agent"):
             s += f", agent {_code(doc.get('agent'))}"
+        if doc.get("agent_tested") is False:
+            s += " (a label: the suite ran offline against mock agents and did not test it)"
         return s
     if kind == "hotato.test-run":
         s = f"Conversation test {_code(doc.get('test_id'))}"
@@ -628,13 +605,13 @@ def _status_cell(status: str) -> str:
 def _diff_section(head_units: Sequence[Dict[str, Any]],
                   base_doc: Optional[Dict[str, Any]],
                   base_note: Optional[str], base_label: Optional[str],
-                  kind: str, max_rows: int) -> List[str]:
+                  kind: str, max_rows: int, mode: Optional[str]) -> List[str]:
     title = "### Compared with the base branch"
     if base_label:
         title += f" ({_code(base_label, 80)})"
     lines = [title, ""]
     if base_doc is None:
-        lines.append(base_note or "No base result was supplied, so there is"
+        lines.append(_md.text(base_note) or "No base result was supplied, so there is"
                      " nothing to compare against.")
         lines.append("")
         return lines
@@ -659,8 +636,11 @@ def _diff_section(head_units: Sequence[Dict[str, Any]],
                          ("fixed", d["fixed"]),
                          ("now inconclusive", d["now_inconclusive"])):
         for u, bs in group:
+            if bs == PASS:
+                bs = _evidence_mode.success(_evidence_mode.of(base_doc))
+            status = _evidence_mode.success(mode) if u["status"] == PASS else _status_cell(u["status"])
             rows.append(f"| {label} | {_code(u['case'])} |"
-                        f" {bs or 'not on base'} | {_status_cell(u['status'])} |")
+                        f" {bs or 'not on base'} | {status} |")
     if rows:
         lines.append("| Change | Case | Base | This PR |")
         lines.append("|---|---|---|---|")
@@ -707,8 +687,7 @@ def _contract_moment(doc: Dict[str, Any]) -> List[str]:
              f"{_code(hero.get('id'))} (expect"
              f" {_cell(hero.get('expect', 'yield'))}): **{_cell(said)}**", ""]
     lines += _contract._ascii_barge_timeline(hero)
-    caveat = (_contract._REPLAY_CAVEAT if hero.get("replay")
-              else _contract._STORED_EVIDENCE_CAVEAT)
+    caveat = _contract.lane_caveat(doc)
     lines += ["", caveat, ""]
     return lines
 
@@ -751,11 +730,17 @@ def render_pr_report(
     failing.sort(key=lambda u: _STATUS_ORDER.index(u["status"])
                  if u["status"] in _STATUS_ORDER else 0)
 
+    mode = _evidence_mode.of(doc)
+    if verdict == "pass":
+        verdict = _evidence_mode.success(mode)
     md: List[str] = [MARKER, f"## hotato: {verdict.upper()}", ""]
     code = doc.get("exit_code")
-    md.append(f"{_subject(doc)}. {_count_line(kind, units)}."
+    md.append(f"{_subject(doc)}. {_count_line(kind, units, mode)}."
               f" Exit code {code if isinstance(code, int) else '?'}.")
     md.append("")
+    evidence = _evidence_mode.sentence(_evidence_mode.of(doc))
+    if evidence:
+        md.extend([evidence + ".", ""])
 
     if failing:
         md.append(f"### Not passing ({len(failing)})")
@@ -772,7 +757,7 @@ def render_pr_report(
             md.append(f"+{len(failing) - max_rows} more not shown (the"
                       " machine result JSON lists every case).")
         md.append("")
-    else:
+    elif mode not in (_evidence_mode.FROZEN, _evidence_mode.NONE):
         md.append("Every case passed.")
         md.append("")
 
@@ -780,7 +765,7 @@ def render_pr_report(
         md.extend(_contract_moment(doc))
 
     md.extend(_diff_section(units, base_doc, base_note, base_label, kind,
-                            max_rows))
+                            max_rows, mode))
 
     files = _file_list(failing[:max_rows], records, cards, artifact_root)
     if files:
@@ -809,7 +794,7 @@ def render_pr_report(
         md.append("Reproduce locally:")
         md.append("")
         md.append("```bash")
-        md.append(" ".join(str(reproduce).split()).replace("`", "'"))
+        md.append(_md.line(reproduce).replace("`", "'"))
         md.append("```")
         md.append("")
     md.append("<sub>Deterministic checks decide this verdict; it re-renders"
@@ -817,10 +802,4 @@ def render_pr_report(
               " updated in place on every run.</sub>")
     if _attribution.footer_markdown():
         md += ["", _attribution.footer_markdown()]
-    body = "\n".join(md) + "\n"
-    if len(body) > _MAX_BODY_CHARS:
-        cut = body[:_MAX_BODY_CHARS]
-        cut = cut[: cut.rfind("\n") + 1]
-        body = (cut + "\n_Truncated to stay under the pull-request comment"
-                " size limit; the machine result JSON is complete._\n")
-    return body
+    return _md.comment(md)

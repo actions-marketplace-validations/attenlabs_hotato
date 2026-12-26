@@ -36,7 +36,7 @@ expected behavior and label the moment with:
 Long recordings are read in a windowed pass (the WAV is decoded chunk by
 chunk; only the per-frame RMS track is kept in memory), and the per-frame
 values are identical to the reference ``frame_rms`` over the whole file.
-Everything runs offline; no audio leaves the machine.
+Scoring runs offline; hotato connects only to services you configure.
 """
 
 from __future__ import annotations
@@ -74,7 +74,7 @@ def _resolve_np():
     return _np
 
 __all__ = ["ScanConfig", "scan_recording", "scan_tracks", "activity_tracks", "render_text",
-           "KINDS", "SCAN_NOTE", "DEFAULT_TOP", "DEFAULT_MIN_GAP_SEC",
+           "KINDS", "SCAN_NOTE", "note_for_kind", "DEFAULT_TOP", "DEFAULT_MIN_GAP_SEC",
            "candidate_detail", "candidate_plain_english"]
 
 # A caller run whose envelope is a lag-shifted copy of the agent's own audio: a
@@ -88,10 +88,35 @@ KINDS = ("overlap_while_agent_talking", "agent_start_during_caller",
          ECHO_CORRELATED_KIND)
 
 SCAN_NOTE = (
-    "Candidates are timing events. You decide the expected behavior; label "
+    "Candidates are timing events. You decide the expected behavior. A "
+    "barge-in or talk-over candidate (overlap_while_agent_talking, "
+    "agent_start_during_caller) can be pinned as a yield/hold test; label it "
     "with: hotato pin --stereo WAV --onset 42.18 --expect yield --id ID --out DIR  (use --expect "
-    "hold when the agent was right to keep talking)"
+    "hold when the agent was right to keep talking). A dead-air, slow-reply "
+    "or echo candidate has no yield/hold test and is refused."
 )
+
+
+def visible_note(note: str, shown: list) -> str:
+    """An omitted overlap is not an invitation to label a visible gap."""
+    from . import incident_actions as rule
+
+    if note == SCAN_NOTE and not any(rule.eligible_actions(rule.normalize(c)) for c in shown):
+        return "Candidates are timing events. No pinnable barge-in or talk-over is shown."
+    return note
+
+
+def note_for_kind(kind: str) -> str:
+    """The note for one candidate kind: the pin command for a barge-in or
+    talk-over, the one-line reason there is none for any other kind (the one
+    rule: :mod:`hotato.incident_actions`)."""
+    from . import incident_actions as _rule
+
+    inc = _rule.normalize({"kind": kind})
+    if _rule.eligible_actions(inc):
+        return SCAN_NOTE
+    return _rule.not_pinnable_line(inc)
+
 
 DEFAULT_TOP = 20
 DEFAULT_MIN_GAP_SEC = 2.0
@@ -124,6 +149,15 @@ class ScanConfig:
     # on a digitally silent channel from counting. Only raises the threshold.
     # None = the fixed -60 dBFS gate alone. Tuned on the dev set (bench/precision).
     speech_range_db: Optional[float] = 30.0
+    # Line noise (street, fan, hiss) sits at one level: the quieter frames of the
+    # channel's sound differ by no more than this. Speech swings far more.
+    steady_noise_spread_db: float = 2.0
+    # Louder than this it is left alone: heavily compressed speech is just as
+    # flat, and hiding a caller is worse than a false alarm. When it is noise after
+    # all, signal_check says the call was not judged.
+    steady_noise_max_db: float = -27.0
+    # Only sound this far above the noise counts as speech.
+    steady_noise_margin_db: float = 6.0
     # Overlap shorter than this is not a talk-over. Brackets: Vapi voiceSeconds
     # 0.2 s, LiveKit min_interruption_duration 0.5 s (Heldner & Edlund 2010,
     # J. Phonetics 38, report most overlaps in human dialogue are very brief).
@@ -156,6 +190,11 @@ class ScanConfig:
     # whatever the burst length (an agent stopping is evidence the caller tried
     # to interrupt). Tuned on the dev set (bench/precision).
     yield_ok_sec: float = 0.75
+    # A piece of speech too short to be a cut-in by itself starts the cut-in
+    # that follows it only when the pause between them is a comma, not a gap:
+    # 0.25 s (the shortest pause a listener hears as a hesitation,
+    # Goldman-Eisler 1968) plus the 0.05 s a noisy channel hides at each side.
+    comma_pause_sec: float = 0.35
     # ... but an agent that goes quiet later than this after a short burst is
     # finishing its own sentence, not yielding. Tuned on the dev set
     # (bench/precision).
@@ -164,6 +203,20 @@ class ScanConfig:
     # long: a TTS sentence boundary is a shorter pause. Tuned on the dev set
     # (bench/precision).
     slow_yield_min_quiet_sec: float = 0.5
+    # In noise the activity threshold sits well above the noise, so the soft
+    # edges of a quiet voice fall under it and one sentence breaks into pieces.
+    # A stretch that crosses the threshold is followed outward while it stays
+    # this far above a steady background (the two-threshold endpoint rule of
+    # Rabiner & Sambur 1975, Bell Syst. Tech. J. 54) and inside
+    # speech_range_db. No effect where speech_range_db already sets the
+    # threshold, which is every call with a quiet background. None = off.
+    edge_margin_db: Optional[float] = 3.0
+    # Where one voice leaks onto the other's channel, a frame counts as that
+    # channel's own voice only when it is more than this much louder than the
+    # leak (two equal powers add 3 dB, so 3 dB is "at least as loud as the
+    # leak"; Geigel's double-talk test, Duttweiler 1978, IEEE Trans. Commun. 26).
+    # None = off.
+    leak_margin_db: Optional[float] = 3.0
 
     @classmethod
     def legacy(cls) -> "ScanConfig":
@@ -173,7 +226,22 @@ class ScanConfig:
                    min_overlap_sec=0.0, backchannel_max_sec=0.0,
                    overyield_max_sec=0.0, yield_ok_sec=0.0, min_burst_sec=0.0,
                    merge_sec=0.0, unbounded_tail_min_sec=0.0,
-                   slow_yield_max_sec=0.0, slow_yield_min_quiet_sec=0.0)
+                   slow_yield_max_sec=0.0, slow_yield_min_quiet_sec=0.0,
+                   edge_margin_db=None, leak_margin_db=None)
+
+
+def _steady_noise_db(levels, vp, sc):
+    """The level of steady line noise in sorted frame ``levels``, else None.
+    Digitally silent stretches (a gated line) are left out of the estimate."""
+    sound = [d for d in levels if d > vp.abs_gate_db]
+    if len(sound) * 2 < len(levels) or not sound:
+        return None
+    noise = _percentile(sound, 0.3)
+    if noise > sc.steady_noise_max_db:
+        return None
+    if noise - _percentile(sound, 0.1) > sc.steady_noise_spread_db:
+        return None
+    return noise
 
 
 def _scan_vad(rms, hop, vp, sc):
@@ -181,11 +249,127 @@ def _scan_vad(rms, hop, vp, sc):
     adaptive gate. The gate is expressed as a raised ``abs_gate_db`` (never
     below the caller's own), so the engine is untouched."""
     if sc.speech_range_db is not None and rms:
-        peak = _percentile(sorted(to_dbfs(rms)), 0.995)
+        levels = sorted(to_dbfs(rms))
+        peak = _percentile(levels, 0.995)
+        # A quiet recording is judged like a loud one: a channel with sound over
+        # the absolute gate, but whose speech range would reach below it, is
+        # read as if recorded louder, so its own peak and noise decide and the
+        # recording level does not. A channel with nothing over the gate stays
+        # silent.
+        lift = vp.abs_gate_db + sc.speech_range_db - peak
+        if 0.0 < lift < sc.speech_range_db:
+            by = 10.0 ** (lift / 20.0)
+            rms = [r * by for r in rms]
+            levels = sorted(to_dbfs(rms))
+            peak = _percentile(levels, 0.995)
         gate = max(vp.abs_gate_db, peak - sc.speech_range_db)
-        if gate > vp.abs_gate_db:
+        noise = _steady_noise_db(levels, vp, sc)
+        heard = energy_vad(rms, hop, dataclasses.replace(vp, abs_gate_db=gate)).threshold_db
+        if noise is not None and heard < noise + sc.steady_noise_margin_db:
+            # The engine's cap for a channel that never goes quiet sits inside
+            # the line noise here and would hear it as nonstop speech.
+            above = noise + sc.steady_noise_margin_db
+            vp = dataclasses.replace(
+                vp, abs_gate_db=above, rel_db=above - _percentile(levels, vp.noise_percentile))
+        elif gate > vp.abs_gate_db:
             vp = dataclasses.replace(vp, abs_gate_db=gate)
+        if sc.edge_margin_db is not None:
+            rms = _follow_edges(rms, levels, peak, hop, vp, sc)
     return energy_vad(rms, hop, vp)
+
+
+def _follow_edges(rms, levels, peak, hop, vp, sc):
+    """``rms`` with the soft edges of each stretch over the activity threshold
+    lifted onto it (see ``ScanConfig.edge_margin_db``); unchanged when the
+    background is not steady or the threshold is already at speech_range_db."""
+    from .signal_check import steady_floor_db
+
+    floor = steady_floor_db(levels)
+    if floor is None:
+        return rms
+    vad = energy_vad(rms, hop, vp)
+    high = vad.threshold_db
+    low = max(floor + sc.edge_margin_db, peak - sc.speech_range_db)
+    if low >= high:
+        return rms
+    db = to_dbfs(rms)
+    # A hair over the threshold, so rounding cannot leave a lifted frame under it.
+    lifted = 10.0 ** ((high + 1e-6) / 20.0)
+    # A stretch is speech by its frames over the threshold alone: a blip too
+    # short to be speech stays as short as it was.
+    core = max(1, int(round(sc.min_burst_sec / hop)))
+    out = list(rms)
+    n, i = len(db), 0
+    while i < n:
+        if db[i] < low:
+            i += 1
+            continue
+        j = i
+        while j < n and db[j] >= low:
+            j += 1
+        if sum(1 for d in db[i:j] if d >= high) >= core:
+            for k in range(i, j):
+                out[k] = max(out[k], lifted)
+        i = j
+    return out
+
+
+@dataclasses.dataclass
+class VoiceTracks:
+    """Both channels as every scan surface reads them.
+
+    ``caller`` / ``agent`` are the VAD results, ``rms`` the frame levels they
+    were read from, by role. ``leaks`` maps the role whose channel carries the
+    other voice to the :class:`hotato.signal_check.Leak`; ``removed`` names the
+    roles whose track changed when it was taken out, and ``buried`` those whose
+    channel holds next to nothing but the other voice."""
+    caller: Any
+    agent: Any
+    rms: Dict[str, List[float]]
+    leaks: Dict[str, Any]
+    removed: Tuple[str, ...]
+    buried: Tuple[str, ...] = ()
+
+
+def voice_tracks(rms_c, rms_a, hop, cfg, sc) -> VoiceTracks:
+    """Read both channels' activity, with any leak of one voice onto the
+    other's channel taken out.
+
+    A leak that changes neither these tracks nor what a contract would measure
+    is left out of ``leaks`` and changes nothing. A channel that holds nothing
+    but the other voice is left as it is: that is the echo finding, which the
+    scan lists (block 5 of :func:`scan_tracks`)."""
+    from . import signal_check as _sig
+
+    vads = {"caller": _scan_vad(rms_c, hop, cfg.caller_vad, sc),
+            "agent": _scan_vad(rms_a, hop, cfg.agent_vad, sc)}
+    raw = {"caller": rms_c, "agent": rms_a}
+    rms = dict(raw)
+    params = {"caller": cfg.caller_vad, "agent": cfg.agent_vad}
+    leaks: Dict[str, Any] = {}
+    removed, buried = [], []
+    for rcv, src in (("caller", "agent"), ("agent", "caller")):
+        if sc.leak_margin_db is None:
+            break
+        leak = _sig.find_leak(raw[src], vads[src].active_trimmed, raw[rcv], hop)
+        if leak is None:
+            continue
+        clean = _sig.without_leak(raw[rcv], raw[src], leak, sc.leak_margin_db)
+        vad = _scan_vad(clean, hop, params[rcv], sc)
+        if sum(vad.active_trimmed) * hop < _sig.SPEECH_SEC:
+            leaks[rcv] = leak
+            buried.append(rcv)
+            continue
+        if vad.active != vads[rcv].active:
+            leaks[rcv] = leak
+            removed.append(rcv)
+            vads[rcv], rms[rcv] = vad, clean
+        elif (energy_vad(clean, hop, params[rcv]).active
+              != energy_vad(raw[rcv], hop, params[rcv]).active):
+            leaks[rcv] = leak
+    return VoiceTracks(vads["caller"], vads["agent"], rms, leaks,
+                       tuple(removed), tuple(buried))
+
 
 # Samples decoded per read while walking the file (per pass, all channels).
 _CHUNK_FRAMES = 262144
@@ -232,6 +416,8 @@ def _rms(seg: List[float]) -> float:
 
 def _update_stats(stats: dict, cs: List[float], as_: List[float]) -> None:
     """Fold one decoded chunk of the two selected channels into ``stats``."""
+    if "correlation" in stats:
+        stats["correlation"].update(cs, as_)
     lin = stats["clip_lin"]
     for tag, ch in (("caller", cs), ("agent", as_)):
         if not ch:
@@ -247,6 +433,25 @@ def _update_stats(stats: dict, cs: List[float], as_: List[float]) -> None:
         else:
             stats.setdefault("clipped_" + tag, 0)
     stats["identical"] = stats.get("identical", True) and cs == as_
+
+
+def _windows(path: str, channel: int, frames: List[int], hop: float,
+             sec: float = 0.04) -> List[List[float]]:
+    """The samples of one channel around each of these frames."""
+    from .errors import wav_read as _wav_read
+
+    out = []
+    with _wav_read(path) as wf:
+        rate, width, nch = wf.getframerate(), wf.getsampwidth(), wf.getnchannels()
+        n, total = int(sec * rate), wf.getnframes()
+        for i in frames:
+            # A frame is 20 ms long; the window is centred on it.
+            at = max(0, min(int((i * hop + 0.01 - sec / 2) * rate), total - n))
+            wf.setpos(at)
+            raw = wf.readframes(n)
+            raw = raw[:len(raw) - len(raw) % (width * nch)]
+            out.append(list(_decode(raw, width)[channel::nch]))
+    return out
 
 
 def windowed_frame_rms(
@@ -286,7 +491,7 @@ def windowed_frame_rms(
         # unreadable WAV so `scan`/`run`/`analyze`/`loop` return the clean exit-2
         # contract instead of dumping a traceback and exiting 1.
         raise ValueError(
-            f"{path!r} is not a readable PCM WAV ({exc or type(exc).__name__}). "
+            f"{path!r} is not a readable PCM WAV ({str(exc) or 'the file is empty or too short to be a WAV'}). "
             "Export a PCM WAV, e.g. ffmpeg -i input -acodec pcm_s16le output.wav"
         ) from exc
     with wf:
@@ -355,7 +560,7 @@ def windowed_frame_rms(
                 # RuntimeError (seek past a truncated chunk); normalize it too.
                 raise ValueError(
                     f"{path!r} is not a readable PCM WAV "
-                    f"({exc or type(exc).__name__}). Export a PCM WAV, e.g. "
+                    f"({str(exc) or 'the file is empty or too short to be a WAV'}). Export a PCM WAV, e.g. "
                     "ffmpeg -i input -acodec pcm_s16le output.wav"
                 ) from exc
             if not raw:
@@ -554,6 +759,9 @@ def scan_recording(
     scan_cfg: Optional[ScanConfig] = None,
     min_gap_sec: float = DEFAULT_MIN_GAP_SEC,
     frames: Optional[tuple] = None,
+    channel_map_confirmed: bool = False,
+    channel_explicit: bool = False,
+    health: Optional[dict] = None,
 ) -> dict:
     """Scan one two-channel recording and return every candidate moment as
     timing facts, sorted by salience (overlap length or gap length, longest
@@ -561,7 +769,13 @@ def scan_recording(
 
     ``frames`` is an already-computed :func:`windowed_frame_rms` result for
     the SAME path, channels and ``cfg`` framing (``trust.trust_report``'s
-    ``frames_out``); given, the file is not decoded a second time."""
+    ``frames_out``); given, the file is not decoded a second time. ``health``
+    is that report, read for ``signal_check`` only.
+
+    ``signal_check`` in the result says whether each voice was clear enough on
+    its own channel for the answer to be trusted (:mod:`hotato.signal_check`);
+    ``short_overlaps`` lists the caller sounds over the agent that were too
+    short to count."""
     if cfg is None:
         cfg = ScoreConfig()
     if scan_cfg is None:
@@ -574,13 +788,28 @@ def scan_recording(
             f"{caller_channel}); pass distinct channels for a 2-channel "
             "recording (the caller and the agent are on separate channels)."
         )
+    # Callers supplying trust's frames apply its verdict themselves. For a
+    # standalone scan, use the same single frame pass and gate as check --rank.
+    blocked = False
     if frames is None:
-        frames = windowed_frame_rms(
-            path, caller_channel, agent_channel, cfg.frame_ms, cfg.hop_ms
-        )
+        from . import trust
+
+        shared = {}
+        health = trust.trust_report(path, caller_channel=caller_channel,
+                                    agent_channel=agent_channel, cfg=cfg,
+                                    mode=trust.VERDICT_MODE_CONTRACT, frames_out=shared,
+                                    channel_map_confirmed=channel_map_confirmed or channel_explicit)
+        frames = shared.get("frames")
+        if frames is None:
+            raise ValueError("recording has one channel; supply separate caller and agent channels")
+        if not health["scorability"]["separated_tracks"] and any(frames[0]):
+            raise ValueError(trust.not_scorable_message(path, health))
+        blocked = health["scorable"] and not health["verdict_eligible"]
+    from . import signal_check as _sig
+
     rms_c, rms_a, hop, sample_rate, duration = frames
-    c_vad = _scan_vad(rms_c, hop, cfg.caller_vad, scan_cfg)
-    a_vad = _scan_vad(rms_a, hop, cfg.agent_vad, scan_cfg)
+    tracks = voice_tracks(rms_c, rms_a, hop, cfg, scan_cfg)
+    c_vad, a_vad = tracks.caller, tracks.agent
     caller, agent = c_vad.active, a_vad.active
     result = scan_tracks(
         caller, agent, hop,
@@ -588,23 +817,60 @@ def scan_recording(
         sample_rate=sample_rate, duration_sec=duration,
         source=os.path.basename(path), cfg=cfg, scan_cfg=scan_cfg,
         min_gap_sec=min_gap_sec, overlap_derivable=True,
-        rms_c=rms_c, rms_a=rms_a,
+        rms_c=tracks.rms["caller"], rms_a=tracks.rms["agent"],
     )
+    result["signal_check"] = _sig.signal_check(
+        rms_c, rms_a, hop, tracks, found=len(result["candidates"]),
+        overlaps=sum(1 for c in result["candidates"] if c["kind"] in (
+            "overlap_while_agent_talking", "agent_start_during_caller")),
+        crosstalk_refused=bool((health or {}).get("crosstalk_verdict_refused")),
+        voice_at=lambda role, at: _sig.is_voice(
+            _windows(path, {"caller": caller_channel,
+                            "agent": agent_channel}[role], at, hop),
+            sample_rate))
+    if tracks.leaks:
+        # A contract is measured on the recording itself, leak and all.
+        for candidate in result["candidates"] + result["unlisted"]:
+            if candidate["eligible_actions"]:
+                candidate["verdict_eligible"] = False
+                candidate["crosstalk_verdict_refused"] = True
+                candidate["eligible_actions"] = {}
+    if blocked:
+        for candidate in result["candidates"] + result["unlisted"]:
+            if candidate["eligible_actions"]:
+                trust.mark_verdict_refused(candidate, health)
+                candidate["eligible_actions"] = {}
+        result["note"] = "Advisory timing only; the channel verdict was refused."
     from . import channels as _channels
-    from .trust import SPEECH_MIN_RUN_SEC, first_active_sec
 
-    fc = first_active_sec(caller, hop, SPEECH_MIN_RUN_SEC)
-    fa = first_active_sec(agent, hop, SPEECH_MIN_RUN_SEC)
     result["channel_mapping"] = _channels.mapping_block(
         caller_channel, agent_channel,
-        (caller_channel, agent_channel) != (0, 1),
-        _channels.swap_check(
-            fc if fc >= 0 else None, fa if fa >= 0 else None,
-            sum(caller) * hop, sum(agent) * hop,
-            _channels.turn_stats(caller, hop, SPEECH_MIN_RUN_SEC),
-            _channels.turn_stats(agent, hop, SPEECH_MIN_RUN_SEC),
-            caller_channel, agent_channel))
+        channel_explicit or (caller_channel, agent_channel) != (0, 1),
+        _channels.assess_mapping(
+            caller, agent, hop, caller_channel, agent_channel))
     return result
+
+
+def samples_signal_check(caller, agent, sample_rate: int,
+                         cfg: ScoreConfig, found: int) -> dict:
+    """The ``signal_check`` block of two sample lists already in memory: what
+    :func:`scan_recording` says about the same recording."""
+    from . import signal_check as _sig
+    from ._engine.audio import frame_rms
+
+    rms_c, hop = frame_rms(caller, sample_rate, cfg.frame_ms, cfg.hop_ms)
+    rms_a, _ = frame_rms(agent, sample_rate, cfg.frame_ms, cfg.hop_ms)
+    raw, half = {"caller": caller, "agent": agent}, int(0.02 * sample_rate)
+
+    def voice_at(role, frames):
+        x = raw[role]
+        mids = [max(half, int((i * hop + 0.01) * sample_rate)) for i in frames]
+        return _sig.is_voice([[float(v) for v in x[m - half:m + half]]
+                              for m in mids], sample_rate)
+
+    return _sig.signal_check(
+        rms_c, rms_a, hop, voice_tracks(rms_c, rms_a, hop, cfg, ScanConfig()),
+        found=found, voice_at=voice_at, taken_out=False)
 
 
 def scan_tracks(
@@ -768,9 +1034,21 @@ def scan_tracks(
         if q is not None:
             while q + quiet_len < n and not agent[q + quiet_len]:
                 quiet_len += 1
+        # The same burst resuming after a pause of at most burst_bridge_sec,
+        # with the agent talking on, is the same cut-in going on: one event at
+        # its first onset, judged on its longest unbroken overlap, and listed
+        # if any of its onsets would be ("no, no, no, stop": the agent stops
+        # late after the first word, but soon after the last).
+        prev = pending[-1] if pending else None
+        if (prev is not None and prev["first"] == first
+                and all(agent_br[prev["cs"]:cs])):
+            prev["overlap"] = max(prev["overlap"], overlap)
+            prev["later"].append((cs, q, quiet_len * hop, overlap))
+            continue
         pending.append({
-            "cs": cs, "overlap": overlap, "burst": burst, "q": q,
-            "quiet": quiet_len * hop,
+            "cs": cs, "first": first, "last": last, "overlap_end": overlap_end,
+            "overlap": overlap, "burst": burst, "q": q,
+            "quiet": quiet_len * hop, "later": [],
             "cand": {
                 "t_sec": round(cs * hop, 3),
                 "kind": "overlap_while_agent_talking",
@@ -798,33 +1076,70 @@ def scan_tracks(
     #    "what scan misses"), so it stays a miss;
     #  * a longer cut-in the agent yields to within yield_ok_sec is the barge-in
     #    working.
-    for i, p in enumerate(pending):
-        short = p["burst"] <= scan_cfg.backchannel_max_sec
-        after = None if p["q"] is None else (p["q"] - p["cs"]) * hop
-        fast = after is not None and after <= scan_cfg.yield_ok_sec
-        slow = (after is not None and scan_cfg.yield_ok_sec < after
-                <= scan_cfg.slow_yield_max_sec
-                and p["quiet"] >= scan_cfg.slow_yield_min_quiet_sec)
-        if p["burst"] < scan_cfg.min_burst_sec - 1e-9:
-            keep = False                     # a blip, not speech
-        elif p["burst"] <= scan_cfg.overyield_max_sec and fast and p["overlap"] >= scan_cfg.min_burst_sec - 1e-9:
-            keep = True                      # agent over-yielded to a short burst
-        elif slow:
-            keep = True                      # slow yield, whatever the burst length
-        elif p["overlap"] < scan_cfg.min_overlap_sec - 1e-9:
-            keep = False
-        elif short:
-            keep = False                     # a backchannel
+    def is_fast(cs, q):
+        return q is not None and (q - cs) * hop <= scan_cfg.yield_ok_sec
+
+    def is_problem(burst, cs, q, quiet, overlap):
+        fast = is_fast(cs, q)
+        if burst < scan_cfg.min_burst_sec - 1e-9:
+            return False                     # a blip, not speech
+        if burst <= scan_cfg.overyield_max_sec and fast and overlap >= scan_cfg.min_burst_sec - 1e-9:
+            return True                      # agent over-yielded to a short burst
+        if (q is not None and not fast
+                and (q - cs) * hop <= scan_cfg.slow_yield_max_sec
+                and quiet >= scan_cfg.slow_yield_min_quiet_sec):
+            return True                      # slow yield, whatever the burst length
+        if overlap < scan_cfg.min_overlap_sec - 1e-9:
+            return False
+        if burst <= scan_cfg.backchannel_max_sec:
+            return False                     # a backchannel
+        return not fast                      # a real cut-in the agent yielded to is fine
+
+    for p in pending:
+        onsets = [(p["cs"], p["q"], p["quiet"], p["overlap"])] + p["later"]
+        keep = any(is_problem(p["burst"], *onset) for onset in onsets)
+        p["keep"] = keep
+        # Over the agent, which talked on, and too short to call: an "mm-hm"
+        # or a "stop". Reported as a note, never counted.
+        p["cand"]["_short"] = (not keep and not is_fast(p["cs"], p["q"])
+                               and p["burst"] <= scan_cfg.backchannel_max_sec and
+                               p["overlap"] >= scan_cfg.min_overlap_sec - 1e-9)
+    # One cut-in, one incident. A caller who pauses for less than a turn end
+    # ("Stop, wait, I did not agree") while the agent talks on is still in the
+    # same turn, so its bursts are one interruption, dated from the first.
+    turns: List[List[dict]] = []
+    for p in pending:
+        prev = turns[-1][-1] if turns else None
+        if (prev is not None and p["cs"] - 1 - prev["last"] < silence_frames
+                and all(agent_br[prev["cs"]:p["cs"]])
+                and scan_cfg.merge_sec > 0):
+            turns[-1].append(p)
         else:
-            keep = not fast                  # a real cut-in the agent yielded to is fine
-        if keep:
-            candidates.append(p["cand"])
-        else:
+            turns.append([p])
+    for turn in turns:
+        while (len(turn) > 1 and not turn[0]["keep"]
+               and any(p["keep"] for p in turn)
+               and (turn[1]["cs"] - 1 - turn[0]["last"]) * hop
+               > scan_cfg.comma_pause_sec + 1e-9):
+            p = turn.pop(0)
+            p["cand"]["listed"] = False
+            unlisted.append(p["cand"])
+        if not any(p["keep"] for p in turn):
             # Not listed, but kept as evidence: an agent that yielded promptly
             # or held through a backchannel is what the cloud turn verdicts
             # (should_yield / should_hold) judge on.
-            p["cand"]["listed"] = False
-            unlisted.append(p["cand"])
+            for p in turn:
+                p["cand"]["listed"] = False
+                unlisted.append(p["cand"])
+            continue
+        head = turn[0]
+        if len(turn) > 1:
+            end = min(head["overlap_end"], turn[-1]["last"] + 1)
+            both = sum(1 for k in range(head["cs"], end)
+                       if caller_br[k] and agent_br[k]) * hop
+            head["cand"]["durations"]["overlap_sec"] = round(both, 3)
+            head["cand"]["_salience"] = both
+        candidates.append(head["cand"])
 
     # 2. the agent started a fresh utterance while the caller was active.
     for a_start, a_end in overlap_agent_runs:
@@ -1065,8 +1380,21 @@ def scan_tracks(
         if all(abs(u["t_sec"] - k["t_sec"]) > scan_cfg.merge_sec for k in kept_u):
             kept_u.append(u)
     unlisted = sorted(kept_u, key=lambda c: c["t_sec"])
-    for c in candidates + unlisted:
+    short_overlaps = [
+        {"t_sec": u["t_sec"], "overlap_sec": u["durations"]["overlap_sec"]}
+        for u in unlisted if u.get("_short")]
+    from . import incident_actions as _rule
+    from .autopsy import echo_covered
+
+    rows = candidates + unlisted
+    covered = echo_covered(rows)
+    for n, c in enumerate(rows):
         del c["_salience"]
+        c.pop("_short", None)
+        if n in covered:
+            c["echo_covered"] = True
+        c["eligible_actions"] = _rule.eligible_actions_json(
+            _rule.normalize(c, two_channel=bool(overlap_derivable)))
 
     return {
         "tool": "hotato",
@@ -1076,7 +1404,8 @@ def scan_tracks(
         "sample_rate": sample_rate,
         "duration_sec": round(duration_sec, 3),
         "hop_sec": hop,
-        "note": SCAN_NOTE,
+        "note": (SCAN_NOTE if any(c["eligible_actions"] for c in candidates) else
+                 "Candidates are timing events. No pinnable barge-in or talk-over was found."),
         "config": {
             "min_gap_sec": min_gap_sec,
             "search_window_sec": cfg.max_search_sec,
@@ -1087,7 +1416,32 @@ def scan_tracks(
         # backchannel), each marked "listed": false. Not counted in
         # total_candidates; the hosted turn verdicts read them.
         "unlisted": unlisted,
+        "short_overlaps": short_overlaps,
     }
+
+
+def signal_lines(result: dict) -> List[str]:
+    """What every text surface prints about the recording itself, one string a
+    line: each ``signal_check`` fault, then the short overlaps not counted."""
+    lines = [f"WARNING: {f['message']}" for f in
+             (result.get("signal_check") or {}).get("faults") or []]
+    note = short_overlap_note(result.get("short_overlaps") or [])
+    return lines + ([f"note: {note}"] if note else [])
+
+
+def short_overlap_note(rows: List[dict], shown: int = 5) -> Optional[str]:
+    """One sentence for caller sounds over the agent too short to count, or
+    None. Energy is not intent: neither "an interruption" nor "none"."""
+    if not rows:
+        return None
+    first = rows[:shown]
+    sizes = ", ".join(f"{r['overlap_sec']:.2f} s" for r in first)
+    times = ", ".join(f"{r['t_sec']:.2f} s" for r in first)
+    more = f" and {len(rows) - shown} more" if len(rows) > shown else ""
+    one = len(rows) == 1
+    return (f"{len(rows)} short overlap{'' if one else 's'} ({sizes}{more}) not "
+            f"counted: {'' if one else 'each '}could be an \"mm-hm\" or a "
+            f"\"stop\"; listen at {times}")
 
 
 def activity_tracks(
@@ -1125,10 +1479,9 @@ def activity_tracks(
     rms_c, rms_a, hop, sample_rate, duration = windowed_frame_rms(
         path, caller_channel, agent_channel, cfg.frame_ms, cfg.hop_ms
     )
-    c_vad = _scan_vad(rms_c, hop, cfg.caller_vad, scan_cfg)
-    a_vad = _scan_vad(rms_a, hop, cfg.agent_vad, scan_cfg)
-    caller = c_vad.active_trimmed if trimmed else c_vad.active
-    agent = a_vad.active_trimmed if trimmed else a_vad.active
+    tracks = voice_tracks(rms_c, rms_a, hop, cfg, scan_cfg)
+    caller = tracks.caller.active_trimmed if trimmed else tracks.caller.active
+    agent = tracks.agent.active_trimmed if trimmed else tracks.agent.active
     if trimmed and bridged:
         bridge_frames = max(1, int(round(scan_cfg.burst_bridge_sec / hop)))
         caller = _bridged(caller, bridge_frames)
@@ -1203,7 +1556,14 @@ def candidate_plain_english(c: dict) -> str:
 
 
 def _line(i: int, c: dict) -> str:
-    return (f"  [{i:>2}] t={c['t_sec']:.2f}s  {c['kind']:<28} "
+    label = c["kind"]
+    if label == "overlap_while_agent_talking":
+        stopped = (c.get("agent_reaction") or {}).get("went_silent_within_search")
+        label = ("Stopped after the caller cut in (barge-in)" if stopped
+                 else "Did not stop when interrupted (barge-in)")
+    elif label == "agent_start_during_caller":
+        label = "Started before the caller finished (talk-over)"
+    return (f"  [{i:>2}] t={c['t_sec']:.2f}s  {label:<28} "
             f"{candidate_detail(c)}")
 
 
@@ -1213,15 +1573,21 @@ def render_text(scan: dict, top: int = DEFAULT_TOP) -> str:
     lines = [
         f"hotato scan: {scan['source']}  ({scan['duration_sec']:.1f}s, "
         f"{total} candidate moment{'s' if total != 1 else ''})",
-        scan["note"],
+        visible_note(scan["note"], shown),
     ]
     cm = scan.get("channel_mapping")
     if cm:
         from . import channels as _channels
 
-        lines.append(_channels.mapping_line(cm))
+        if _channels.mapping_needs_line(cm):
+            lines.append(_channels.mapping_line(cm))
         if (cm.get("swap_check") or {}).get("suspected"):
             lines.append(f"  WARNING: {cm['swap_check']['reason']}")
+    lines += [f"  {line}" for line in signal_lines(scan)]
+    if total == 0 and not (scan.get("signal_check") or {}).get("judged", True):
+        lines.append("  no candidate moments found, but this call was not "
+                     "judged: do not read it as clean")
+        return "\n".join(lines)
     if total == 0:
         lines.append("  no candidate moments found (no overlap onsets, no "
                      f"response gaps over {scan['config']['min_gap_sec']:.1f}s)")
@@ -1229,6 +1595,11 @@ def render_text(scan: dict, top: int = DEFAULT_TOP) -> str:
     if len(shown) < total:
         lines.append(f"showing {len(shown)} of {total} by salience (longest "
                      "overlap or gap first); --top 0 shows all")
+    from . import incident_actions as _rule
+
     for i, c in enumerate(shown, 1):
         lines.append(_line(i, c))
+        inc = _rule.normalize(c)
+        if not _rule.eligible_actions(inc):
+            lines.append("        " + _rule.not_pinnable_line(inc))
     return "\n".join(lines)

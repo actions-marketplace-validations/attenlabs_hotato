@@ -16,6 +16,8 @@ from __future__ import annotations
 import datetime as dt
 import os
 import re
+import shutil
+import tempfile
 import threading
 from typing import Any, Dict, List, Optional
 
@@ -51,7 +53,7 @@ from .simcases import (  # noqa: F401 - re-exported for the routes and templates
 
 RUN_ACTIVE = ("queued", "running")
 CASE_FINISHED = ("passed", "failed", "completed", "error", "blocked")
-# Statuses a pass rate counts: a call that completed with no verdict judged
+# Statuses a pass rate counts: a call with an unresolved check proves
 # nothing, so it is neither a pass nor a failure.
 CASE_JUDGED = ("passed", "failed", "error")
 JUDGE = ("hotato-assert", "shipped assertion packs")
@@ -101,31 +103,16 @@ def artifact_root(settings) -> str:
     return os.path.realpath(settings.artifact_dir)
 
 
-def _inside(root: str, path: str) -> bool:
-    return os.path.commonpath([root, path]) == root
-
-
 def audio_file(settings, rel: Optional[str]) -> Optional[str]:
-    """The absolute path of a stored recording, only when it sits inside the
-    artifact root and exists (fetched from the artifact bucket into the local
-    root first, when one is configured: storage.py)."""
-    if not rel:
+    """A canonical recording in the store; never read through another name."""
+    if not rel or not storage.fetch(settings, rel):
         return None
-    root = artifact_root(settings)
-    path = os.path.realpath(os.path.join(root, rel))  # a symlink cannot lead out
-    if not _inside(root, path) or path == root:
-        return None
-    if not os.path.isfile(path):
-        storage.fetch(settings, os.path.relpath(path, root))
-        path = os.path.realpath(path)
-        if not _inside(root, path) or not os.path.isfile(path):
-            return None
-    return path
+    return storage.local_path(artifact_root(settings), rel)
 
 
 def _summarise(db: DbSession, tr: m.TestRun) -> None:
     """Pass rate over the calls that were judged (passed, failed, error); a
-    blocked call never ran and a completed one had no verdict, so both are left
+    blocked call never ran and a completed one lacks a full verdict, so both are left
     out."""
     statuses = db.scalars(select(m.SimCase.status).where(m.SimCase.test_run_pk == tr.id)).all()
     judged = [s for s in statuses if s in CASE_JUDGED]
@@ -172,6 +159,8 @@ def _connection_secret(db: DbSession, vault, project_id: str,
 def _finish(db: DbSession, run_pk: str, status: str, error: Optional[str] = None) -> None:
     sr, tr = db.get(m.SimRun, run_pk), db.get(m.TestRun, run_pk)
     now = m.utcnow()
+    if sr is None or tr is None:  # project deleted during execution
+        return
     sr.status, sr.finished_at, tr.finished_at = status, now, now
     if error:
         sr.error = error[:500]
@@ -197,8 +186,13 @@ def execute_run(state, run_pk: str) -> Optional[str]:
         if not claimed:
             return None
         sr = db.get(m.SimRun, run_pk)
+        if sr is None:
+            return None
         project = db.get(m.Project, sr.project_id)
-        run_id = db.get(m.TestRun, run_pk).run_id
+        tr = db.get(m.TestRun, run_pk)
+        if project is None or tr is None:
+            return None
+        run_id = tr.run_id
         target, config = dict(sr.target), dict(sr.config)
         try:
             secret = _connection_secret(db, state.vault, project.id, target)
@@ -239,33 +233,45 @@ def _run_cases(state, run_pk: str, project: m.Project, run_id: str, target: Dict
             spec = _scenario_spec(config, sc)
             entry = _case_entry(sc, spec)
             limit = float(config["max_duration_s"])
+        # The project may disappear during a long call. Only promote the
+        # recording from scratch while its project still exists and is locked.
+        with tempfile.TemporaryDirectory(prefix="hotato-case-") as scratch:
             job = CaseJob(kind=sc.kind, ref=sc.ref, scenario={}, seed=int(entry.get("seed", 0)),
                           target=target, secret=secret,
                           max_duration_s=limit,
-                          artifact_dir=os.path.join(artifact_root(st), project.id, run_pk,
-                                                    sc.test_case_pk),
+                          artifact_dir=scratch,
                           assert_pack=entry.get("assert_pack"), private_ok=st.private_targets,
                           category=_case_category(spec, entry))
             case_pk = sc.test_case_pk
-        try:
-            job.scenario = _case_scenario(job, spec, simulate_pack)
-            out = runner(job)
-            if spec is not None:
-                out.verdicts = list(out.verdicts) + scenario_checks(spec, target["kind"], out)
-        except Exception as exc:  # noqa: BLE001 - one call's failure is that call's result
-            out = CaseOutcome(error=f"{type(exc).__name__}: {exc}"[:500])
-        if out.audio_path:
-            root, ap = artifact_root(st), os.path.realpath(out.audio_path)
-            out.audio_path = os.path.relpath(ap, root) if _inside(root, ap) else None
-            if out.audio_path:
-                storage.publish(st, ap)   # the bucket keeps it past this instance
-        with state.sessions() as db:
-            _record(db.get(m.SimCase, case_pk), db.get(m.TestCaseRow, case_pk), out)
-            if out.seconds > 0:
-                srow = db.get(m.SimRun, run_pk)
-                srow.seconds = round((srow.seconds or 0.0) + out.seconds, 3)
-            _summarise(db, db.get(m.TestRun, run_pk))
-            db.commit()
+            try:
+                job.scenario = _case_scenario(job, spec, simulate_pack)
+                out = runner(job)
+                if spec is not None:
+                    out.verdicts = list(out.verdicts) + scenario_checks(spec, target["kind"], out)
+            except Exception as exc:  # noqa: BLE001 - one call's failure is that call's result
+                out = CaseOutcome(error=f"{type(exc).__name__}: {exc}"[:500])
+            with state.sessions() as db:
+                if not db.execute(update(m.Project).where(m.Project.id == project.id)
+                                  .values(name=m.Project.name)).rowcount:
+                    return
+                if db.get(m.SimCase, case_pk) is None:
+                    return
+                if out.audio_path:
+                    rel = os.path.join(project.id, run_pk, case_pk, "call.wav")
+                    dest = storage.local_path(artifact_root(st), rel)
+                    src = os.path.realpath(out.audio_path)
+                    out.audio_path = None
+                    if dest and src.startswith(os.path.realpath(scratch) + os.sep) and os.path.isfile(src):
+                        os.makedirs(os.path.dirname(dest), exist_ok=True)
+                        shutil.move(src, dest)
+                        storage.publish(st, dest)
+                        out.audio_path = rel
+                _record(db.get(m.SimCase, case_pk), db.get(m.TestCaseRow, case_pk), out)
+                if out.seconds > 0:
+                    srow = db.get(m.SimRun, run_pk)
+                    srow.seconds = round((srow.seconds or 0.0) + out.seconds, 3)
+                _summarise(db, db.get(m.TestRun, run_pk))
+                db.commit()
 
 
 STALE_MARGIN_S = 120.0
@@ -381,7 +387,7 @@ def drain(state, limit: Optional[int] = None) -> int:
 # call is a SimCase of kind "scenario" whose ref is the scenario id, and the
 # run's config keeps a snapshot of every scenario it holds.
 
-JUDGE_SCENARIOS = ("hotato-assert", "deterministic scenario checks")
+JUDGE_SCENARIOS = ("hotato-assert", "scenario rules and any cited local judgements")
 SCENARIO_CADENCES = {"off": "Off", "hourly": "Every hour", "daily": "Every day",
                      "weekly": "Every week"}
 CADENCE_SECONDS = {"hourly": 3600, "daily": 24 * 3600, "weekly": 7 * 24 * 3600}
@@ -423,25 +429,35 @@ def _case_scenario(job: CaseJob, spec: Optional[Dict[str, Any]], pack) -> Dict[s
     return scenario_doc(spec, job.seed)
 
 
+def scenario_calls(s: m.Scenario, repeat: Optional[int] = None) -> int:
+    """How many calls one scenario makes in a run: ``repeat`` when given, else its own."""
+    return int(repeat) if repeat else max(1, min(int(s.repeat or 1), MAX_COUNT))
+
+
 def create_scenario_run(db: DbSession, project: m.Project, user_id: str,
                         target: Dict[str, Any], scenarios: List[m.Scenario],
-                        max_duration_s: int) -> m.TestRun:
+                        max_duration_s: int, repeat: Optional[int] = None) -> m.TestRun:
     """Queue a run of saved scenarios: each scenario repeats its own ``repeat``
-    times. Raises FormError (nothing queued) for an empty selection, too many
-    calls, or a custom scenario with no line for the caller to say. The caller
-    commits."""
+    times, or ``repeat`` times when that is given. Raises FormError (nothing
+    queued) for an empty selection, too many calls, or a custom scenario with
+    no line for the caller to say. The caller commits."""
     if not scenarios:
         raise FormError("Pick at least one scenario.")
     if not MIN_DURATION_S <= int(max_duration_s) <= MAX_DURATION_S:
         raise FormError(f"Max duration is {MIN_DURATION_S} to {MAX_DURATION_S} seconds.")
     snaps = {s.id: scenario_snapshot(s) for s in scenarios}
+    from .scenario_files import draft_reason
     for s in scenarios:
-        if not s.persona_ref:
+        if s.persona_ref:
+            reason = draft_reason(snaps[s.id])
+            if reason:
+                raise FormError(reason)
+        else:
             try:
                 scenario_doc(snaps[s.id])
             except ValueError as exc:
                 raise FormError(f"Scenario {s.name!r}: {exc}.") from None
-    n = sum(max(1, min(int(s.repeat or 1), MAX_COUNT)) for s in scenarios)
+    n = sum(scenario_calls(s, repeat) for s in scenarios)
     if n > MAX_CASES:
         raise FormError(f"That is {n} calls; a run holds at most {MAX_CASES}.")
     now = m.utcnow()
@@ -460,7 +476,7 @@ def create_scenario_run(db: DbSession, project: m.Project, user_id: str,
     for s in scenarios:
         label = "Red-team probe" if s.kind == "redteam" else "Scenario"
         slug = re.sub(r"[^a-z0-9]+", "-", s.name.lower()).strip("-")[:120] or "scenario"
-        for i in range(1, max(1, min(int(s.repeat or 1), MAX_COUNT)) + 1):
+        for i in range(1, scenario_calls(s, repeat) + 1):
             case = m.TestCaseRow(
                 project_id=project.id, test_run_pk=tr.id, case_id=f"{slug}-{s.id[:6]}#{i}",
                 name=f"{s.name} (call {i})"[:300], persona=f"{label}: {s.persona}",

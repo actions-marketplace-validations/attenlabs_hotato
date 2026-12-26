@@ -32,7 +32,7 @@ from typing import Optional
 
 from ._engine.score import ScoreConfig
 from ._stats import dist_summary, latency_sla
-from .core import dump_frames_for_input, run_single, run_suite
+from .core import _score_single, _score_suite, dump_frames_for_input
 from .report import _frames_for_suite_event
 
 __all__ = ["run_export", "EVENT_COLUMNS", "FRAME_COLUMNS"]
@@ -101,9 +101,14 @@ def _cell(v):
 
 def _event_row(e: dict) -> list:
     v = e.get("verdict", {})
+    reasons = v.get("reasons") or []
+    # Preserve the fail-closed passed bit, but never export refused readings.
+    scorable = e.get("scorable") is not False
+    if not scorable:
+        v = {"passed": v["passed"]}
     m = e.get("measurements", {})
     sig = e.get("signals", {}) or {}
-    latency = sig.get("latency", {}) if isinstance(sig, dict) else {}
+    latency = sig.get("latency", {}) if scorable and isinstance(sig, dict) else {}
     fx = e.get("fix") or {}
     return [_cell(x) for x in [
         e.get("event_id"), e.get("scenario_id"), e.get("title"),
@@ -113,7 +118,7 @@ def _event_row(e: dict) -> list:
         m.get("agent_talking_at_onset"),
         latency.get("response_gap_sec"), latency.get("premature_start_sec"),
         fx.get("fix_class"), fx.get("title"),
-        "; ".join(v.get("reasons") or []),
+        "; ".join(reasons),
     ]]
 
 
@@ -124,6 +129,8 @@ def _pooled_latency_summary(events: list) -> dict:
     envelope.json; only into the manifest ``run_export`` returns."""
     tov, tty, rg = [], [], []
     for e in events:
+        if e.get("scorable") is False:
+            continue
         v = e.get("verdict", {})
         if v.get("talk_over_sec") is not None:
             tov.append(v["talk_over_sec"])
@@ -151,12 +158,14 @@ def _frame_row(event_id: str, f: dict) -> list:
 
 def run_export(
     *,
+    hide_source: bool = False,
     out_dir: str,
     stereo: Optional[str] = None,
     caller: Optional[str] = None,
     agent: Optional[str] = None,
     caller_channel: int = 0,
     agent_channel: int = 1,
+    aligned: bool = False,
     onset_sec: Optional[float] = None,
     expect: str = "yield",
     stack: Optional[str] = None,
@@ -180,7 +189,7 @@ def run_export(
     # score exactly like `hotato run`, then resolve the per-event frames
     per_event_frames = []  # [(event_id, frames)]
     if suite:
-        env = run_suite(
+        env = _score_suite(
             suite=suite, stack=stack, scenarios_dir=scenarios_dir,
             audio_dir=audio_dir, suffix=suffix,
             caller_channel=caller_channel, agent_channel=agent_channel, cfg=cfg,
@@ -191,9 +200,10 @@ def run_export(
             )
             per_event_frames.append((e["event_id"], frames))
     else:
-        env = run_single(
-            stereo=stereo, caller=caller, agent=agent,
+        env = _score_single(
+            hide_source=hide_source, stereo=stereo, caller=caller, agent=agent,
             caller_channel=caller_channel, agent_channel=agent_channel,
+            aligned=aligned,
             onset_sec=onset_sec, expect=expect, stack=stack,
             max_talk_over_sec=max_talk_over_sec,
             max_time_to_yield_sec=max_time_to_yield_sec, cfg=cfg,
@@ -201,7 +211,7 @@ def run_export(
         dump = dump_frames_for_input(
             stereo=stereo, caller=caller, agent=agent,
             caller_channel=caller_channel, agent_channel=agent_channel,
-            onset_sec=None, cfg=cfg,
+            onset_sec=None, cfg=cfg, aligned=aligned,
         )
         per_event_frames.append((env["events"][0]["event_id"], dump["frames"]))
 
@@ -212,10 +222,17 @@ def run_export(
 
     with open(events_path, "w", encoding="utf-8", newline="") as fh:
         fh.write(_EVENTS_HEADER_DOC)
+        # Add the discriminator only when needed: fully judged files are frozen.
+        incomplete = bool(env["summary"].get("not_scorable"))
+        if incomplete:
+            fh.write("#   scorable              false = not judged; ignore passed and readings\n")
         w = csv.writer(fh)
-        w.writerow(EVENT_COLUMNS)
+        w.writerow(EVENT_COLUMNS + (["scorable"] if incomplete else []))
         for e in env["events"]:
-            w.writerow(_event_row(e))
+            row = _event_row(e)
+            if incomplete:
+                row.append(_cell(e.get("scorable", True)))
+            w.writerow(row)
 
     frames_rows = 0
     with open(frames_path, "w", encoding="utf-8", newline="") as fh:
@@ -231,7 +248,8 @@ def run_export(
         json.dump(env, fh, indent=2)
 
     latency_summary = _pooled_latency_summary(env["events"])
-    sla = latency_sla(latency_summary["response_gap_sec"], max_response_gap_sec)
+    sla = latency_sla(latency_summary["response_gap_sec"], max_response_gap_sec,
+                      has_scores=bool(env["summary"]["passed"] or env["summary"]["failed"]))
 
     return {
         "env": env,

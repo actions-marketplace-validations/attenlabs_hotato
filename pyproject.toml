@@ -5,8 +5,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hotato"
-version = "2.3.0"
-description = "Voice agent testing for Vapi, Retell, LiveKit and Pipecat: finds where your agent talks over callers, names the setting, keeps CI red until the fix holds."
+version = "2.11.1"
+description = "Your voice agent talks over people. hotato has the timestamps. Voice agent testing for Vapi, Retell, LiveKit, Pipecat and Twilio."
 readme = "README.pypi.md"
 # Support policy: requires-python is lower-bounded only. There is no upper cap
 # on purpose -- an upper pin (e.g. <3.14) locks installs out of new interpreters
@@ -45,6 +45,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Multimedia :: Sound/Audio :: Analysis",
     "Topic :: Software Development :: Testing",
     "Topic :: Software Development :: Quality Assurance",
@@ -172,6 +173,8 @@ ui = ["fastapi>=0.110", "uvicorn>=0.29", "jinja2>=3.1", "sqlalchemy>=2.0", "argo
       "cryptography>=41", "python-multipart>=0.0.9", "httpx>=0.27"]
 # [sso] single sign-on for the console: joserfc (BSD-3), dnspython (ISC).
 sso = ["joserfc>=1.0", "dnspython>=2.4"]
+# [saml] SAML 2.0 single sign-on beside OpenID Connect: python3-saml (MIT; needs xmlsec, which has wheels).
+saml = ["python3-saml>=1.16", "dnspython>=2.4"]
 # [cloud] the self-hosted team server: the console on Postgres (psycopg LGPL-3.0, used unmodified).
 cloud = ["fastapi>=0.110", "uvicorn>=0.29", "jinja2>=3.1", "sqlalchemy>=2.0", "argon2-cffi>=23.1",
          "cryptography>=41", "python-multipart>=0.0.9", "httpx>=0.27", "psycopg[binary]>=3.1"]
@@ -211,6 +214,8 @@ all = [
     "python-multipart>=0.0.9", "httpx>=0.27", "psycopg[binary]>=3.1",
     # sso
     "joserfc>=1.0", "dnspython>=2.4",
+    # saml
+    "python3-saml>=1.16",
     # load
     'aiortc>=1.9; python_version >= "3.10"',
 ]

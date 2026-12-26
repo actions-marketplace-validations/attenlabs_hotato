@@ -20,18 +20,30 @@ deletes a workspace's members.
 
 from __future__ import annotations
 
+import functools
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
-from sqlalchemy import func, select
+from sqlalchemy import false, func, select
 from sqlalchemy.orm import Session as DbSession
 
 from . import audit
 from . import db as m
-from .deps import ROLES, bearer, client_ip, get_db, revoke_sessions
-from .security import sha256_hex
+from .deps import (
+    ROLES,
+    bearer,
+    client_ip,
+    end_sessions,
+    get_db,
+    hold_org,
+    hold_user,
+    keep_only_the_mailbox,
+    revoke_sessions,
+    revoke_tokens_of,
+)
+from .security import ODD_EMAIL, odd_local_part, sha256_hex
 
 router = APIRouter(prefix="/scim/v2")
 MEDIA = "application/scim+json"
@@ -101,6 +113,22 @@ def scim_ctx(request: Request, db: DbSession = Depends(get_db)) -> Ctx:
         tok.last_used_at = now
         db.commit()
     return Ctx(request, db, tok)
+
+
+def _writes(handler):
+    """A change to the directory's users or groups: one at a time for a workspace
+    (deps.hold_org), and a refused one lets go before the error leaves. The handlers
+    are plain ``def``: a wait for the lock must not stop the server's event loop."""
+    @functools.wraps(handler)
+    def run(*args, **kw):
+        db = kw["ctx"].db
+        try:
+            hold_org(db, kw["ctx"].org_id)
+            return handler(*args, **kw)
+        except BaseException:
+            db.rollback()
+            raise
+    return run
 
 
 def install(app) -> None:
@@ -184,18 +212,23 @@ def role_for(db: DbSession, su: m.ScimUser) -> str:
 
 def apply_group_roles(db: DbSession, org_id: str, scim_user_ids: List[str]) -> None:
     """Bring provisioned members' roles in line with their groups (only once
-    any group of the workspace maps to a role)."""
-    from .access import set_role
-    if not _mapped(db, org_id):
-        return
-    for sid in scim_user_ids:
-        su = db.get(m.ScimUser, sid)
-        if su is None or not su.active:
+    any group of the workspace maps to a role), all in one commit."""
+    from .access import change_role
+    hold_org(db, org_id)
+    people = []
+    if _mapped(db, org_id):
+        found = (db.get(m.ScimUser, sid, populate_existing=True) for sid in scim_user_ids)
+        people = [su for su in found if su is not None and su.org_id == org_id and su.active]
+    for su in sorted(people, key=lambda su: su.user_id):    # row locks in one order
+        mem = db.scalar(select(m.Membership).where(
+            m.Membership.org_id == org_id, m.Membership.user_id == su.user_id
+        ).execution_options(populate_existing=True))
+        if mem is None:
             continue
-        mem = db.scalar(select(m.Membership).where(m.Membership.org_id == org_id,
-                                                   m.Membership.user_id == su.user_id))
-        if mem is not None:
-            set_role(db, mem, role_for(db, su))   # refused only for the last owner
+        role = role_for(db, su)
+        if mem.role != role:
+            change_role(db, mem, role)     # refused for the last owner
+    db.commit()
 
 
 def _join(ctx: Ctx, su: m.ScimUser) -> None:
@@ -203,7 +236,11 @@ def _join(ctx: Ctx, su: m.ScimUser) -> None:
     mem = db.scalar(select(m.Membership).where(m.Membership.org_id == su.org_id,
                                                m.Membership.user_id == su.user_id))
     if mem is None:
+        u = db.get(m.User, su.user_id)
+        if u is not None and u.mailbox_proved_at is None:   # as in users_create
+            keep_only_the_mailbox(db, u)
         role = role_for(db, su) if _mapped(db, su.org_id) else default_role(db, su.org_id)
+        end_sessions(db, su.user_id)
         db.add(m.Membership(org_id=su.org_id, user_id=su.user_id, role=role))
 
 
@@ -220,19 +257,19 @@ def _leave(ctx: Ctx, su: m.ScimUser) -> None:
         m.ProjectRole.user_id == su.user_id,
         m.ProjectRole.project_id.in_(select(m.Project.id).where(m.Project.org_id == su.org_id))
     ).delete(synchronize_session=False)
+    revoke_tokens_of(db, su.org_id, su.user_id)
 
 
 # --------------------------------------------------------------------- users
 
 def _user_json(request: Request, db: DbSession, su: m.ScimUser) -> Dict[str, Any]:
-    u = db.get(m.User, su.user_id)
     groups = db.execute(select(m.ScimGroup.id, m.ScimGroup.display_name)
                         .join(m.ScimGroupMember, m.ScimGroupMember.group_id == m.ScimGroup.id)
                         .where(m.ScimGroupMember.scim_user_id == su.id)).all()
     out = {"schemas": [USER], "id": su.id, "userName": su.user_name,
            "name": {"givenName": su.given_name, "familyName": su.family_name},
            "displayName": su.display_name or su.user_name,
-           "emails": [{"value": u.email if u else su.user_name, "type": "work", "primary": True}],
+           "emails": [{"value": su.user_name, "type": "work", "primary": True}],
            "active": su.active,
            "groups": [{"value": gid, "display": name} for gid, name in groups],
            "meta": {"resourceType": "User", "created": su.created_at.isoformat() + "Z",
@@ -243,16 +280,21 @@ def _user_json(request: Request, db: DbSession, su: m.ScimUser) -> Dict[str, Any
     return out
 
 
-def _email_of(body: Dict[str, Any]) -> str:
-    name = str(body.get("userName") or "").strip().lower()
+def _email_of(body: Dict[str, Any], current: str = "") -> str:
+    """The address the body names. One in an unusual spelling is refused, as at
+    sign-in, unless it is ``current``, the name the user already has (so a user
+    from before this rule can still be deactivated)."""
+    name = str(body.get("userName") or "").strip()
     if not _is_email(name):
         for e in body.get("emails") or []:
             if isinstance(e, dict) and _is_email(str(e.get("value") or "")):
-                name = str(e["value"]).strip().lower()
+                name = str(e["value"]).strip()
                 break
     if not _is_email(name):
         raise ScimError(400, "userName must be an email address", "invalidValue")
-    return name
+    if name.lower() != current and odd_local_part(name):
+        raise ScimError(400, ODD_EMAIL, "invalidValue")
+    return name.lower()
 
 
 def _check_domain(db: DbSession, org_id: str, email: str) -> None:
@@ -261,6 +303,18 @@ def _check_domain(db: DbSession, org_id: str, email: str) -> None:
     if dom not in verified_domains(db, org_id):
         raise ScimError(400, f"{dom} is not a verified domain of this workspace (verify it on "
                              "the Security page first)", "invalidValue")
+
+
+GONE = ("this account is no longer on a verified domain of this workspace; it can only be "
+        "deactivated or deleted here")
+
+
+def _ours(db: DbSession, su: m.ScimUser) -> bool:
+    """Is the account still on a verified domain of this workspace? If not, the directory may
+    only take the person out of the workspace: the account itself is not its any more."""
+    from .oidc import email_domain, verified_domains
+    u = db.get(m.User, su.user_id)
+    return u is not None and email_domain(u.email) in verified_domains(db, su.org_id)
 
 
 def _set_names(su: m.ScimUser, body: Dict[str, Any]) -> None:
@@ -283,21 +337,37 @@ def _rename(ctx: Ctx, su: m.ScimUser, email: str) -> None:
         raise ScimError(409, "another account already has that email", "uniqueness")
     u = ctx.db.get(m.User, su.user_id)
     if u is not None:
+        if not _ours(ctx.db, su):
+            raise ScimError(400, GONE, "mutability")
+        # An outstanding link must not follow a reassigned mailbox.
+        ctx.db.query(m.EmailLink).filter(
+            m.EmailLink.email.in_([u.email, email]), m.EmailLink.used_at.is_(None)
+        ).delete(synchronize_session=False)
         u.email = email
+        end_sessions(ctx.db, u.id)
+    # An invitation to the old address is not for this person any more, and would not
+    # be found by their new one when they leave.
+    ctx.db.query(m.Invite).filter(
+        m.Invite.org_id == ctx.org_id, m.Invite.email == su.user_name,
+        m.Invite.used_at.is_(None)).delete(synchronize_session=False)
     su.user_name = email
 
 
 def _set_active(ctx: Ctx, su: m.ScimUser, active: bool) -> bool:
     """Returns True when the account's sessions must end."""
-    if active == su.active:
-        return False
+    if active == su.active and (active or ctx.db.scalar(select(m.Membership.id).where(
+            m.Membership.org_id == su.org_id, m.Membership.user_id == su.user_id)) is None):
+        return False        # already so; somebody who is a member all the same is removed
+    ours = _ours(ctx.db, su)
     if active:
+        if not ours:
+            raise ScimError(400, GONE, "mutability")
         su.active = True
         _join(ctx, su)
         return False
     _leave(ctx, su)
     su.active = False
-    return True
+    return ours
 
 
 def _user(ctx: Ctx, uid: str) -> m.ScimUser:
@@ -305,6 +375,16 @@ def _user(ctx: Ctx, uid: str) -> m.ScimUser:
     if su is None or su.org_id != ctx.org_id:
         raise ScimError(404, "no such user")
     return su
+
+
+def _named(value: str):
+    """The user of this name. A spelling that only becomes a plain address when
+    lower-cased (a Kelvin sign) names nobody: the directory would go on to change
+    the plain address's user."""
+    low = value.strip().lower()
+    if odd_local_part(value) and not odd_local_part(low):
+        return false()
+    return func.lower(m.ScimUser.user_name) == low
 
 
 @router.get("/Users")
@@ -318,7 +398,7 @@ def users_list(request: Request, ctx: Ctx = Depends(scim_ctx)):
         if attr == "externalId":
             q = q.where(m.ScimUser.external_id == val)
         else:
-            q = q.where(func.lower(m.ScimUser.user_name) == val.strip().lower())
+            q = q.where(_named(val))
     total = ctx.db.scalar(select(func.count()).select_from(q.subquery())) or 0
     rows = list(ctx.db.scalars(q.order_by(m.ScimUser.created_at, m.ScimUser.id)
                                .offset(start - 1).limit(count)))
@@ -328,8 +408,9 @@ def users_list(request: Request, ctx: Ctx = Depends(scim_ctx)):
 
 
 @router.post("/Users")
-async def users_create(request: Request, ctx: Ctx = Depends(scim_ctx)):
-    body = await _body(request)
+@_writes
+def users_create(request: Request, ctx: Ctx = Depends(scim_ctx),
+                 body: Dict[str, Any] = Depends(_body)):
     db = ctx.db
     email = _email_of(body)
     _check_domain(db, ctx.org_id, email)
@@ -338,9 +419,12 @@ async def users_create(request: Request, ctx: Ctx = Depends(scim_ctx)):
             m.ScimUser.org_id == ctx.org_id, m.ScimUser.user_id == u.id)) is not None:
         raise ScimError(409, "that user is already provisioned in this workspace", "uniqueness")
     if u is None:
-        u = m.User(email=email, pw_hash=NO_PASSWORD)
+        u = m.User(email=email, pw_hash=NO_PASSWORD, mailbox_proved_at=m.utcnow())
         db.add(u)
         db.flush()
+    elif u.mailbox_proved_at is None and db.scalar(select(m.Membership).where(
+            m.Membership.org_id == ctx.org_id, m.Membership.user_id == u.id)) is None:
+        keep_only_the_mailbox(db, u)      # as at a first single sign-on (oidc.sign_in)
     su = m.ScimUser(org_id=ctx.org_id, user_id=u.id, user_name=email,
                     active=_bool(body.get("active", True)))
     _set_names(su, body)
@@ -360,18 +444,19 @@ def users_get(uid: str, request: Request, ctx: Ctx = Depends(scim_ctx)):
 
 def _finish_user(ctx: Ctx, su: m.ScimUser, end: bool, action: str):
     su.updated_at = m.utcnow()
-    ctx.db.commit()
     if end:
-        revoke_sessions(ctx.db, su.user_id)
+        end_sessions(ctx.db, su.user_id)
+    ctx.db.commit()
     ctx.log(action, scim_id=su.id, user_id=su.user_id, active=su.active)
     return _out(_user_json(ctx.request, ctx.db, su))
 
 
 @router.put("/Users/{uid}")
-async def users_replace(uid: str, request: Request, ctx: Ctx = Depends(scim_ctx)):
-    body = await _body(request)
+@_writes
+def users_replace(uid: str, request: Request, ctx: Ctx = Depends(scim_ctx),
+                  body: Dict[str, Any] = Depends(_body)):
     su = _user(ctx, uid)
-    _rename(ctx, su, _email_of(body))
+    _rename(ctx, su, _email_of(body, su.user_name))
     for k in ("name", "displayName", "externalId"):
         body.setdefault(k, None if k != "name" else {})
     _set_names(su, body)
@@ -388,11 +473,11 @@ def _patch_user_attr(ctx: Ctx, su: m.ScimUser, path: str, value: Any, op: str) -
     if low == "active":
         return _set_active(ctx, su, _bool(value) if op != "remove" else False)
     if low == "username":
-        _rename(ctx, su, _email_of({"userName": value}))
+        _rename(ctx, su, _email_of({"userName": value}, su.user_name))
     elif _EMAIL_PATH.match(p) and op != "remove":
         v = value[0].get("value") if isinstance(value, list) and value and \
             isinstance(value[0], dict) else value
-        _rename(ctx, su, _email_of({"userName": v}))
+        _rename(ctx, su, _email_of({"userName": v}, su.user_name))
     elif low == "name.givenname":
         su.given_name = "" if op == "remove" else str(value or "")[:200]
     elif low == "name.familyname":
@@ -423,8 +508,9 @@ def _ops(body: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 @router.patch("/Users/{uid}")
-async def users_patch(uid: str, request: Request, ctx: Ctx = Depends(scim_ctx)):
-    body = await _body(request)
+@_writes
+def users_patch(uid: str, request: Request, ctx: Ctx = Depends(scim_ctx),
+                body: Dict[str, Any] = Depends(_body)):
     su = _user(ctx, uid)
     end = False
     for op in _ops(body):
@@ -441,21 +527,27 @@ async def users_patch(uid: str, request: Request, ctx: Ctx = Depends(scim_ctx)):
 
 
 @router.delete("/Users/{uid}")
+@_writes
 def users_delete(uid: str, ctx: Ctx = Depends(scim_ctx)):
     db = ctx.db
     su = _user(ctx, uid)
     if su.active:
         _leave(ctx, su)
-    user_id = su.user_id
+    user_id, ours = su.user_id, _ours(db, su)
     db.delete(su)
-    db.commit()
+    if not ours:
+        db.commit()
+        ctx.log("scim.user_deleted", scim_id=uid, user_id=user_id)
+        return Response(status_code=204)
     revoke_sessions(db, user_id)
-    u = db.get(m.User, user_id)
+    hold_user(db, user_id)      # and FOR UPDATE: a join under way commits first, and counts
+    u = db.scalar(select(m.User).where(m.User.id == user_id).with_for_update()
+                  .execution_options(populate_existing=True))
     left = db.scalar(select(func.count()).select_from(m.Membership)
                      .where(m.Membership.user_id == user_id)) or 0
     if u is not None and left == 0 and u.pw_hash == NO_PASSWORD:
         db.delete(u)     # an account only this workspace's IdP made, with nothing left
-        db.commit()
+    db.commit()
     ctx.log("scim.user_deleted", scim_id=uid, user_id=user_id)
     return Response(status_code=204)
 
@@ -545,8 +637,9 @@ def groups_list(request: Request, ctx: Ctx = Depends(scim_ctx)):
 
 
 @router.post("/Groups")
-async def groups_create(request: Request, ctx: Ctx = Depends(scim_ctx)):
-    body = await _body(request)
+@_writes
+def groups_create(request: Request, ctx: Ctx = Depends(scim_ctx),
+                  body: Dict[str, Any] = Depends(_body)):
     g = m.ScimGroup(org_id=ctx.org_id, display_name="",
                     external_id=(str(body.get("externalId"))[:255] if body.get("externalId")
                                  else None))
@@ -564,8 +657,9 @@ def groups_get(gid: str, request: Request, ctx: Ctx = Depends(scim_ctx)):
 
 
 @router.put("/Groups/{gid}")
-async def groups_replace(gid: str, request: Request, ctx: Ctx = Depends(scim_ctx)):
-    body = await _body(request)
+@_writes
+def groups_replace(gid: str, request: Request, ctx: Ctx = Depends(scim_ctx),
+                   body: Dict[str, Any] = Depends(_body)):
     g = _group(ctx, gid)
     _rename_group(ctx, g, body.get("displayName"))
     ids = _member_ids(ctx, body.get("members") or [])
@@ -580,8 +674,9 @@ _MEMBER_FILTER = re.compile(r'^members\[\s*value\s+eq\s+"([^"]+)"\s*\]$', re.I)
 
 
 @router.patch("/Groups/{gid}")
-async def groups_patch(gid: str, request: Request, ctx: Ctx = Depends(scim_ctx)):
-    body = await _body(request)
+@_writes
+def groups_patch(gid: str, request: Request, ctx: Ctx = Depends(scim_ctx),
+                 body: Dict[str, Any] = Depends(_body)):
     g = _group(ctx, gid)
     touched: set = set()
     for op in _ops(body):
@@ -628,6 +723,7 @@ async def groups_patch(gid: str, request: Request, ctx: Ctx = Depends(scim_ctx))
 
 
 @router.delete("/Groups/{gid}")
+@_writes
 def groups_delete(gid: str, ctx: Ctx = Depends(scim_ctx)):
     g = _group(ctx, gid)
     members = group_user_ids(ctx.db, g.id)

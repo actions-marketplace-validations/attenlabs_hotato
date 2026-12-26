@@ -16,6 +16,7 @@ APP_CSS = """
 body{margin:0;background:%(bg)s;color:%(cream)s;
  font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
  font-size:15px;line-height:1.5}
+p code{overflow-wrap:anywhere}
 .mono,code,pre,textarea.code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 a{color:%(info)s}
 a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{
@@ -58,6 +59,8 @@ textarea.code{min-height:320px;font-size:13px;line-height:1.45}
 .inline{display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end}
 .inline>div{flex:1 1 150px;min-width:0}
 .inline label{margin-top:0}
+.cmp .inline>div{flex-basis:100%%}
+@media(min-width:700px){.cmp .inline>div{flex-basis:200px}.cmp .inline>div.fit{flex-basis:auto}}
 button,.btn{background:%(ember)s;color:%(on_accent)s;border:0;border-radius:9px;padding:9px 16px;
  font:inherit;font-weight:650;cursor:pointer;text-decoration:none;display:inline-block}
 button.secondary,.btn.secondary{background:%(card2)s;color:%(cream)s;border:1px solid %(line)s}
@@ -95,6 +98,7 @@ ul.plain{list-style:none;padding:0;margin:8px 0 12px}ul.plain li{padding:2px 0}
 fieldset.card{display:block;width:100%%}fieldset legend{padding:0 4px}
 .checks label{display:flex;gap:10px;align-items:flex-start;color:%(cream)s;font-size:14px;margin:8px 0}
 .checks input{width:auto;flex:none;margin-top:4px}
+.checks.scroll{max-height:180px;overflow:auto}.preview{margin:14px 0}
 .tl{overflow-x:auto}.tl svg{max-width:100%%;height:auto}.tl svg.tl-svg{width:100%%;min-width:520px}
 .why{font-size:13px;color:%(cream)s;margin-top:2px}.verdict .why{font-size:15px;font-weight:600}
 .chip.completed{background:%(card2)s;color:%(cream)s;border-color:%(muted)s}
@@ -359,7 +363,7 @@ li.fact{padding:9px 0;border-bottom:1px solid %(line)s}li.fact:last-child{border
 li.fact .ename{margin:0 8px 0 0;cursor:help}li.fact .chip{margin-right:8px}
 table.events td{vertical-align:top}table.events td.num{white-space:nowrap}
 table.events td .small{overflow-wrap:anywhere;white-space:normal}
-@media (max-width:560px){svg.wave{min-width:720px}}
+@media (max-width:560px){svg.wave{min-width:600px}.tl svg.tl-svg{min-width:560px}.tl[data-playhead]::before,.tl:has(svg.wave)::before{content:"Swipe sideways to see the whole call";display:block;position:sticky;left:0;font-size:12px;color:%(muted)s}.inline label{overflow-wrap:anywhere}.inline>div{min-width:0;max-width:100%%}.inline input,.inline select,.inline textarea{max-width:100%%;min-width:0}}
 .regression{border-color:%(ember)s}
 @media (max-width:560px){.replies .stat{padding:10px}.replies .stat .v{font-size:19px}
  .pagehead .actions,.pinform{width:100%%}.pinform button,.pinform select{flex:1 1 auto}}
@@ -434,7 +438,36 @@ APP_JS += """
 
 APP_CSS += """
 .chip.skipped{background:%(card2)s;color:%(cream)s;border-color:%(muted)s}
+.filters.top .inline{align-items:flex-start}
+pre.wrap{white-space:pre-wrap;overflow-wrap:anywhere}
+@media (max-width:700px){
+table.stacked,table.stacked tbody,table.stacked tr,table.stacked td{display:block;width:100%%}
+table.stacked thead{position:absolute;left:-9999px}
+table.stacked tr{padding:12px 0;border-bottom:1px solid %(muted)s}
+table.stacked td{border:0;padding:4px 0;text-align:left}
+table.stacked td[data-label]::before{content:attr(data-label);display:block;font-size:12px;color:%(muted)s}
+}
 """ % _C
+
+APP_JS += """
+(function () {
+  var form = document.querySelector('form[data-preview]');
+  if (!form) return;
+  var out = form.querySelector('[data-preview-text]'), timer = null;
+  function ask() {
+    var q = new URLSearchParams();
+    new FormData(form).forEach(function (v, k) { if (k !== 'csrf_token') q.append(k, v); });
+    fetch(form.getAttribute('data-preview') + '?' + q.toString(), {credentials: 'same-origin', headers: {'Accept': 'application/json'}})
+      .then(function (r) { return r.json(); })
+      .then(function (d) { out.textContent = d.sentence || d.error || ''; })
+      .catch(function () {});
+  }
+  function later() { clearTimeout(timer); timer = setTimeout(ask, 250); }
+  form.addEventListener('input', later);
+  form.addEventListener('change', later);
+  ask();
+})();
+"""
 
 APP_JS += """
 (function () {
@@ -447,6 +480,8 @@ APP_JS += """
       .then(function (d) {
         var p = live.querySelector('[data-job-progress]');
         if (p && d.total) p.textContent = d.done + ' of ' + d.total;
+        var c = live.querySelector('[data-job-count]');
+        if (c) c.textContent = d.done;
         var s = live.querySelector('[data-job-status]');
         if (s) s.textContent = d.status;
         if (d.status === 'queued' || d.status === 'running') setTimeout(tick, 2000);
@@ -457,3 +492,19 @@ APP_JS += """
   setTimeout(tick, 1500);
 })();
 """
+
+APP_CSS += """
+.case-import input[type=file]{min-width:0;padding:8px}
+.case-import input::file-selector-button{background:%(card2)s;border:1px solid %(line)s;
+ color:%(cream)s;border-radius:6px;padding:6px 9px;margin-right:10px;cursor:pointer}
+.case-import details{margin:12px 0}.case-import summary{cursor:pointer;color:%(info)s}
+.case-id,.case-list td,.case-lines td,.case-lines .mono,.verdict .why{overflow-wrap:anywhere}
+.proof-quote{margin-top:8px;border-left:2px solid %(ember)s;padding-left:10px}
+.proof-quote q{font-weight:600}
+@media(max-width:700px){
+ nav.main.case-tabs{flex-wrap:wrap;gap:2px}
+ nav.main.case-tabs a{padding:6px 9px}
+ .case-import .grid{grid-template-columns:minmax(0,1fr);gap:0}
+ .case-lines td .inline>div{flex-basis:110px}
+}
+""" % _C

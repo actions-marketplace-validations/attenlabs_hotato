@@ -53,13 +53,17 @@ def nearest_rank(values, q: float) -> Optional[float]:
 
 
 def _numeric(values) -> list:
-    """Only the real numeric measurements. Defensive: a caller pooling values from
-    a malformed / hand-edited envelope side may include a non-numeric verdict
-    field (a string, a list, null); those must never reach ``sorted`` / ``round``
-    below (a raw TypeError). ``bool`` is excluded so a stray True/False is not
-    silently treated as 1/0."""
-    return [x for x in values
-            if isinstance(x, (int, float)) and not isinstance(x, bool)]
+    """Only the real finite numeric measurements. Defensive: a caller pooling
+    values from a malformed / hand-edited envelope side may include a
+    non-numeric verdict field (a string, a list, null) or a non-finite float
+    (NaN, +/-inf); those must never reach ``sorted`` / ``round`` / RFC 8259 JSON
+    below (a raw TypeError, broken sort order, or ``allow_nan=False`` failure).
+    ``bool`` is excluded so a stray True/False is not silently treated as 1/0."""
+    return [
+        x
+        for x in values
+        if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    ]
 
 
 def dist_summary(values) -> Optional[dict]:
@@ -108,18 +112,19 @@ def corpus_percentiles(values, total: int) -> dict:
     }
 
 
-def latency_sla(dist: Optional[dict], bound_sec: Optional[float]) -> dict:
+def latency_sla(dist: Optional[dict], bound_sec: Optional[float], *, has_scores: bool = True) -> dict:
     """The latency SLA gate: pass p95 of a pooled distribution (``dist``, the
     return of ``dist_summary``) against an optional bound in seconds.
 
     ``bound_sec=None`` means the gate is not configured: ``passed`` is None,
-    never a failure. No measurements (``dist=None``) with a configured bound
+    never a failure. A wholly unjudged run likewise has no SLA verdict.
+    For scored calls, no gaps (``dist=None``) with a configured bound
     also never fails the gate (nothing was observed to violate it); it is
     reported as ``observed_p95_sec: None`` so the shortfall is visible, not
     hidden behind a false pass.
     """
     observed = dist["p95"] if dist else None
     passed = None
-    if bound_sec is not None:
+    if bound_sec is not None and has_scores:
         passed = observed is None or observed <= bound_sec
     return {"bound_sec": bound_sec, "observed_p95_sec": observed, "passed": passed}

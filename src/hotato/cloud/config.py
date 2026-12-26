@@ -2,7 +2,9 @@
 
 - ``HOTATO_CLOUD_VERIFY_EMAIL``: ``true`` makes self-serve sign-up go through an
   emailed link (emailauth.py), so every new account owns its mailbox; the
-  password form then serves only the first account and invites. Default off.
+  password form then serves only the first account and invites. Default: on when
+  open sign-up is on and the server can send links, else off. ``false`` keeps the
+  password form, where nobody proves the address they sign up with.
 - ``HOTATO_CLOUD_MAIL_OUTBOX``: a directory the sign-in emails are written to
   instead of being sent (local runs and tests). Unset = they go through the SMTP
   relay below. Never set it on a hosted install.
@@ -45,7 +47,8 @@ Operation (any install):
   during requests).
 - ``HOTATO_CLOUD_RATE_LIMIT_PER_MIN``: requests a minute one API token, or one
   client address without a token, may make (ratelimit.py); past it, HTTP 429
-  with Retry-After. Counted per server process. Default 0 = no limit.
+  with Retry-After. Counted per server process. Default 0 (no limit); behind a reverse proxy,
+  set HOTATO_CLOUD_TRUST_PROXY or HOTATO_CLOUD_PROXY_SECRET first, or every user shares one bucket.
   ``HOTATO_CLOUD_RATE_LIMIT_BURST`` (default: the per-minute figure) is how
   many may come at once.
 - ``HOTATO_CLOUD_DB_POOL_SIZE`` / ``HOTATO_CLOUD_DB_MAX_OVERFLOW``: database
@@ -69,7 +72,7 @@ Operation (any install):
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 MIN_SECRET_LEN = 16
@@ -118,7 +121,7 @@ class Settings:
     # empty = no demo.
     demo_org: str = ""
     # Sign-up by email link (HOTATO_CLOUD_VERIFY_EMAIL): self-serve accounts prove
-    # their mailbox first. Default off, as before.
+    # their mailbox first. from_env turns it on when open sign-up is on and links work.
     verify_email: bool = False
     # Directory sign-in emails are written to instead of sent
     # (HOTATO_CLOUD_MAIL_OUTBOX; local runs and tests). Empty = SMTP.
@@ -156,6 +159,21 @@ class Settings:
     # (HOTATO_CLOUD_OPEN_FIRST_SIGNUP). Default off: only `serve` on loopback does.
     open_first_signup: bool = False
 
+    max_query_bytes: int = 16384
+    max_scenarios: int = 2000
+    max_issues_per_hour: int = 60
+    max_active_runs: int = 8
+    max_active_webhooks: int = 100
+    max_scan_rows: int = 100000
+    max_export_rows: int = 100000
+    max_export_bytes: int = 536870912
+    max_case_repeats: int = 100
+    max_active_exports: int = 4
+    max_active_uploads: int = 4
+    max_upload_audio_seconds: int = 7200
+    max_decode_seconds: int = 30
+    max_decoded_bytes: int = 134217728
+
     @classmethod
     def from_env(cls, **overrides) -> "Settings":
         secret = overrides.get("secret", os.environ.get("HOTATO_CLOUD_SECRET", ""))
@@ -169,14 +187,29 @@ class Settings:
         db = overrides.get("database_url") or os.environ.get(
             "DATABASE_URL", "sqlite:///hotato-cloud.sqlite3")
         sec = os.environ.get("HOTATO_CLOUD_SECURE_COOKIES")
-        return cls(
+        out = cls(
             secret=secret,
             database_url=normalize_database_url(db),
             secure_cookies=None if sec is None else _flag("HOTATO_CLOUD_SECURE_COOKIES", False),
             trust_proxy=_flag("HOTATO_CLOUD_TRUST_PROXY", False),
             allow_signup=overrides.get(
                 "allow_signup", _flag("HOTATO_CLOUD_ALLOW_SIGNUP", False)),
-            max_body_bytes=int(os.environ.get("HOTATO_CLOUD_MAX_BODY_BYTES", 8 * 1024 * 1024)),
+            max_body_bytes=_positive(overrides, "max_body_bytes", 8 * 1024 * 1024),
+            max_query_bytes=_positive(overrides, "max_query_bytes", cls.max_query_bytes),
+            max_scenarios=_positive(overrides, "max_scenarios", cls.max_scenarios),
+            max_issues_per_hour=_positive(overrides, "max_issues_per_hour", cls.max_issues_per_hour),
+            max_active_runs=_positive(overrides, "max_active_runs", cls.max_active_runs),
+            max_active_webhooks=_positive(overrides, "max_active_webhooks", cls.max_active_webhooks),
+            max_scan_rows=_positive(overrides, "max_scan_rows", cls.max_scan_rows),
+            max_export_rows=_positive(overrides, "max_export_rows", cls.max_export_rows),
+            max_export_bytes=_positive(overrides, "max_export_bytes", cls.max_export_bytes),
+            max_case_repeats=_positive(overrides, "max_case_repeats", cls.max_case_repeats),
+            max_active_exports=_positive(overrides, "max_active_exports", cls.max_active_exports),
+            max_active_uploads=_positive(overrides, "max_active_uploads", cls.max_active_uploads),
+            max_upload_audio_seconds=_positive(overrides, "max_upload_audio_seconds",
+                                               cls.max_upload_audio_seconds),
+            max_decode_seconds=_positive(overrides, "max_decode_seconds", cls.max_decode_seconds),
+            max_decoded_bytes=_positive(overrides, "max_decoded_bytes", cls.max_decoded_bytes),
             admin_token=_usable(overrides.get("admin_token", _admin_token())),
             artifact_dir=_text(overrides, "artifact_dir", "HOTATO_CLOUD_ARTIFACT_DIR")
             or "hotato-cloud-artifacts",
@@ -207,6 +240,11 @@ class Settings:
             open_first_signup=overrides.get(
                 "open_first_signup", _flag("HOTATO_CLOUD_OPEN_FIRST_SIGNUP", False)),
         )
+        if (out.allow_signup and "verify_email" not in overrides
+                and not os.environ.get("HOTATO_CLOUD_VERIFY_EMAIL", "").strip()):
+            from .emailauth import links_ready
+            out = replace(out, verify_email=links_ready(out))
+        return out
 
 
 def _text(overrides: dict, key: str, env: str) -> str:
@@ -223,6 +261,14 @@ def _int(overrides: dict, key: str, env: str, default: int) -> int:
         raise ConfigError(f"{env} must be a whole number, not {raw!r}") from None
     if val < 0:
         raise ConfigError(f"{env} must not be negative")
+    return val
+
+
+def _positive(overrides: dict, key: str, default: int) -> int:
+    env = "HOTATO_CLOUD_" + key.upper()
+    val = _int(overrides, key, env, default)
+    if not val or val > 2**63 - 2:
+        raise ConfigError(f"{env} must be a positive 63-bit integer")
     return val
 
 

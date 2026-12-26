@@ -21,7 +21,7 @@ that reach a voice platform need the credentials `hotato connect` stores.
 | [`record`](#hotato-record) | Project ONE failed, inconclusive, or error result into the canonical failure-record.v1 artifact and render it as JSON, Markdown, HTML, and an SVG share card. |
 | [`check`](#hotato-check) | Check one call recording, or every recording in a folder, with zero config. |
 | [`pin`](#hotato-pin) | Turn one autopsy incident into a portable .hotato failure contract through the existing contract machinery. |
-| [`scan`](#hotato-scan) | Two modes. |
+| [`scan`](#hotato-scan) | hotato scan --stereo WAV walks the caller and agent VAD activity tracks across the WHOLE recording and lists candidate turn-taking moments as timing facts: |
 | [`analyze`](#hotato-analyze) | Zero-config discovery over a whole FOLDER of dual-channel call recordings. |
 | [`prove`](#hotato-prove) | hotato prove composes the checks you already ran -- one lane per flag -- into ONE portable proof, headlined by the CLAIM SCOPE the evidence actually supports: |
 | [`describe`](#hotato-describe) | Walk this CLI's own argparse structure and emit a generated CAPABILITY MANIFEST: |
@@ -35,7 +35,7 @@ that reach a voice platform need the credentials `hotato connect` stores.
 | [`import`](#hotato-import) | Read a vendor's exported tests (a file or directory you already hold: |
 | [`improve`](#hotato-improve) | Each round a proposer (your coding agent via cmd:, the local model, or a value sweep) suggests a changed config; the suite runs against it; the better one is... |
 | [`ingest`](#hotato-ingest) | Parses a platform webhook payload for the call id or recording locator, fetches the dual-channel recording the way `hotato scan --from` does and lists candid... |
-| [`judge`](#hotato-judge) | Model-judged rubrics (task completion, hallucination against a knowledge file, sentiment) and deterministic assertions on a transcript. |
+| [`judge`](#hotato-judge) | Measure WER and CER from text, check deterministic assertions or run model-judged rubrics on a transcript. |
 | [`load`](#hotato-load) | Run a declared workload (closed concurrency or open arrival rate, with stages that ramp) and judge it against declared SLOs. |
 | [`mock`](#hotato-mock) | a local mock server for the tools your agent calls during a simulated call |
 | [`models`](#hotato-models) | list or pull local model weights (an Ollama model, Kokoro voices, Whisper) |
@@ -45,14 +45,14 @@ that reach a voice platform need the credentials `hotato connect` stores.
 | [`release`](#hotato-release) | compare two releases from the registry per dimension (hotato release compare) |
 | [`scenario`](#hotato-scenario) | write a starter conversation-test, generate a scenario suite from a prompt or transcripts, or validate test files |
 | [`simulate`](#hotato-simulate) | Render a hotato.scenario.v1 file with a DETERMINISTIC scripted caller into one or more hotato.conversation.v1 artifacts, each labelled origin=simulated (neve... |
-| [`suite`](#hotato-suite) | run a suite.v1 of conversation-tests and write a per-dimension report |
+| [`suite`](#hotato-suite) | run a suite.v1 of conversation-tests offline against mock agents and write a per-dimension report |
 | [`ui`](#hotato-ui) | Open the console on this machine. |
 
 <a id="hotato-connect"></a>
 
 ## hotato connect
 
-Capture a voice stack's API credentials ONCE, run a lightweight live auth check (list one recent call, unless --no-verify), and store them in ~/.hotato/connections.json with file mode 0600. The credentials stay on this machine and are sent only to the vendor's own API, never to Hotato. After connecting, `hotato scan --from STACK` needs no --api-key. Connectable stacks are the vendor-hosted-recording ones (vapi, retell, twilio, telnyx, bland, elevenlabs, synthflow, millis, cartesia); LiveKit/Pipecat are capture-in-your-infra (use `hotato connect --setup livekit`).
+Capture a voice stack's API credentials ONCE, run a lightweight live auth check (list one recent call, unless --no-verify), and store them in ~/.hotato/connections.json with file mode 0600. The credentials stay on this machine and are sent only to the vendor's own API, never to Hotato. After connecting, `hotato scan --from STACK` needs no --api-key. Connectable stacks are the vendor-hosted-recording ones (vapi, twilio, retell, telnyx, bland, elevenlabs, synthflow, millis, cartesia, ultravox, vocode, daily, plivo, genesys, amazon-connect, dialogflow-cx, kore); LiveKit/Pipecat are capture-in-your-infra (use `hotato connect --setup livekit`).
 
 Arguments: `stack`.
 
@@ -60,8 +60,8 @@ Flags: `--api-key`, `--account-sid`, `--auth-token`, `--model-id`, `--agent-id`,
 
 Exit codes:
 
-- `0`: credentials stored (0600); a live auth check ran when the stack supports it
-- `2`: usage error, missing credentials, or a failed auth check (nothing stored)
+- `0`: credentials stored (0600), including when the probe was skipped or inconclusive; with --setup, recording instructions printed instead
+- `2`: usage error, missing credentials or authentication rejected (HTTP 401/403)
 
 Example:
 
@@ -73,13 +73,13 @@ hotato connect vapi
 
 ## hotato contract
 
-Failure-contract tooling: create a self-contained <id>.hotato bundle from a real call moment (audio, frame evidence, an input-health report, a shareable card, and a CI policy), verify a directory of contracts for CI, inspect one, and pack/unpack the bundle as a single portable archive. See docs/CONTRACTS.md.
+Failure-contract tooling: create a self-contained <id>.hotato bundle from a real call moment (audio, frame evidence, an input-health report, a shareable card, and a CI policy) or verify a directory of contracts for CI. Use pin --inspect, --pack or --unpack for saved bundles. See docs/CONTRACTS.md.
 
-Subcommands: `contract create`, `contract verify`, `contract inspect`, `contract pack`, `contract unpack`.
+Subcommands: `contract create`, `contract verify`.
 
 Exit codes:
 
-- `2`: no subcommand given (see hotato contract create/verify/inspect/pack/unpack --help)
+- `2`: no subcommand given (see hotato contract create --help or hotato contract verify --help)
 
 Example:
 
@@ -97,7 +97,7 @@ Subcommands: `record render`, `record verify`.
 
 Exit codes:
 
-- `2`: no subcommand given (see hotato record render/verify --help)
+- `2`: no subcommand given (see hotato record render --help or hotato record verify --help)
 
 Example:
 
@@ -109,17 +109,17 @@ hotato record render result.json --all --out records
 
 ## hotato check
 
-Check one call recording, or every recording in a folder, with zero config. A folder prints one verdict line per call and a one-line summary, and writes the same folder report as hotato scan DIRECTORY. A two-channel recording (caller on one channel, agent on the other) runs the deterministic whole-call scanner: barge-in, talk-over, dead air, and latency incidents with timestamps and measured magnitudes, byte-identical on every run. A mono recording is analyzed best-effort: silence timing (dead air, latency gaps) with a measured confidence per finding; talk-over and barge-in attribution comes from a two-channel export. WAV reads natively (PCM, mu-law, A-law, 24-bit and float included); FLAC, Ogg, Opus, MP3 and M4A convert through ffmpeg when it is on PATH. Writes one self-contained HTML report (waveform + incident markers + per-incident cards) under hotato-output/, named by the content-derived autopsy id. est. cost lines render only with --cost-config; hotato ships no default dollar figure. With --trace voice_trace.jsonl (a hotato.voice_trace.v1 file) the report draws the trace as an extra row on the same time scale and each incident the spans fall near gets a trace_evidence sentence: when a TTS cancel was requested against the caller onset and how long audio took to stop, or the tool-call and first-token time inside a gap. Only what the spans show; no cause is named. Offline; no audio leaves the machine.
+Check one call recording, or every recording in a folder, with zero config. A folder prints one verdict line per call and a one-line summary, and writes the same folder report as hotato scan DIRECTORY. A two-channel recording (caller on one channel, agent on the other) runs the deterministic whole-call scanner: barge-in, talk-over, dead air, and latency incidents with timestamps and measured magnitudes, byte-identical on every run. A mono recording is analyzed best-effort: silence timing (dead air, latency gaps) with a measured confidence per finding; talk-over and barge-in attribution comes from a two-channel export. WAV reads natively (PCM, mu-law, A-law, 24-bit and float included); FLAC, Ogg, Opus, MP3 and M4A convert through ffmpeg when it is on PATH. Writes one self-contained HTML report (waveform + incident markers + per-incident cards, with a clip of the call audio for listening) to hotato-output/local/listen-<id>.html, marked as containing audio and not for sharing. To send a call to engineering use --handoff: handoff-<id>.html and .json under hotato-output/, always without audio, file name, local path or transcript. --include-audio writes a labelled contains-audio report on purpose. est. cost lines render only with --cost-config; hotato ships no default dollar figure. With --trace voice_trace.jsonl (a hotato.voice_trace.v1 file) the report draws the trace as an extra row on the same time scale and each incident the spans fall near gets a trace_evidence sentence: when a TTS cancel was requested against the caller onset and how long audio took to stop, or the tool-call and first-token time inside a gap. Only what the spans show; no cause is named. With --rank, --top limits the candidates (10 by default, 0 for all); --trust-only --diarize checks mono separation. On a whole-call check, --otel exports findings as OTLP spans. For a local scored report, check WAV --otel FILE --out report.html reads an OpenTelemetry trace instead. Scoring runs offline; hotato connects only to services you configure.
 
 Arguments: `recording`.
 
-Flags: `--fail-on`, `--demo`, `--cost-config`, `--otel`, `--otel-endpoint`, `--trace`, `--caller-channel`, `--agent-channel`, `--no-audio`, `--stack`, `--platform`, `--from`, `--agent-id`, `--call-id`, `--format`, `--brief`, `--onset`, `--expect`, `--max-talk-over`, `--max-time-to-yield`, `--out`, `--trust-only`, `--rank`, `--all`, `--explain`, `--diagnose`, `--fix-plan`, `--assistant-id`, `--config`, `--dump-frames`, `--embed-audio`, `--no-fail`.
+Flags: `--fail-on`, `--demo`, `--cost-config`, `--otel`, `--otel-endpoint`, `--trace`, `--caller-channel`, `--agent-channel`, `--handoff`, `--no-call-id`, `--include-audio`, `--embed-audio`, `--no-audio`, `--stack`, `--platform`, `--from`, `--agent-id`, `--call-id`, `--format`, `--brief`, `--verbose`, `--caller`, `--agent`, `--aligned`, `--onset`, `--expect`, `--max-talk-over`, `--max-time-to-yield`, `--out`, `--trust-only`, `--rank`, `--all`, `--explain`, `--diagnose`, `--fix-plan`, `--assistant-id`, `--config`, `--dump-frames`, `--score-yield`, `--no-fail`, `--min-gap`, `--top`, `--state`, `--diarize`, `--diarizer`, `--egress-opt-in`.
 
 Exit codes:
 
-- `0`: the recording was analyzed (incidents listed, possibly zero, and the report written), or the no-argument quick start was printed
-- `1`: with --fail-on LEVEL, an incident at or above that level (critical, or warning) was found
-- `2`: usage error or unusable input (an unreadable file, a bad --cost-config, a FLAC/Ogg/Opus/mp3/m4a with no ffmpeg on PATH, or a two-channel recording the input-health gate refuses -- identical channels or a silent channel, the same gate, reason and next step hotato check --trust-only applies), or, on a FOLDER with --fail-on, any file that could not be analysed (named on stderr), even when the others are clean
+- `0`: the recording was analyzed (incidents listed, possibly zero, and the report written), scoring completed with --no-fail (recordings not judged are named on stderr), or the no-argument quick start was printed
+- `1`: with --fail-on LEVEL, an incident at or above that level (critical or warning) was found; check WAV with --out (HTML, Markdown or CSV) or --onset failed its score (default expectation: yield); or --explain produced an attribution or refusal
+- `2`: usage error or unusable input (an unreadable file, a bad --cost-config, a FLAC/Ogg/Opus/mp3/m4a with no ffmpeg on PATH, or a two-channel recording the input-health gate refuses -- identical channels or a silent channel, as in hotato check --trust-only), cross-channel leakage when gating a verdict, a recording not clear enough to judge in which nothing was found (the report is still written; with --fail-on, nothing at that level) or which passed its --onset or --out score, or, on a FOLDER with --fail-on, any file that could not be analysed or judged (named on stderr), even when the others are clean
 
 Example:
 
@@ -132,11 +132,11 @@ hotato check --demo --platform vapi
 
 ## hotato pin
 
-Turn one autopsy incident into a portable .hotato failure contract through the existing contract machinery. The ref is the id hotato check prints: apx-<12hex>#<rank> for one incident, or apx-<12hex> for the call's top critical incident. Resolution is offline, from the persisted autopsy envelope (autopsy-<id>.json under ./hotato-output/, or --from DIR), and the source recording's CURRENT bytes must still hash to the pinned id -- a changed file refuses rather than pinning a different call. BARGE-IN and TALK-OVER incidents pin (default --expect yield: the caller held the floor; pass --expect hold when the agent was right to keep talking); a mono-derived incident refuses because contracts require the two-channel deterministic path. Every refusal exits 2 with the reason and leaves no artifact.
+Turn one autopsy incident into a portable .hotato failure contract through the existing contract machinery. The ref is the id hotato check prints: apx-<12hex>#<rank> for one incident, or apx-<12hex> for the call's top critical barge-in or talk-over. Resolution is offline, from the persisted autopsy envelope (autopsy-<id>.json under ./hotato-output/, or --from DIR), and the source recording's CURRENT bytes must still hash to the pinned id -- a changed file refuses rather than pinning a different call. BARGE-IN and TALK-OVER incidents pin (default --expect yield: the caller held the floor; pass --expect hold when the agent was right to keep talking); a mono-derived incident refuses because contracts require the two-channel deterministic path. Every refusal exits 2 with the reason and leaves no artifact.
 
 Arguments: `ref`.
 
-Flags: `--from`, `--out`, `--expect`, `--id`, `--reviewer`, `--max-time-to-yield`, `--max-talk-over`, `--force`, `--format`, `--brief`, `--stereo`, `--caller`, `--agent`, `--onset`, `--promote`, `--inspect`, `--pack`, `--unpack`.
+Flags: `--from`, `--out`, `--expect`, `--id`, `--reviewer`, `--max-time-to-yield`, `--max-talk-over`, `--force`, `--format`, `--brief`, `--stereo`, `--caller`, `--agent`, `--aligned`, `--onset`, `--promote`, `--inspect`, `--pack`, `--unpack`.
 
 Exit codes:
 
@@ -153,7 +153,7 @@ hotato pin apx-cc33f46fad58
 
 ## hotato scan
 
-Two modes. hotato scan --stereo WAV walks the caller and agent VAD activity tracks across the WHOLE recording and lists candidate turn-taking moments as timing facts: overlap onsets (the caller became active while the agent was active, with the overlap length and whether the agent went silent), agent starts during caller activity, and long response gaps after the caller finished. Candidates are timing events, not intent: this tool cannot know whether a caller sound was 'mhm' or 'stop'. You decide the expected behavior and label the moment with hotato pin. Long files are read in a windowed pass. hotato scan DIRECTORY runs the autopsy engine over every recording in the folder (stereo deterministic, mono best-effort, unreadable files refused with the reason) and writes the folder health report: the Voice Stability Score, which is the measured share of calls with no critical incidents times 100 (no weights, nothing else blended in), the per-category breakdown with worst measured magnitudes, and the worst-calls ranking linking to each call's own autopsy report, plus a machine-readable summary envelope and a run-over-run trend strip when prior envelopes exist. With --against PREVIOUS the folder run is also a build-vs-build gate: calls are matched by file name and each call's critical incidents are judged worse, better or same against the earlier run (--fail-on-worse exits 1 on any worse). Offline; no accuracy percentage anywhere.
+hotato scan --stereo WAV walks the caller and agent VAD activity tracks across the WHOLE recording and lists candidate turn-taking moments as timing facts: overlap onsets (the caller became active while the agent was active, with the overlap length and whether the agent went silent), agent starts during caller activity, and long response gaps after the caller finished. Candidates are timing events, not intent: this tool cannot know whether a caller sound was 'mhm' or 'stop'. You decide the expected behavior and label the moment with hotato pin. Long files are read in a windowed pass. hotato scan DIRECTORY runs the autopsy engine over every recording in the folder (stereo deterministic, mono best-effort, unreadable files refused with the reason) and writes the folder health report: the Voice Stability Score, which is the measured share of calls with no critical incidents times 100 (no weights, nothing else blended in), the per-category breakdown with worst measured magnitudes, and the worst-calls ranking linking to each call's own autopsy report, plus a machine-readable summary envelope and a run-over-run trend strip when prior envelopes exist. With --against PREVIOUS the folder run is also a build-vs-build gate: calls are matched by file name and each call's critical incidents are judged worse, better or same against the earlier run (--fail-on-worse exits 1 on any worse). These modes are offline. hotato scan --from STACK downloads recent recordings (default: --since 7d --limit 100) and reports on the folder. There is no accuracy percentage anywhere.
 
 Arguments: `directory`.
 
@@ -163,7 +163,7 @@ Exit codes:
 
 - `0`: scanned: one recording's candidate moments were listed (with or without candidates; the count is reported), or a directory's folder health report was written (refused files listed with their reasons, never scored)
 - `1`: folder mode with --against and --fail-on-worse: at least one call is worse than in the earlier run
-- `2`: usage error, unreadable input (--stereo mode), a directory with no call recordings, or an unusable --against (not a scan envelope or folder, or no call matches by file name)
+- `2`: usage error, unreadable input (--stereo mode), a directory with no call recordings, failed or empty platform pull, or an unusable --against (not a scan envelope or folder, or no call matches by file name)
 
 Example:
 
@@ -198,7 +198,7 @@ hotato analyze ./recordings
 
 hotato prove composes the checks you already ran -- one lane per flag -- into ONE portable proof, headlined by the CLAIM SCOPE the evidence actually supports: contracts alone re-score the stored clip, so the text opens with '(FROZEN CLIP): ... it did not test your agent' (add --replay-agent to test the agent; proof.json marks the lane mode frozen or replay) and proof.md reads 'Captured Evidence (FROZEN CLIP)', a suite/gauntlet run as 'Test Suite', and a before/after lane reaches 'Candidate Revision' (or 'Deployed Revision') only when you also bind the candidate identity via --candidate-config-hash and --provider (plus --deployment-id). It never claims more than the lanes support. Each flag activates one lane: --contracts re-scores a directory of hotato contracts through contract verify's own logic; --suite runs a suite.v1 of conversation-tests through the suite runner; --before/--after scores the battery rollup (with its --min-n refusal); --gauntlet runs the bundled deterministic stress suite. It adds no new scoring engine: every number here is one contract verify / suite run / verify / gauntlet already measures. The verdict is FAIL-CLOSED: overall pass only when EVERY activated lane passed; any failed or regressed lane is a fail; a refused or inconclusive lane (with none failed) is inconclusive and exits non-zero, so CI never reads 'could not tell' as green. Zero activated lanes is a usage error: a proof of nothing is refused, not an empty pass. It writes proof.json (schema hotato.proof.v1) + proof.md; the proof carries verdicts, counts, relative input names, and sha256 digests only (no transcript text, no audio bytes, no absolute paths), plus a content_id computed over the canonical JSON without the content_id field, so the same inputs under a pinned SOURCE_DATE_EPOCH regenerate the same address.
 
-Flags: `--contracts`, `--replay-agent`, `--replay-out`, `--replay-pace`, `--replay-allow-remote`, `--variants`, `--variants-seed`, `--suite`, `--agent`, `--before`, `--after`, `--min-n`, `--gauntlet`, `--candidate-config-hash`, `--provider`, `--deployment-id`, `--name`, `--out`, `--junit`, `--contracts-result`, `--contracts-junit`, `--step-summary`, `--pr-comment`, `--format`, `--brief`, `--badge`, `--url`, `--candidate`, `--tolerances`, `--onset`, `--before-onset`, `--after-onset`, `--expect`.
+Flags: `--contracts`, `--replay-agent`, `--replay-out`, `--replay-pace`, `--replay-allow-remote`, `--replay-max-calls`, `--variants`, `--variants-seed`, `--noise`, `--suite`, `--agent`, `--before`, `--after`, `--min-n`, `--gauntlet`, `--candidate-config-hash`, `--provider`, `--deployment-id`, `--name`, `--out`, `--junit`, `--contracts-result`, `--contracts-junit`, `--step-summary`, `--pr-comment`, `--format`, `--brief`, `--before-caller`, `--before-agent`, `--after-caller`, `--after-agent`, `--aligned`, `--badge`, `--url`, `--candidate`, `--tolerances`, `--onset`, `--before-onset`, `--after-onset`, `--expect`.
 
 Exit codes:
 
@@ -216,7 +216,7 @@ hotato prove --contracts contracts
 
 ## hotato describe
 
-Walk this CLI's own argparse structure and emit a generated CAPABILITY MANIFEST: every subcommand's name, purpose, argument list (name, type, required, default, help), and documented exit codes, plus the tool version and the two schema URLs (envelope, error). One call for an agent to learn the whole CLI instead of scraping --help across every subcommand. Generated straight from the parser, so it can never drift from the real flags. Pure and deterministic: same input, same output, every time.
+Walk this CLI's own argparse structure and emit a generated CAPABILITY MANIFEST: every subcommand's name, purpose, argument list (name, type, required, default, help), and documented exit codes, plus the tool version and the schema URLs (envelope v1/v2, error). One call for an agent to learn the whole CLI instead of scraping --help across every subcommand. Generated straight from the parser, so it can never drift from the real flags. Pure and deterministic: same input, same output, every time.
 
 Flags: `--format`.
 
@@ -261,7 +261,7 @@ Subcommands: `pr comment`.
 
 Exit codes:
 
-- `2`: no subcommand given (see hotato pr create --help or hotato pr comment --help)
+- `2`: no subcommand given (see hotato pr comment --help)
 
 Example:
 
@@ -275,13 +275,13 @@ hotato pr comment result.json --out pr-report.md
 
 Replay the same pinned calls (and optionally the same caller variants) against two agent versions and report the pass-rate difference with a confidence interval. Also reachable as `hotato prove --ab ...`.
 
-Flags: `--contracts`, `--agent-a`, `--agent-b`, `--variants`, `--variants-seed`, `--confidence`, `--out`, `--replay-pace`, `--replay-allow-remote`, `--fail-on-worse`, `--format`.
+Flags: `--contracts`, `--agent-a`, `--agent-b`, `--variants`, `--variants-seed`, `--noise`, `--confidence`, `--out`, `--handoff`, `--replay-pace`, `--replay-allow-remote`, `--replay-max-calls`, `--fail-on-worse`, `--format`.
 
 Exit codes:
 
-- `0`: pass
-- `1`: a check failed
-- `2`: refused: bad input or a missing extra
+- `0`: compared (not a gate by default)
+- `1`: B is worse with --fail-on-worse
+- `2`: unusable input
 
 Example:
 
@@ -299,9 +299,9 @@ Subcommands: `cloud serve`, `cloud push`, `cloud admin`.
 
 Exit codes:
 
-- `0`: pass
-- `1`: a check failed
-- `2`: refused: bad input or a missing extra
+- `0`: completed
+- `1`: rejected upload or account check finding
+- `2`: usage or operational error
 
 Example:
 
@@ -321,9 +321,9 @@ Flags: `--for`, `--format`.
 
 Exit codes:
 
-- `0`: pass
-- `1`: a check failed
-- `2`: refused: bad input or a missing extra
+- `0`: ready
+- `1`: a requirement for --for is missing
+- `2`: invalid request
 
 Example:
 
@@ -341,9 +341,9 @@ Subcommands: `dtmf decode`.
 
 Exit codes:
 
-- `0`: pass
-- `1`: a check failed
-- `2`: refused: bad input or a missing extra
+- `0`: decoded and any expectation matched
+- `1`: digits did not match --expect
+- `2`: bad input
 
 Example:
 
@@ -361,9 +361,8 @@ Flags: `--from-prompt`, `--from-call`, `--describe`, `--from-dataset`, `--tools`
 
 Exit codes:
 
-- `0`: pass
-- `1`: a check failed
-- `2`: refused: bad input or a missing extra
+- `0`: generated scenarios
+- `2`: bad input or generation failed
 
 Example:
 
@@ -376,7 +375,7 @@ hotato generate --from-prompt agent-prompt.txt --out tests
 
 ## hotato import
 
-Read a vendor's exported tests (a file or directory you already hold: the default, offline) or fetch them with --api using your own key from the vendor's environment variable, and write them as the files today's commands run: one scenario per test under scenarios/ (hotato simulate), one conversation-test per test under tests/ listed in suite.json (hotato suite run), the test's success criteria as a rubrics file under checks/ (hotato judge run --rubrics), persona files under personas/ (hotato simulate --persona), vendor regex and exact-text checks in assertions.json (hotato judge assert) and model-judged metrics in rubrics.json (hotato judge run). Every source field with no hotato equivalent is listed in import-report.json with its value and the reason; nothing is dropped silently. A test with no success condition is written under incomplete/ with the reason. Field maps: docs/IMPORT.md.
+Read a vendor's exported tests (a file or directory you already hold: the default, offline) or fetch them with --api using your own key from the vendor's environment variable, and write them as the files today's commands run: one scenario per test under scenarios/ (hotato simulate), one conversation-test per test under tests/ listed in suite.json (hotato suite run), the test's success criteria as a rubrics file under checks/ (hotato judge run --rubrics), persona files under personas/ (hotato simulate --persona), vendor regex and exact-text checks in assertions.json (hotato judge assert) and model-judged metrics in rubrics.json (hotato judge run). Every source field with no hotato equivalent is listed in import-report.json with its value and the reason; nothing is dropped silently. A test with no success condition is written under incomplete/ with the reason. A source that describes the caller but gives no words for it becomes a scenario with an empty opening line, and the output names the file and field to fill. hotato suite run is offline and never contacts your agent; hotato check CALL.wav and hotato simulate --chat do test it. Field maps: docs/IMPORT.md.
 
 Arguments: `vendor`, `file`.
 
@@ -400,13 +399,12 @@ hotato import vapi --api --id SUITE_ID
 
 Each round a proposer (your coding agent via cmd:, the local model, or a value sweep) suggests a changed config; the suite runs against it; the better one is kept. Writes improve.patch and the best file; your config and your vendor are never written.
 
-Flags: `--contracts`, `--config`, `--agent`, `--proposer`, `--rounds`, `--variants`, `--variants-seed`, `--out`, `--replay-pace`, `--format`.
+Flags: `--contracts`, `--config`, `--agent`, `--proposer`, `--rounds`, `--variants`, `--variants-seed`, `--noise`, `--out`, `--replay-pace`, `--format`.
 
 Exit codes:
 
-- `0`: pass
-- `1`: a check failed
-- `2`: refused: bad input or a missing extra
+- `0`: loop completed, whether or not it improved
+- `2`: unusable input or unavailable model
 
 Example:
 
@@ -420,13 +418,12 @@ hotato improve --contracts contracts --config agent.json --agent 'cmd:python age
 
 Parses a platform webhook payload for the call id or recording locator, fetches the dual-channel recording the way `hotato scan --from` does and lists candidate turn-taking moments. Discovery, never a verdict: promote a candidate with `hotato pin`. You own the trigger (a webhook handler or a cron). Docs: docs/INGEST.md.
 
-Flags: `--stack`, `--event`, `--call-id`, `--recording-sid`, `--allow-mono`, `--caller-channel`, `--agent-channel`, `--top`, `--min-gap`, `--format`, `--out`, `--stereo`, `--caller`, `--agent`, `--keep`.
+Flags: `--stack`, `--event`, `--call-id`, `--recording-sid`, `--allow-mono`, `--caller-channel`, `--agent-channel`, `--top`, `--min-gap`, `--format`, `--out`, `--stereo`, `--caller`, `--agent`, `--aligned`, `--keep`.
 
 Exit codes:
 
-- `0`: pass
-- `1`: a check failed
-- `2`: refused: bad input or a missing extra
+- `0`: listed candidates (possibly none)
+- `2`: unusable input, fetch error or unscorable recording
 
 Example:
 
@@ -438,19 +435,20 @@ hotato ingest --stack vapi --event payload.json
 
 ## hotato judge
 
-Model-judged rubrics (task completion, hallucination against a knowledge file, sentiment) and deterministic assertions on a transcript. model-judged (non-deterministic): kept apart from the timing verdicts of `hotato check`.
+Measure WER and CER from text, check deterministic assertions or run model-judged rubrics on a transcript. Rubrics (task completion, hallucination against a knowledge file, sentiment) are model-judged (non-deterministic): kept apart from the timing verdicts of `hotato check`.
 
-Subcommands: `judge run`, `judge packs`, `judge calibrate`, `judge assert`, `judge assert-packs`.
+Subcommands: `judge run`, `judge packs`, `judge calibrate`, `judge assert`, `judge assert-packs`, `judge accuracy`.
 
 Exit codes:
 
-- `0`: pass
-- `1`: a check failed
-- `2`: refused: bad input or a missing extra
+- `0`: completed (rubrics advisory by default)
+- `1`: assertion failure, gated rubric failure or accuracy limit missed
+- `2`: unusable input or judge unavailable
 
 Example:
 
 ```bash
+hotato judge accuracy --reference correct.txt --transcript heard.json --max-wer 0.1
 hotato judge run --pack task-completion --transcript call.json
 hotato judge run --pack hallucination --transcript call.json --knowledge policy.md
 ```
@@ -465,9 +463,9 @@ Subcommands: `load telephony`, `load caller`.
 
 Exit codes:
 
-- `0`: pass
-- `1`: a check failed
-- `2`: refused: bad input or a missing extra
+- `0`: limits held, or package verified (verify only)
+- `1`: run failed a declared limit
+- `2`: refused, inconclusive or failed verification
 
 Example:
 
@@ -485,9 +483,9 @@ Subcommands: `mock init`, `mock serve`, `mock calls`.
 
 Exit codes:
 
-- `0`: pass
-- `1`: a check failed
-- `2`: refused: bad input or a missing extra
+- `0`: completed
+- `1`: expected tool not called
+- `2`: bad input
 
 Example:
 
@@ -507,9 +505,8 @@ Subcommands: `models list`, `models pull`.
 
 Exit codes:
 
-- `0`: pass
-- `1`: a check failed
-- `2`: refused: bad input or a missing extra
+- `0`: listed or pulled models
+- `2`: bad input or unavailable model
 
 Example:
 
@@ -527,9 +524,9 @@ Subcommands: `monitor run`, `monitor test-alert`, `monitor pin`, `monitor promot
 
 Exit codes:
 
-- `0`: pass
-- `1`: a check failed
-- `2`: refused: bad input or a missing extra
+- `0`: completed or stopped
+- `1`: test alert delivery or cluster promotion failed
+- `2`: invalid configuration or unusable input
 
 Example:
 
@@ -547,9 +544,8 @@ Subcommands: `persona build`, `persona list`.
 
 Exit codes:
 
-- `0`: pass
-- `1`: a check failed
-- `2`: refused: bad input or a missing extra
+- `0`: listed choices or built a persona
+- `2`: unknown choice or bad input
 
 Example:
 
@@ -590,9 +586,8 @@ Subcommands: `release compare`.
 
 Exit codes:
 
-- `0`: pass
-- `1`: a check failed
-- `2`: refused: bad input or a missing extra
+- `0`: compared, even with an empty side
+- `2`: unusable input or registry
 
 Example:
 
@@ -610,9 +605,8 @@ Subcommands: `scenario init`, `scenario generate`, `scenario validate`.
 
 Exit codes:
 
-- `0`: pass
-- `1`: a check failed
-- `2`: refused: bad input or a missing extra
+- `0`: created or validated scenarios
+- `2`: bad input or generation failed
 
 Example:
 
@@ -625,7 +619,7 @@ hotato scenario validate tests
 
 ## hotato simulate
 
-Render a hotato.scenario.v1 file with a DETERMINISTIC scripted caller into one or more hotato.conversation.v1 artifacts, each labelled origin=simulated (never real, never merged into a real bucket). The render path is offline: no live agent, no TTS, no network. A SEEDED REPLAY is byte-identical (the produced transcript is content-hashed); different seeds differ only where the scenario allows (probabilistic backchannels). Each produced conversation is checked for faithfulness to its scenario -- a bad rendering is reported as SIMULATOR_INVALID, NEVER scored as an agent PASS/FAIL. --repetitions expands the variation matrix and reports Reliability (pass@1 / pass@k / pass^k); pass^k == pass@1 for this deterministic caller (zero variance by construction). No overall_score anywhere. --chat URL drives the same scripted turn plan at YOUR live chat agent over HTTP (localhost by default; --egress-opt-in for a non-local URL) and writes the timestamped transcript.
+Render a hotato.scenario.v1 file with a DETERMINISTIC scripted caller into one or more hotato.conversation.v1 artifacts, each labelled origin=simulated (never real, never merged into a real bucket). The render path is offline: no live agent, no TTS, no network. A SEEDED REPLAY is byte-identical (the produced transcript is content-hashed); different seeds differ only where the scenario allows (probabilistic backchannels). Each produced conversation is checked for faithfulness to its scenario -- a bad rendering is reported as SIMULATOR_INVALID, NEVER scored as an agent PASS/FAIL. Offline scenarios may declare tool_call and state assertions, measured from the simulated trace and mock_backend. --repetitions expands the variation matrix and reports Reliability (pass@1 / pass@k / pass^k); pass^k == pass@1 for this deterministic caller (zero variance by construction). No overall_score anywhere. --chat URL drives the same scripted turn plan at YOUR live chat agent over HTTP (localhost by default; --egress-opt-in for a non-local URL) and writes the timestamped transcript.
 
 Arguments: `scenario`.
 
@@ -633,9 +627,9 @@ Flags: `--list`, `--init`, `--example`, `--force`, `--matrix`, `--conversation-t
 
 Exit codes:
 
-- `0`: pass
-- `1`: a check failed
-- `2`: refused: bad input or a missing extra
+- `0`: simulation validated or chat completed
+- `1`: invalid simulation or scored matrix failure
+- `2`: bad input, missing extra, refused egress or withheld verdict
 
 Example:
 
@@ -647,15 +641,15 @@ hotato simulate --example --out ./sim
 
 ## hotato suite
 
-run a suite.v1 of conversation-tests and write a per-dimension report
+run a suite.v1 of conversation-tests offline against mock agents and write a per-dimension report
 
 Subcommands: `suite run`.
 
 Exit codes:
 
-- `0`: pass
-- `1`: a check failed
-- `2`: refused: bad input or a missing extra
+- `0`: scored without failure
+- `1`: a test failed
+- `2`: unusable input, withheld verdict or no checks scored
 
 Example:
 
@@ -675,9 +669,9 @@ Flags: `--port`, `--dir`, `--host`, `--no-open`, `--demo`, `--watch`, `--no-stor
 
 Exit codes:
 
-- `0`: pass
-- `1`: a check failed
-- `2`: refused: bad input or a missing extra
+- `0`: completed
+- `1`: report rejected on import
+- `2`: unusable input or configuration
 
 Example:
 

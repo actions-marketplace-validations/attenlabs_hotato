@@ -541,8 +541,9 @@ def _battery_block(events: list, diagnoses: list, coverage: dict, funnel: bool) 
             "This battery fails on both axes at once: it missed a genuine "
             "interruption AND it false-stopped on a backchannel. No single "
             "sensitivity threshold can fix both; turning it up for one makes "
-            "the other worse. The fix class is discrimination (engagement "
-            "control), not a threshold."
+            "the other worse. Where the platform has it, require a minimum "
+            "number of words before an interruption counts, then re-run both "
+            "calls."
         )
     elif not failing:
         finding, decision = None, "no_failures"
@@ -570,7 +571,7 @@ def _battery_block(events: list, diagnoses: list, coverage: dict, funnel: bool) 
             notes = (
                 "At least one failure maps cleanly to a single setting and the "
                 "battery contains the passing opposite-risk fixture to verify "
-                "a one-step change. See hotato plan."
+                "a one-step change. See hotato check --fix-plan RESULT.json."
             )
         else:
             finding, decision = None, "needs_instrumentation"
@@ -857,7 +858,7 @@ def _require_fleet_member(env, name: str) -> None:
     )
     if not ok:
         raise ValueError(
-            f"--fleet member {name!r} is not a hotato run or investigate "
+            f"--fleet member {name!r} is not a run or investigate "
             "envelope JSON (need tool=hotato with an events list, or a "
             "kind=investigate envelope). Fix or remove it and re-run."
         )
@@ -876,7 +877,7 @@ def scan_fleet(source_dir: str) -> dict:
     if not os.path.isdir(source_dir):
         raise ValueError(
             f"--fleet {source_dir!r} is not a directory. Point it at a folder "
-            "of hotato run/investigate envelope JSON files (one per run)."
+            "of run/investigate envelope JSON files (one per run)."
         )
     names = sorted(
         n for n in os.listdir(source_dir)
@@ -900,7 +901,7 @@ def render_fleet_text(result: dict) -> str:
     """The cross-run cluster report, human-readable and ranked by count."""
     clusters = result.get("clusters") or []
     lines = [
-        f"hotato diagnose --fleet {result.get('source_dir')}",
+        f"hotato check --diagnose --fleet {result.get('source_dir')}",
         f"  scanned {result['envelopes_scanned']} envelope(s), "
         f"{result['failures']} failure(s), {len(clusters)} cluster(s)",
     ]

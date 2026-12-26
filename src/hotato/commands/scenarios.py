@@ -16,8 +16,9 @@ import sys
 from . import Command
 
 _EXIT = (
-    "Exit codes: 0 done / suite passed; 1 a test failed (suite run); "
-    "2 unusable input, or no local model reachable when one is needed."
+    "Exit codes: 0 done / no check failed; 1 a test failed (suite run); "
+    "2 unusable input, no check scored (suite run), or no local model reachable when one is "
+    "needed."
 )
 
 
@@ -365,7 +366,9 @@ def _suite_configure(p: argparse.ArgumentParser) -> None:
         "run", help="run a suite.yaml of conversation-tests (scenario-driven tests execute "
                     "offline through the deterministic simulator)")
     r.add_argument("suite_file", metavar="suite.yaml", help="the suite.v1 file to run")
-    r.add_argument("--agent", required=True, metavar="ID", help="agent_id under test")
+    r.add_argument("--agent", default=None, metavar="ID",
+                   help="required: a name for your agent, written on the report as a label; "
+                        "suite run is offline and never contacts an agent")
     r.add_argument("--release", default=None, metavar="ID",
                    help="release id to record the runs under (default '<agent>@<suite_id>')")
     r.add_argument("--parallel", type=int, default=None, metavar="N",
@@ -388,6 +391,13 @@ def _suite_run(args) -> int:
     from .. import errors as _errors
     from .. import suite_run as SR
 
+    if not args.agent:
+        raise ValueError(
+            "suite run needs --agent ID: any name for your agent, written on the report as a "
+            f"label, for example: hotato suite run {args.suite_file} --agent my-agent. It does "
+            "not contact the agent: the suite plays offline against each scenario's mock agent. "
+            "To test a running agent: hotato simulate SCENARIO --chat URL; to check a call you "
+            "recorded: hotato check CALL.wav")
     suite_doc, base_dir = SR.load_suite_file(args.suite_file)
     reg = None
     if not args.no_registry:
@@ -428,11 +438,15 @@ def _suite_run(args) -> int:
 COMMANDS = [
     Command(
         name="scenario",
+        exit_codes=((0, "created or validated scenarios"),
+                    (2, "bad input or generation failed")),
         help="write a starter conversation-test, generate a scenario suite from a prompt or "
              "transcripts, or validate test files",
         configure=_scenario_configure, run=_scenario_run, epilog=_EXIT),
     Command(
         name="generate",
+        exit_codes=((0, "generated scenarios"),
+                    (2, "bad input or generation failed")),
         help="write test scenarios from a system prompt, one sentence, a CSV/JSONL table or a "
              "failed call",
         configure=_generate_configure, run=_generate_run,
@@ -444,6 +458,10 @@ COMMANDS = [
                 "  hotato generate --from-call failed-call.json --out ./tests\n\n" + _EXIT)),
     Command(
         name="suite",
-        help="run a suite.v1 of conversation-tests and write a per-dimension report",
+        exit_codes=((0, "scored without failure"),
+                    (1, "a test failed"),
+                    (2, "unusable input, withheld verdict or no checks scored")),
+        help="run a suite.v1 of conversation-tests offline against mock agents and write a "
+             "per-dimension report",
         configure=_suite_configure, run=_scenario_run, epilog=_EXIT),
 ]

@@ -99,8 +99,8 @@ def test_every_kind_and_platform_without_live_config(name, platform):
         # A wait after the caller finished is pipeline time: the line says
         # so instead of naming a setting that does not exist.
         assert f["setting"] is None
-        assert "6.20 s" in f["why"] and "not a turn setting" in f["why"]
-        assert f["text"].startswith(f"change {platform}: no setting; ")
+        assert "6.20 s" in f["why"] and "rather than a turn setting" in f["why"]
+        assert f["text"].startswith(f"first setting to check ({platform}): no setting; ")
         return
     setting, direction, suggested = EXPECTED_DEFAULT[key]
     assert f["platform"] == platform
@@ -112,7 +112,7 @@ def test_every_kind_and_platform_without_live_config(name, platform):
     assert f["doc"].startswith(DOCS[platform])
     # one line, one statement, the measured number in the reason
     assert "\n" not in f["text"]
-    assert f["text"].startswith(f"change {platform}: ")
+    assert f["text"].startswith(f"first setting to check ({platform}): ")
     assert setting in f["text"]
     assert "from " not in f["text"].split(";")[0]
 
@@ -294,30 +294,33 @@ def _demo():
         "fd-01-missed-interruption.example.wav"))
 
 
+_IF = ' if the caller was interrupting, not saying "mm-hm" (listen at 2.00 s)'
+_TAIL = "; the audio shows that it kept going, not why, so this is the first setting to check"
+
+
 def test_check_demo_prints_one_change_line_per_platform(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOTATO_HOME", str(tmp_path))
     assert cli.main(["check", _demo(), "--platform", "vapi,retell",
                      "--platform", "livekit", "--platform", "pipecat"]) == 0
     out = capsys.readouterr().out
-    lines = [ln.strip() for ln in out.splitlines() if ln.strip().startswith("change ")]
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip().startswith("first setting to check ")]
     assert lines == [
-        "change vapi: lower stopSpeakingPlan.voiceSeconds to 0.1 s; talked over "
-        "the caller for 2.48 s without stopping, so the stop threshold is too high",
-        "change retell: raise interruption_sensitivity to 1.0, its maximum; talked "
-        "over the caller for 2.48 s without stopping, so the stop threshold is too high",
-        "change livekit: lower turn_handling.interruption.min_duration to 0.4 s; "
-        "talked over the caller for 2.48 s without stopping, so the stop threshold "
-        "is too high",
-        "change pipecat: lower VADParams.start_secs to 0.1 s; talked over the "
-        "caller for 2.48 s without stopping, so the stop threshold is too high",
+        "first setting to check (vapi): lower stopSpeakingPlan.voiceSeconds to 0.1 s" + _IF + "; "
+        "talked over the caller for 2.48 s without stopping"+_TAIL,
+        "first setting to check (retell): raise interruption_sensitivity to 1.0, its "
+        "maximum" + _IF + "; talked over the caller for 2.48 s without stopping"+_TAIL,
+        "first setting to check (livekit): lower turn_handling.interruption.min_duration "
+        "to 0.4 s" + _IF + "; talked over the caller for 2.48 s without stopping"+_TAIL,
+        "first setting to check (pipecat): lower VADParams.start_secs to 0.1 s" + _IF + "; talked "
+        "over the caller for 2.48 s without stopping"+_TAIL,
     ]
     report = [ln for ln in out.splitlines() if "report:" in ln][0].split()[-1]
     html = open(report).read()
     assert html.count('class="row fixline"') == 4
-    assert "Change this (Vapi).</b> Lower stopSpeakingPlan.voiceSeconds to 0.1 s" in html
+    assert "First setting to check (Vapi).</b> Lower stopSpeakingPlan.voiceSeconds to 0.1 s" in html
     # the persisted envelope stays the measured facts only
-    env = json.load(open(report[:-len(".html")] + ".json"))
+    env = json.load(open(os.path.join(os.path.dirname(os.path.dirname(report)), "autopsy-" + os.path.basename(report)[len("listen-"):-len(".html")] + ".json")))
     assert "fix" not in env["incidents"][0] and "fix_context" not in env
 
 
@@ -353,5 +356,55 @@ def test_check_with_out_keeps_the_fix_line(tmp_path, monkeypatch, capsys):
     out = tmp_path / "r.html"
     assert cli.main(["check", _demo(), "--platform", "pipecat",
                      "--out", str(out)]) == 0
-    assert "change pipecat: lower VADParams.start_secs" in capsys.readouterr().out
+    assert "first setting to check (pipecat): lower VADParams.start_secs" in capsys.readouterr().out
     assert 'data-platform="pipecat"' in out.read_text()
+
+
+@pytest.mark.parametrize("kind", ["talk-over", "latency-spike"])
+def test_a_pipecat_wait_names_the_strategy_that_has_it(kind):
+    """Pipecat's default turn detector has no user_speech_timeout."""
+    fix = fixline.fix_for(INCIDENTS[kind], "pipecat")
+    assert "user_speech_timeout" in fix["text"]
+    assert "only if the bot uses SpeechTimeoutUserTurnStopStrategy" in fix["text"]
+
+
+@pytest.mark.parametrize("kind", ["talk-over", "latency-spike"])
+def test_drawer_keeps_pipecat_condition(kind):
+    from hotato.autopsy_view import _fix_slot
+
+    fix = fixline.fix_for(INCIDENTS[kind], "pipecat")
+    slot = _fix_slot({"representative": {"fix": [fix]}})
+    assert "only if the bot uses SpeechTimeoutUserTurnStopStrategy" in slot
+    assert slot.lower().count("first setting to check") == 1
+
+
+def test_drawer_separates_platforms_even_at_live_limit():
+    from hotato.autopsy_view import _fix_slot
+
+    live = {"retell": {"config": {"interruption_sensitivity": 1}}}
+    fixes = fixline.fixes_for(INCIDENTS["barge-in"], fixline.PLATFORMS, live)
+    slot = _fix_slot({"representative": {"fix": fixes}})
+    assert slot.lower().count("first setting to check") == 1
+    lines = slot.split("<br>")
+    assert len(lines) == 4
+    assert "lower stopSpeakingPlan.voiceSeconds to 0.1 s (Vapi)" in lines[0]
+    assert "its maximum; no retell setting moves this further (Retell)" in lines[1]
+    assert "lower turn_handling.interruption.min_duration to 0.4 s (LiveKit)" in lines[2]
+    assert "lower VADParams.start_secs to 0.1 s (Pipecat)" in lines[3]
+
+
+def test_echo_and_short_sounds_are_not_proven_causes():
+    assert 'may' in fixline.fix_for(INCIDENTS['echo-suspected'], 'vapi')['why']
+    assert 'may' in fixline.fix_for(INCIDENTS['stopped-for-backchannel'], 'vapi')['why']
+
+
+def test_published_fix_advice_does_not_infer_a_cause():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    # the demo call's cut-in is at 2.00 s
+    advice = fixline.fix_for(dict(INCIDENTS['barge-in'], t_sec=2.0), 'vapi')['text']
+    for name in ('docs/FIX.md', 'docs/MIGRATE.md', 'examples/livekit-pytest/README.md', 'llms-full.txt'):
+        text = (root / name).read_text(encoding="utf-8")
+        assert 'so the stop threshold is too high' not in text, name
+        assert advice in text, name

@@ -14,13 +14,12 @@ import secrets
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
-from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session as DbSession
 
-from . import audit, export, oidc, redact, retention
+from . import audit, bounds, export, oidc, redact, retention, saml
 from . import db as m
-from .deps import AUDIT_ROLES, ROLES, csrf_guard, get_db, redirect, render, require_user
+from .deps import AUDIT_ROLES, ROLES, csrf_guard, get_db, owner_now, redirect, render, require_user
 
 router = APIRouter()
 ROLES_JIT = ("member", "viewer")
@@ -28,10 +27,10 @@ AUDIT_PAGE = 100
 
 
 def install(app) -> None:
-    """Routes and the two middlewares; the one call app.py makes."""
+    """Routes and the audit middleware; the one call app.py makes."""
     app.include_router(router)
     app.include_router(oidc.router)
-    app.add_middleware(oidc.SsoEnforceMiddleware, state_getter=lambda: app.state)
+    app.include_router(saml.router)
     app.add_middleware(audit.AuditMiddleware, state_getter=lambda: app.state)
 
 
@@ -46,8 +45,19 @@ def owner_org(org_id: str, user: m.User, db: DbSession) -> m.Org:
     return org
 
 
+def owner_change(request: Request, db: DbSession, org_id: str, user: m.User) -> m.Org:
+    """owner_org for a change that ends sessions, sets roles or makes a directory
+    token: it holds the workspace (deps.owner_now) before anything else is read, so
+    the locks are always taken in the same order."""
+    org = owner_org(org_id, user, db)
+    owner_now(request, db, org.id, user.id)
+    return org
+
+
 def _page(request: Request, db: DbSession, org: m.Org, user: m.User, status: int = 200,
           **extra):
+    if status >= 400:
+        db.rollback()       # lets go of the workspace (owner_change)
     conn = db.get(m.SsoConnection, org.id)
     domains = list(db.scalars(select(m.SsoDomain).where(m.SsoDomain.org_id == org.id)
                               .order_by(m.SsoDomain.created_at)))
@@ -105,6 +115,8 @@ def _identity_ctx(db: DbSession, org: m.Org) -> dict:
         auth=access.auth_policy(db, org.id), mfa_modes=access.MFA_MODES,
         scim_tokens=list(db.scalars(select(m.ScimToken).where(
             m.ScimToken.org_id == org.id).order_by(m.ScimToken.created_at.desc()))),
+        owner_ids=set(db.scalars(select(m.Membership.user_id).where(
+            m.Membership.org_id == org.id, m.Membership.role == "owner"))),
         scim_groups=list(db.scalars(select(m.ScimGroup).where(
             m.ScimGroup.org_id == org.id).order_by(m.ScimGroup.display_name))),
         roles=ROLES, new_scim_token=None,
@@ -135,6 +147,8 @@ NOTICES = {"retention": "Retention saved. The daily purge job applies it.",
                            "purge run redacts the ones stored before.",
            "redaction-off": "Redaction is off for transcripts stored from now on.",
            "sso": "SSO settings saved. Run Test sign-in next.",
+           "sso-moved": "SSO settings saved for the new provider. SSO is off and everyone it "
+                        "had signed in is signed out: run Test sign-in, then turn it on.",
            "sso-enabled": "SSO is on.", "sso-disabled": "SSO is off.",
            "sso-enforced": "SSO is required for the verified domains.",
            "sso-optional": "SSO is optional again.", "sso-removed": "SSO settings removed.",
@@ -218,8 +232,16 @@ def sso_save(org_id: str, request: Request, issuer: str = Form(""), client_id: s
         oidc.discover(st, iss, fresh=True)
     except oidc.SsoError as exc:
         return _page(request, db, org, user, 400, error=str(exc))
+    db.rollback()       # the provider may have taken its time: read again, with the lock
+    org = owner_change(request, db, org_id, user)
+    conn = db.get(m.SsoConnection, org.id, populate_existing=True)
+    if conn is None and not client_secret.strip():      # removed meanwhile
+        db.rollback()
+        return _page(request, db, org, user, 400,
+                     error="Enter the client secret the IdP gave the app.")
     changed = conn is None or conn.issuer != iss or conn.client_id != client_id \
         or bool(client_secret.strip())
+    moved = conn is not None and conn.issuer != iss
     if conn is None:
         conn = m.SsoConnection(org_id=org.id, issuer=iss, client_id=client_id)
         db.add(conn)
@@ -230,9 +252,12 @@ def sso_save(org_id: str, request: Request, issuer: str = Form(""), client_id: s
     if changed:   # a new IdP setup has to pass a test again before it is required
         conn.last_test_ok, conn.last_test_at, conn.last_test_detail = None, None, None
         conn.enforce = False
+    if moved:     # another provider: off until it passes a test, and nobody stays signed in
+        conn.enabled = False
+        oidc.end_sessions(db, org.id)
     conn.updated_at, conn.updated_by = m.utcnow(), user.id
     db.commit()
-    return _back(org, "sso", "sso")
+    return _back(org, "sso", "sso-moved" if moved else "sso")
 
 
 @router.post("/orgs/{org_id}/security/sso/test", dependencies=[Depends(csrf_guard)])
@@ -253,14 +278,18 @@ def sso_test(org_id: str, request: Request, user=Depends(require_user),
 @router.post("/orgs/{org_id}/security/sso/state", dependencies=[Depends(csrf_guard)])
 def sso_state(org_id: str, request: Request, action: str = Form(""),
               user=Depends(require_user), db: DbSession = Depends(get_db)):
-    org = owner_org(org_id, user, db)
     _need_sso()
+    org = owner_change(request, db, org_id, user)
     conn = db.get(m.SsoConnection, org.id)
     if conn is None:
         return _page(request, db, org, user, 400, error="Save the SSO settings first.")
     if action in ("enable", "enforce") and not conn.last_test_ok:
         return _page(request, db, org, user, 400,
                      error="Run Test sign-in and see it pass before turning SSO on.")
+    saml_is_on = ("SAML sign-on is on. Turn it off first: a workspace has one "
+                  "sign-on method.")
+    if action in ("enable", "enforce") and saml.active_here(db, org.id):
+        return _page(request, db, org, user, 400, error=saml_is_on)
     if action == "enforce" and not oidc.verified_domains(db, org.id):
         return _page(request, db, org, user, 400,
                      error="Verify at least one domain before requiring SSO.")
@@ -268,6 +297,7 @@ def sso_state(org_id: str, request: Request, action: str = Form(""),
         conn.enabled, notice = True, "sso-enabled"
     elif action == "disable":
         conn.enabled, conn.enforce, notice = False, False, "sso-disabled"
+        oidc.end_sessions(db, org.id)
     elif action == "enforce":
         conn.enabled, conn.enforce, notice = True, True, "sso-enforced"
     elif action == "unenforce":
@@ -275,17 +305,23 @@ def sso_state(org_id: str, request: Request, action: str = Form(""),
     else:
         raise HTTPException(400, "unknown action")
     conn.updated_at, conn.updated_by = m.utcnow(), user.id
-    db.commit()
+    try:
+        db.commit()
+    except saml.BothMethodsOn:      # SAML was turned on since the check above
+        db.rollback()
+        return _page(request, db, org, user, 400, error=saml_is_on)
     return _back(org, "sso", notice)
 
 
 @router.post("/orgs/{org_id}/security/sso/delete", dependencies=[Depends(csrf_guard)])
-def sso_delete(org_id: str, user=Depends(require_user), db: DbSession = Depends(get_db)):
-    org = owner_org(org_id, user, db)
+def sso_delete(org_id: str, request: Request, user=Depends(require_user),
+               db: DbSession = Depends(get_db)):
+    org = owner_change(request, db, org_id, user)
     conn = db.get(m.SsoConnection, org.id)
     if conn is not None:
         db.delete(conn)
-        db.commit()
+        oidc.end_sessions(db, org.id)
+    db.commit()
     return _back(org, "sso", "sso-removed")
 
 
@@ -328,6 +364,8 @@ def domain_delete(org_id: str, did: str, user=Depends(require_user),
                   db: DbSession = Depends(get_db)):
     org = owner_org(org_id, user, db)
     row = _domain(db, org, did)
+    if row.verified_domain:
+        oidc.forget_domain(db, org.id, row.verified_domain)
     db.delete(row)
     conn = db.get(m.SsoConnection, org.id)
     db.flush()
@@ -344,7 +382,9 @@ def audit_page(org_id: str, request: Request, before: Optional[int] = None,
                user=Depends(require_user), db: DbSession = Depends(get_db)):
     org = audit_org(org_id, user, db)
     rows = audit.entries(db, org.id, before_seq=before, limit=AUDIT_PAGE)
-    ok, n, problem = audit.verify(db, org.id)
+    bounds.check_rows(db, select(m.AuditEvent.seq).where(m.AuditEvent.org_id == org.id),
+                      request.app.state.settings.max_scan_rows, "audit verification")
+    ok, n, problem = audit.verify(db, org.id, limit=request.app.state.settings.max_scan_rows)
     older = rows[-1].seq if rows and rows[-1].seq > 1 else None
     rows = audit.views(db, rows)
     return render(request, "org_audit.html", user=user, sec_org=org, rows=rows, older=older,
@@ -359,15 +399,9 @@ def audit_download(org_id: str, fmt: str, request: Request, user=Depends(require
         raise HTTPException(404, "not found")
     stamp = m.utcnow().strftime("%Y%m%dT%H%M%SZ")
     media = "text/csv" if fmt == "csv" else "application/x-ndjson"
-    sessions = request.app.state.sessions
-
-    def lines():   # its own session: the request's closes before the body streams
-        with sessions() as s:
-            yield from audit.export_lines(s, org.id, fmt)
-
-    return StreamingResponse(lines(), media_type=media, headers={
-        "Content-Disposition": f'attachment; filename="hotato-audit-{org.id}-{stamp}.{fmt}"',
-        "Cache-Control": "private, no-store"})
+    budget = bounds.Budget(request.app.state.settings)
+    chunks = audit.export_lines(db, org.id, fmt, budget=budget)
+    return export.text_download(chunks, budget, media, f"hotato-audit-{org.id}-{stamp}.{fmt}")
 
 
 # ------------------------------------------------------------- bulk export
@@ -376,6 +410,8 @@ def audit_download(org_id: str, fmt: str, request: Request, user=Depends(require
 def data_export(org_id: str, request: Request, format: str = "jsonl", project: str = "",
                 audio: str = "", user=Depends(require_user), db: DbSession = Depends(get_db)):
     org = owner_org(org_id, user, db)
+    from .deps import ensure_not_deleting
+    ensure_not_deleting(org)
     if format not in export.FORMATS:
         raise HTTPException(400, "format: jsonl or csv")
     pids = None
@@ -383,10 +419,11 @@ def data_export(org_id: str, request: Request, format: str = "jsonl", project: s
         p = db.get(m.Project, project)
         if p is None or p.org_id != org.id:
             raise HTTPException(404, "not found")
+        ensure_not_deleting(org, p)
         pids = [p.id]
     fh, _counts = export.build(db, request.app.state.settings, org, fmt=format,
                                project_ids=pids, audio=audio == "1")
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    return StreamingResponse(export.stream(fh), media_type="application/zip", headers={
+    return export.Download(fh, media_type="application/zip", headers={
         "Content-Disposition": f'attachment; filename="hotato-export-{org.id}-{stamp}.zip"',
         "Cache-Control": "private, no-store"})

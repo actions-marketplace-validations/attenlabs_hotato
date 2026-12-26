@@ -30,6 +30,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.orm import Session as DbSession
 
+from .. import incident_actions as _rule
 from . import db as m
 from . import simrun, storage, turns
 from .deps import ProjectCtx, csrf_guard, get_db, project_ctx, redirect, render, require_user
@@ -124,6 +125,20 @@ def _kind(first_passed: Optional[bool]) -> Optional[str]:
     return EXPECTED_PASS if first_passed else KNOWN_FAILING
 
 
+def _first_measurement(runs) -> Optional[bool]:
+    for run in runs or []:
+        if run.get("error") or not run.get("verdicts"):
+            continue
+        v = run["verdicts"][0]
+        # Older rows encoded refusals in the explanation, not the error.
+        if str(v.get("explanation")).startswith(("not scorable:", "not judged:",
+                                                  "the bundle changed after it was pinned")):
+            continue
+        if v.get("verdict") in ("pass", "fail"):
+            return v["verdict"] == "pass"
+    return None
+
+
 def first_results(db: DbSession, project_id: str) -> Dict[str, bool]:
     """pin id (the test-set item's id) -> whether that pin's FIRST recorded result passed:
     expected-pass (True) or known-failing (False). Read from the kind stored on the pin; a pin
@@ -137,19 +152,21 @@ def first_results(db: DbSession, project_id: str) -> Dict[str, bool]:
         iid: kind == EXPECTED_PASS for iid, kind in db.execute(
             select(TestSetKind.item_id, TestSetKind.kind).where(
                 TestSetKind.project_id == project_id))}
-    missing = [p for p in pins if p[0] not in out]
+    missing = {cid: (iid, made) for iid, cid, made in pins if iid not in out}
     if missing:
-        q = (select(m.TestCaseRow.case_id, m.TestCaseRow.pass_all, m.TestRun.started_at)
+        q = (select(m.TestCaseRow.case_id, m.TestCaseRow.runs, m.TestRun.started_at)
              .join(m.TestRun, m.TestRun.id == m.TestCaseRow.test_run_pk)
              .where(m.TestCaseRow.project_id == project_id, m.TestRun.agent_stack == RUN_STACK,
+                    m.TestCaseRow.case_id.in_(list(missing)),
+                    m.TestRun.started_at >= min(made for _, made in missing.values()),
                     m.TestRun.run_id.startswith("test-set-"))
              .order_by(m.TestRun.started_at, m.TestRun.id))
-        runs = list(db.execute(q))
-        for iid, cid, made in missing:
-            for case_id, ok, started in runs:
-                if case_id == cid and started >= made:
-                    out[iid] = bool(ok)
-                    break
+        for cid, attempts, started in db.execute(q.execution_options(yield_per=100)):
+            iid, made = missing[cid]
+            if iid not in out and started >= made:
+                ok = _first_measurement(attempts)
+                if ok is not None:
+                    out[iid] = ok
     return out
 
 
@@ -189,7 +206,7 @@ def record_kinds(db: DbSession, rows: Sequence[m.TestSetItem], cases: Sequence[m
         if it.id in stored:
             continue
         c = by_cid.get(it.contract_id)
-        passed = known.get(it.id, bool(c.pass_all) if c is not None else None)
+        passed = known.get(it.id, _first_measurement(c.runs) if c is not None else None)
         if passed is not None:
             _store_kind(db, it, passed)
 
@@ -214,8 +231,8 @@ def item_for_case(db: DbSession, run: m.TestRun, case: m.TestCaseRow) -> Optiona
 def bundle_dir(settings, item: m.TestSetItem) -> Optional[str]:
     """The item's bundle directory, only inside the artifact root."""
     root = simrun.artifact_root(settings)
-    path = os.path.realpath(os.path.join(root, item.bundle_path))
-    if os.path.commonpath([root, path]) != root or path == root:
+    path = storage.local_path(root, item.bundle_path)
+    if not path:
         return None
     # with an artifact bucket, fetch whatever this instance lacks (a cache eviction can
     # take single files, so a directory that exists may still be incomplete)
@@ -249,10 +266,7 @@ def pick_incident(incidents: Sequence[Dict[str, Any]], at_s: Optional[float] = N
         return None
     if at_s is None:
         norm = [i for i in norm if i.get("fault", True)]
-    target = turns.pin_target(norm, at_s)
-    if target is None or (at_s is not None and abs(float(target.get("at_s") or 0) - at_s) >= 0.02):
-        return None
-    return target
+    return turns.pin_target(norm, at_s)
 
 
 def add(settings, db: DbSession, project: m.Project, user: m.User, *, source_kind: str,
@@ -272,8 +286,12 @@ def add(settings, db: DbSession, project: m.Project, user: m.User, *, source_kin
         raise TestSetError("This call has no barge-in or talk-over to pin; a contract pins "
                            "the moment a caller took the floor.")
     kind = str(incident.get("type") or "").replace("_", "-")
-    if kind not in turns.PINNABLE:
-        raise TestSetError("A contract pins a barge-in or a talk-over.")
+    try:
+        _rule.check_action(_rule.normalize(incident), "pin", expect)
+        if not turns.is_pinnable(incident):
+            _rule.check_action(_rule.normalize(incident, verdict_eligible=False), "pin", expect)
+    except _rule.ActionRefused as exc:
+        raise TestSetError(exc.message) from exc
     audio = simrun.audio_file(settings, audio_rel)
     if audio is None:
         raise TestSetError("The recording of this call is not kept on the server, so the "
@@ -291,6 +309,9 @@ def add(settings, db: DbSession, project: m.Project, user: m.User, *, source_kin
     if n >= MAX_ITEMS:
         raise TestSetError(f"A test set holds at most {MAX_ITEMS} contracts.")
     out_dir = os.path.join(simrun.artifact_root(settings), project.id, DIR)
+    if not storage.local_path(simrun.artifact_root(settings),
+                              os.path.join(project.id, DIR, cid + ".hotato")):
+        raise TestSetError("Invalid bundle directory.")
     os.makedirs(out_dir, exist_ok=True)
     try:
         result = _contract.create_contract(
@@ -324,13 +345,17 @@ def remove(settings, db: DbSession, item: m.TestSetItem) -> None:
     its bundle. Runs already recorded keep their cases."""
     import shutil
     root = simrun.artifact_root(settings)
-    path = os.path.realpath(os.path.join(root, item.bundle_path))
+    path = storage.local_path(root, item.bundle_path)
     rel = item.bundle_path
+    pid = item.project_id
     from sqlalchemy import delete as _delete
     db.execute(_delete(TestSetKind).where(TestSetKind.item_id == item.id))
     db.delete(item)
     db.commit()
-    if os.path.commonpath([root, path]) == root and path != root and os.path.isdir(path):
+    from .access import _dir_shared
+    if not path or not rel.startswith(pid + os.sep) or _dir_shared(db, [], rel):
+        return
+    if os.path.isdir(path):
         shutil.rmtree(path, ignore_errors=True)
     storage.remove_dir(settings, rel)
 
@@ -351,45 +376,78 @@ def _explain(res: Dict[str, Any], expect: str) -> str:
     return "did not yield" + tail
 
 
+def _figures(res: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The measured figures of one verification, for the run comparison; a figure
+    the verification could not measure is absent, never 0."""
+    meas = (res or {}).get("measurement") or {}
+    out: Dict[str, Any] = {}
+    if meas.get("talk_over_sec") is not None:
+        out["talk_over_s"] = float(meas["talk_over_sec"])
+    if meas.get("did_yield") and meas.get("seconds_to_yield") is not None:
+        out["yield_s"] = float(meas["seconds_to_yield"])
+    return out
+
+
+def _measured(res) -> bool:
+    return bool(res and res.get("scorable") and res.get("verdict_eligible", True)
+                and res.get("authenticity") != "tampered" and isinstance(res.get("passed"), bool))
+
+
 def _case_for(db: DbSession, settings, item: m.TestSetItem, run_pk: str,
-              first: Optional[Dict[str, bool]] = None) -> m.TestCaseRow:
+              first: Optional[Dict[str, bool]] = None, repeats: int = 1) -> m.TestCaseRow:
     from .. import contract as _contract
 
     path = bundle_dir(settings, item)
-    error, res = None, None
-    if path is None:
-        error = "the contract bundle is missing from the server's artifact store"
-    else:
-        try:
-            res = _contract.verify_contracts(path)["results"][0]
-        except UNREADABLE as exc:
-            error = f"the contract could not be verified: {exc}"[:500]
-    ok = bool(res and res.get("passed") and res.get("authenticity") != "tampered")
     criterion = f"Contract {item.contract_id}: expect {item.expect}"
-    verdicts = [] if res is None else [{
-        "criterion": criterion, "verdict": "pass" if ok else "fail", "confidence": 1.0,
-        "evidence": "", "explanation": _explain(res, item.expect)}]
     who = "case" if item.source_kind == "case" else "call"
-    kind = _kind((first or {}).get(item.id, ok))
+    runs: List[Dict[str, Any]] = []
+    oks: List[bool] = []
+    baseline = (first or {}).get(item.id)
+    for i in range(max(1, int(repeats))):
+        error, res = None, None
+        if path is None:
+            error = "the contract bundle is missing from the server's artifact store"
+        else:
+            try:
+                res = _contract.verify_contracts(path)["results"][0]
+            except UNREADABLE as exc:
+                error = f"the contract could not be verified: {exc}"[:500]
+        if res is not None and not _measured(res):
+            error, res = _explain(res, item.expect), None
+        ok = bool(res and res["passed"])
+        if baseline is None and res is not None:
+            baseline = ok
+        oks.append(ok)
+        verdicts = [] if res is None else [{
+            "criterion": criterion, "verdict": "pass" if ok else "fail", "confidence": 1.0,
+            "evidence": "", "explanation": _explain(res, item.expect)}]
+        kind = _kind(baseline)
+        run_i = {"run_index": i, "transcript": [], "tool_calls": [], "verdicts": verdicts,
+                 "error": error, "set": kind, "known_failure": res is not None and kind == KNOWN_FAILING and not ok}
+        if res is not None:
+            run_i["figures"] = _figures(res)
+        runs.append(run_i)
+    n, passed = len(runs), sum(oks)
+    scored = any(r["verdicts"] for r in runs)
     return m.TestCaseRow(
         project_id=item.project_id, test_run_pk=run_pk, case_id=item.contract_id,
         name=item.name, persona=f"Pinned from {who} {item.source_label}"
         + (f" (agent {item.agent_id})" if item.agent_id else ""),
-        goal=f"expect {item.expect}: {EXPECT_TEXT[item.expect]}", repeats=1, passed=int(ok),
-        pass_rate=float(ok), pass_all=ok,
-        criteria=[{"name": criterion, "pass_rate": float(ok)}] if res is not None else [],
-        runs=[{"run_index": 0, "transcript": [], "tool_calls": [], "verdicts": verdicts,
-               "error": error, "set": kind,
-               "known_failure": kind == KNOWN_FAILING and not ok}])
+        goal=f"expect {item.expect}: {EXPECT_TEXT[item.expect]}", repeats=n, passed=passed,
+        pass_rate=passed / n, pass_all=passed == n,
+        criteria=[{"name": criterion, "pass_rate": passed / n}] if scored else [], runs=runs)
 
 
 def run(settings, db: DbSession, project: m.Project,
-        progress: Optional[Callable[[int, int], None]] = None) -> Optional[m.TestRun]:
+        progress: Optional[Callable[[int, int], None]] = None, repeats: int = 1,
+        only: Optional[Sequence[str]] = None) -> Optional[m.TestRun]:
     """Re-measure every contract of the set; one TestRun, one case per
     contract. None when the set is empty. ``progress(done, total)`` is called
     after each contract, before anything of the run is added to the session
     (so it may commit the session). The caller commits."""
     rows = items(db, project.id)
+    if only is not None:   # one group of the set
+        rows = [it for it in rows if it.id in set(only)]
     if not rows:
         return None
     now = m.utcnow()
@@ -397,7 +455,7 @@ def run(settings, db: DbSession, project: m.Project,
     cases = []
     first = first_results(db, project.id)
     for it in rows:
-        cases.append(_case_for(db, settings, it, run_pk, first))
+        cases.append(_case_for(db, settings, it, run_pk, first, repeats))
         if progress is not None:
             progress(len(cases), len(rows))
     tr = m.TestRun(id=run_pk, project_id=project.id,
@@ -445,8 +503,8 @@ def prune_runs(settings, db: DbSession, project_id: str, keep: Optional[int] = N
     db.commit()
     root = simrun.artifact_root(settings)
     for pk in old:
-        path = os.path.realpath(os.path.join(root, project_id, pk))
-        if os.path.commonpath([root, path]) == root and path != root and os.path.isdir(path):
+        path = storage.local_path(root, os.path.join(project_id, pk))
+        if path and os.path.isdir(path):
             shutil.rmtree(path, ignore_errors=True)
         storage.remove_dir(settings, os.path.join(project_id, pk))
     return len(old)
@@ -458,28 +516,31 @@ def latest_runs(db: DbSession, project_id: str, limit: int = 10) -> List[m.TestR
                            .order_by(m.TestRun.started_at.desc()).limit(limit)))
 
 
-def bundle_zip(settings, item: m.TestSetItem) -> Optional[bytes]:
+def bundle_zip(settings, item: m.TestSetItem, *, budget=None) -> Optional[bytes]:
     """The contract bundle as a zip whose one top-level folder is
     ``<id>.hotato``, ready to unpack under tests/hotato/contracts/."""
     path = bundle_dir(settings, item)
     if path is None:
         return None
+    from .bounds import Budget
     buf = io.BytesIO()
-    top = os.path.basename(path)
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for dirpath, dirnames, filenames in os.walk(path):
-            dirnames.sort()
-            for name in sorted(filenames):
-                full = os.path.join(dirpath, name)
-                if os.path.islink(full) or not os.path.isfile(full):
-                    continue
-                arc = os.path.join(top, os.path.relpath(full, path))
-                info = zipfile.ZipInfo(arc, date_time=(1980, 1, 1, 0, 0, 0))
-                info.compress_type = zipfile.ZIP_DEFLATED
-                # open-ok: a regular file (islink/isfile checked) the server wrote under its artifact root
-                with open(full, "rb") as fh:
-                    zf.writestr(info, fh.read())
+        write_bundle(zf, path, budget or Budget(settings))
     return buf.getvalue()
+
+
+def write_bundle(zf, path, budget, prefix=""):
+    top = os.path.basename(path)
+    for dirpath, dirnames, filenames in os.walk(path):
+        dirnames.sort()
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            arc = os.path.join(prefix, top, os.path.relpath(full, path))
+            info = zipfile.ZipInfo(arc, date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            budget.copy_file(zf, full, info)
 
 
 # ------------------------------------------------------------------ CI: the GitHub Action
@@ -523,6 +584,16 @@ def save_config(db: DbSession, project_id: str, *, schedule: str, max_reply_p95_
     return row
 
 
+def measure_pin(settings, item: m.TestSetItem) -> Optional[bool]:
+    from .. import contract as _contract
+    path = bundle_dir(settings, item)
+    try:
+        res = _contract.verify_contracts(path)["results"][0] if path else None
+    except UNREADABLE:
+        res = None
+    return res["passed"] if _measured(res) else None
+
+
 def kind_of(db: DbSession, settings, item: m.TestSetItem,
             first: Dict[str, bool]) -> str:
     """The set a pinned moment belongs to: from its first recorded result, else measured
@@ -530,28 +601,29 @@ def kind_of(db: DbSession, settings, item: m.TestSetItem,
     k = _kind(first.get(item.id))
     if k:
         return k
-    from .. import contract as _contract
-    path = bundle_dir(settings, item)
-    try:
-        res = _contract.verify_contracts(path)["results"][0] if path else None
-    except UNREADABLE:
-        res = None
-    passed = bool(res and res.get("passed"))
+    passed = measure_pin(settings, item)
+    if passed is None:
+        # Keep the two-set CI protocol. Never excuse an unmeasured failure;
+        # require a pass for this fetch only, without committing a baseline.
+        return EXPECTED_PASS
     _store_kind(db, item, passed)    # this is the moment's first result; it stands from now on
     return EXPECTED_PASS if passed else KNOWN_FAILING
 
 
-def manifest(db: DbSession, settings, project: m.Project) -> Dict[str, Any]:
+def manifest(db: DbSession, settings, project: m.Project, *, paths=None) -> Dict[str, Any]:
     """What the Action fetches: the gates and each pinned contract with its set."""
     cfg = config(db, project.id)
     ensure_kinds(db, project.id)
     first = first_results(db, project.id)
     rows = []
     for it in items(db, project.id):
+        path = bundle_dir(settings, it)
+        if paths is not None:
+            paths[it.contract_id] = path
         rows.append({"id": it.contract_id, "name": it.name, "expect": it.expect,
                      "incident": it.incident_type, "onset_s": it.onset_s,
                      "agent_id": it.agent_id, "set": kind_of(db, settings, it, first),
-                     "has_bundle": bundle_dir(settings, it) is not None})
+                     "has_bundle": path is not None})
     db.commit()
     return {"project": project.id, "contracts": rows,
             "dirs": dict(SET_DIRS),
@@ -564,27 +636,30 @@ def ci_zip(db: DbSession, settings, project: m.Project) -> bytes:
     """Every pinned bundle in one zip laid out as the sprint kit does: ``contracts/`` for
     the moments expected to pass, ``contracts-known-failing/`` for the known failures,
     each ``<id>.hotato/``; plus ``manifest.json``."""
-    import json
-    man = manifest(db, settings, project)
-    by_id = {it.contract_id: it for it in items(db, project.id)}
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        info = zipfile.ZipInfo("manifest.json", date_time=(1980, 1, 1, 0, 0, 0))
-        info.compress_type = zipfile.ZIP_DEFLATED
-        zf.writestr(info, json.dumps(man, indent=2, sort_keys=True))
-        for row in man["contracts"]:
-            data = bundle_zip(settings, by_id[row["id"]])
-            if data is None:
-                continue
-            with zipfile.ZipFile(io.BytesIO(data)) as inner:  # open-ok: in-memory bytes the server just built
-                for name in inner.namelist():
-                    if name.endswith("/"):
-                        continue
-                    arc = f"{SET_DIRS[row['set']]}/{name}"
-                    i2 = zipfile.ZipInfo(arc, date_time=(1980, 1, 1, 0, 0, 0))
-                    i2.compress_type = zipfile.ZIP_DEFLATED
-                    zf.writestr(i2, inner.read(name))
+        write_ci(zf, db, settings, project)
     return buf.getvalue()
+
+
+def write_ci(zf, db, settings, project):
+    import json
+
+    from .bounds import Budget, check_rows
+    budget = Budget(settings)
+    check_rows(db, select(m.TestSetItem.id).where(m.TestSetItem.project_id == project.id),
+               budget.rows, "CI contract export")
+    paths = {}
+    man = manifest(db, settings, project, paths=paths)
+    info = zipfile.ZipInfo("manifest.json", date_time=(1980, 1, 1, 0, 0, 0))
+    info.compress_type = zipfile.ZIP_DEFLATED
+    data = json.dumps(man, indent=2, sort_keys=True).encode("utf-8")
+    budget.charge(size=len(data), rows=len(man["contracts"]))
+    zf.writestr(info, data)
+    for row in man["contracts"]:
+        path = paths[row["id"]]
+        if path:
+            write_bundle(zf, path, budget, SET_DIRS[row["set"]])
 
 
 OUTCOMES = ("pass", "fail", "known-failing", "fixed", "error")
@@ -638,7 +713,7 @@ def record_ci_run(db: DbSession, project: m.Project, body: Any) -> m.TestRun:
             repeats=1, passed=int(ok), pass_rate=float(ok), pass_all=ok,
             criteria=[{"name": f"Contract {cid}", "pass_rate": float(ok)}],
             runs=[{"run_index": 0, "transcript": [], "tool_calls": [], "set": which,
-                   "known_failure": outcome == "known-failing", "error": None,
+                   "known_failure": outcome == "known-failing", "ci_outcome": outcome, "error": None,
                    "verdicts": [{"criterion": f"Contract {cid}", "verdict": "pass" if ok else "fail",
                                  "confidence": 1.0, "evidence": "",
                                  "explanation": (f"{outcome}: {words[outcome]}"

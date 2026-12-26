@@ -5,7 +5,7 @@ no flags required: a WAV reads natively, an mp3/m4a converts through ffmpeg
 when it is on PATH, and the output is the incident list -- barge-in,
 talk-over, dead air, latency spikes -- each with a timestamp and the measured
 magnitude, plus ONE self-contained HTML report (waveform, incident markers,
-per-incident cards). Everything runs offline; no audio leaves the machine.
+per-incident cards). Scoring runs offline; hotato connects only to services you configure.
 
 Two analysis modes, split by what the recording physically supports:
 
@@ -93,6 +93,7 @@ from .atlas_ids import atlas_for_kind
 from .attribution import footer_html as _attribution_footer
 from .errors import open_regular as _open_regular
 from .errors import wav_read as _wav_read
+from .signal_check import is_judged
 
 __all__ = [
     "OUT_DIR",
@@ -138,6 +139,13 @@ MONO_SCOPE_NOTE = (
     "Mono scope: one mixed channel measures silence timing (dead air, "
     "latency gaps); talk-over and barge-in attribution comes from a "
     "two-channel recording (caller and agent on separate channels)."
+)
+
+# The optional separation check is a preflight, not a talk-over score.
+MONO_DIARIZE_HINT = (
+    "To check if the voices can be separated, add --trust-only --diarize.\n"
+    "  This does not score talk-over. Setup requires a Hugging Face token and\n"
+    "  pip install 'hotato[diarize]'. See https://github.com/attenlabs/hotato/blob/main/docs/DIARIZE.md"
 )
 
 # incident kind key (the cost-config key + JSON `kind_key`) -> display label
@@ -216,7 +224,7 @@ def _probe_channels(path: str) -> int:
             return wf.getnchannels()
     except (wave.Error, EOFError, struct.error, OSError, RuntimeError) as exc:
         raise ValueError(
-            f"{path!r} is not a readable PCM WAV ({exc or type(exc).__name__}). "
+            f"{path!r} is not a readable PCM WAV ({str(exc) or 'the file is empty or too short to be a WAV'}). "
             "Export a PCM WAV, e.g. ffmpeg -i input -acodec pcm_s16le output.wav"
         ) from exc
 
@@ -237,7 +245,7 @@ def _mono_frame_rms(
         wf = _wav_read(path)
     except (wave.Error, EOFError, struct.error, RuntimeError) as exc:
         raise ValueError(
-            f"{path!r} is not a readable PCM WAV ({exc or type(exc).__name__}). "
+            f"{path!r} is not a readable PCM WAV ({str(exc) or 'the file is empty or too short to be a WAV'}). "
             "Export a PCM WAV, e.g. ffmpeg -i input -acodec pcm_s16le output.wav"
         ) from exc
     with wf:
@@ -265,7 +273,7 @@ def _mono_frame_rms(
             except (wave.Error, EOFError, struct.error, RuntimeError) as exc:
                 raise ValueError(
                     f"{path!r} is not a readable PCM WAV "
-                    f"({exc or type(exc).__name__}). Export a PCM WAV."
+                    f"({str(exc) or 'the file is empty or too short to be a WAV'}). Export a PCM WAV."
                 ) from exc
             if not raw:
                 break
@@ -558,6 +566,17 @@ def load_cost_config(path: str) -> dict:
     return {"currency": currency, "per_incident": per, "source": os.path.basename(path)}
 
 
+def share_cost_config(config: Optional[dict]) -> Optional[dict]:
+    """Keep prices without copying configuration names or free text."""
+    import re
+
+    if not config:
+        return None
+    if not re.fullmatch("[A-Z]{3}", config["currency"]):
+        raise ValueError("shareable reports need a three-letter currency code")
+    return dict(config, source="cost config")
+
+
 def _money(amount: float, currency: str) -> str:
     return (f"${amount:.2f}" if currency == "USD"
             else f"{amount:.2f} {currency}")
@@ -596,7 +615,8 @@ def run_autopsy(
     cost_config: Optional[dict] = None,
     min_gap_sec: float = 2.0,
     trace: Optional[dict] = None,
-    embed_audio: bool = True,
+    embed_audio: bool = False,
+    hide_source: bool = False,
     stack: Optional[str] = None,
     caller_channel: int = 0,
     agent_channel: Optional[int] = None,
@@ -605,6 +625,7 @@ def run_autopsy(
     platforms: Optional[List[str]] = None,
     live: Optional[dict] = None,
     fix_notes: Optional[List[str]] = None,
+    require_verdict: bool = False,
 ) -> Tuple[dict, str]:
     """Analyze one recording end to end and return ``(result, report_html)``.
 
@@ -619,8 +640,9 @@ def run_autopsy(
     incident, and a trace row in the report. Without it the output is
     unchanged.
 
-    ``embed_audio`` puts one short clip per problem into the report (capped
-    at 2 MB in all); ``stack`` names the voice platform so the suggested
+    ``embed_audio`` (default False) puts one short clip per problem into the
+    report (capped at 2 MB in all), which makes the file contain audio: only
+    the local listening view and ``--include-audio`` turn it on; ``stack`` names the voice platform so the suggested
     setting is that platform's own.
 
     ``platforms`` (vapi, retell, livekit, pipecat) adds a ``fix`` list to
@@ -648,6 +670,7 @@ def run_autopsy(
 
         if channels >= 2:
             mode = "stereo"
+            input_warnings: List[str] = []
             # The SAME input-health gate `hotato trust` and `hotato
             # investigate` apply, on the SAME decoded audio, BEFORE any
             # attribution is measured. Two channels are not two parties: in a
@@ -664,48 +687,58 @@ def run_autopsy(
             shared: dict = {}
             trust_rep = _trust.trust_report(
                 wav_path, cfg=cfg, caller_channel=caller_channel,
-                agent_channel=agent_channel, frames_out=shared)
+                agent_channel=agent_channel, frames_out=shared,
+                mode=_trust.VERDICT_MODE_CONTRACT,
+                # Naming the caller's channel answers the "are they swapped?" question.
+                channel_map_confirmed=channel_explicit)
             if not trust_rep.get("scorable"):
                 raise ValueError(
                     _trust.not_scorable_message(path, trust_rep))
+            input_warnings = [
+                w for w in trust_rep.get("warnings") or []
+                if w.startswith((_trust.NEAR_DUPLICATE_WARNING_PREFIX,
+                                 _trust.LOW_SIGNAL_WARNING_PREFIX))]
+            # Exploration can still show candidate incidents. A severity gate
+            # requires the same leakage decision as an explicit yield/hold gate,
+            # not the broader echo warning or a possible channel swap.
+            if require_verdict and trust_rep.get("crosstalk_verdict_refused"):
+                raise ValueError(_trust.CROSSTALK_VERDICT_REASON)
             frames = shared.get("frames") or _scan.windowed_frame_rms(
                 wav_path, caller_channel, agent_channel, cfg.frame_ms,
                 cfg.hop_ms)
             scan_result = _scan.scan_recording(
                 wav_path, cfg=cfg, min_gap_sec=min_gap_sec,
                 caller_channel=caller_channel, agent_channel=agent_channel,
-                frames=frames)
+                frames=frames, health=trust_rep)
             duration = scan_result["duration_sec"]
             incidents = incidents_from_candidates(scan_result["candidates"])
             rms_c, rms_a, _hop, _sr, _dur = frames
             tracks = [("caller", rms_c), ("agent", rms_a)]
-            scope_note = _scan.SCAN_NOTE
-            act_c = energy_vad(rms_c, _hop, cfg.caller_vad).active
-            act_a = energy_vad(rms_a, _hop, cfg.agent_vad).active
-            speech = {"caller": _view.speech_spans(act_c, _hop),
-                      "agent": _view.speech_spans(act_a, _hop)}
+            scope_note = (scan_result["note"] if trust_rep.get("verdict_eligible", True)
+                          else "Advisory timing only; the channel verdict was refused.")
+            # A saved test would measure the leak too, however loud it is: no
+            # row of this call is pinnable. (A fault without a level is not a
+            # measured leak; the verdict refusal below covers it.)
+            leaked = any(f["code"] == "crosstalk" and f["level_db"] is not None
+                         for f in scan_result["signal_check"]["faults"])
+            # Each party's own speech: the other's voice on this channel is not
+            # this party talking.
+            own = _scan.voice_tracks(rms_c, rms_a, _hop, cfg, _scan.ScanConfig())
+            speech = {role: [] if role in own.buried else _view.speech_spans(
+                          energy_vad(own.rms[role], _hop, vad).active, _hop)
+                      for role, vad in (("caller", cfg.caller_vad),
+                                        ("agent", cfg.agent_vad))}
             # Reply times read the scanner's own tracks (its adaptive gate)
             # and its trimmed run ends, so a reply time and a listed
             # long_response_gap over the same silence are one number.
             turns = _view.scan_turn_data(rms_c, rms_a, _hop, cfg)
-            first_c = _trust.first_active_sec(act_c, _hop,
-                                              _trust.SPEECH_MIN_RUN_SEC)
-            first_a = _trust.first_active_sec(act_a, _hop,
-                                              _trust.SPEECH_MIN_RUN_SEC)
             mapping = _channels.mapping_block(
                 caller_channel, agent_channel, channel_explicit,
-                _channels.swap_check(
-                    first_c if first_c >= 0 else None,
-                    first_a if first_a >= 0 else None,
-                    sum(act_c) * _hop, sum(act_a) * _hop,
-                    _channels.turn_stats(act_c, _hop,
-                                         _trust.SPEECH_MIN_RUN_SEC),
-                    _channels.turn_stats(act_a, _hop,
-                                         _trust.SPEECH_MIN_RUN_SEC),
-                    caller_channel, agent_channel),
+                scan_result["channel_mapping"]["swap_check"],
                 channel_note)
         else:
             mode = "mono"
+            input_warnings = []
             rms, hop, _sr, duration = _mono_frame_rms(
                 wav_path, cfg.frame_ms, cfg.hop_ms)
             duration = round(duration, 3)
@@ -719,8 +752,13 @@ def run_autopsy(
         for rank, inc in enumerate(incidents, 1):
             inc["rank"] = rank
             inc["id"] = f"{apx}#{rank}"
-            inc["kind"] = _KIND_LABELS[inc["kind_key"]]
-            atlas = atlas_for_kind(inc["kind_key"])
+            inc["kind"] = ("SILENCE" if mode == "mono" and inc["kind_key"] == "latency-spike"
+                           else _KIND_LABELS[inc["kind_key"]])
+            # The failure-pattern entry for dead air is named for the silence
+            # after the CALLER stopped. One mixed channel cannot say who
+            # stopped, so a mono finding carries no pattern name.
+            atlas = (None if mode == "mono"
+                     else atlas_for_kind(inc["kind_key"]))
             if atlas:
                 inc["atlas"] = atlas
         if platforms:
@@ -749,6 +787,17 @@ def run_autopsy(
 
     cost_summary = _apply_costs(incidents, cost_config)
 
+    from . import incident_actions as _rule
+
+    for inc in incidents:
+        if mode == "stereo" and not trust_rep.get("verdict_eligible", True):
+            _trust.mark_verdict_refused(inc, trust_rep)
+        if mode == "stereo" and leaked:
+            inc["verdict_eligible"] = False
+            inc["crosstalk_verdict_refused"] = True
+        inc["eligible_actions"] = _rule.eligible_actions_json(_rule.normalize(
+            inc, two_channel=bool(mode == "stereo" and inc.get("two_channel", True) and inc.get("scan_kind"))))
+
     n_crit = sum(1 for i in incidents if i["severity"] == "CRITICAL")
     n_warn = len(incidents) - n_crit
     report_path = os.path.join(OUT_DIR, f"autopsy-{apx}.html")
@@ -758,11 +807,8 @@ def run_autopsy(
         "kind": "autopsy",
         "schema_version": "1",
         "id": apx,
-        "source": os.path.basename(path),
-        # The absolute source path, so `hotato pin apx-...#N` can resolve the
-        # recording from the persisted envelope alone and re-check its bytes
-        # against the content-derived id. Machine-local by construction, like
-        # every path in a result envelope (analyze's folder_path precedent).
+        "source": apx if hide_source else os.path.basename(path),
+        # For local use only. Persisted separately so pin can re-check the bytes.
         "source_path": os.path.abspath(path),
         "duration_sec": duration,
         "channels": channels,
@@ -784,6 +830,11 @@ def run_autopsy(
         "report_path": report_path,
         "envelope_path": os.path.join(OUT_DIR, f"autopsy-{apx}.json"),
     }
+    if mode == "stereo":
+        result["signal_check"] = scan_result["signal_check"]
+        result["short_overlaps"] = scan_result["short_overlaps"]
+    if input_warnings:
+        result["input_warnings"] = input_warnings
     if platforms:
         result["fix_context"] = {
             "platforms": list(platforms),
@@ -806,22 +857,74 @@ def envelope_dict(result: dict) -> dict:
     """The persisted autopsy envelope (``hotato-output/autopsy-<id>.json``):
     the measured result minus the cost-rendering layer. est. cost figures
     exist only on surfaces rendered under ``--cost-config``; the stored
-    envelope is the measured facts -- source path, incidents with onset /
+    envelope is the measured facts -- incidents with onset /
     kind / scan_kind -- so its bytes are the same whatever flags rendered
     the run: content-addressed and deterministic, the offline store a later
     ``hotato pin <id>`` resolves without re-running the analysis."""
     env = {k: v for k, v in result.items()
-           if k not in ("cost", "fix_context")}
+           if k not in ("cost", "fix_context", "source", "source_path", "report_path", "envelope_path")}
+    if "trace" in env:
+        env["trace"] = {"span_count": result["trace"]["span_count"]}
     env["incidents"] = [
-        {k: v for k, v in inc.items() if k not in ("est_cost", "fix")}
+        {k: v for k, v in inc.items()
+         if k not in ("est_cost", "fix", "eligible_actions", "trace_evidence")}
         for inc in result["incidents"]
     ]
     return env
 
 
+def persist_envelope(result: dict, write_json) -> None:
+    path = result["envelope_path"]
+    local = os.path.join(os.path.dirname(path), "local")
+    os.makedirs(local, mode=0o700, exist_ok=True)
+    write_json(os.path.join(local, os.path.basename(path)), {"source_path": result["source_path"]})
+    write_json(path, envelope_dict(result))
+
+
+def local_source(doc: dict, env_path: str) -> Optional[str]:
+    """Read a legacy inline locator or the adjacent local-only pin sidecar."""
+    import json
+
+    if doc.get("source_path"):
+        return doc["source_path"]
+    path = os.path.join(os.path.dirname(env_path), "local", os.path.basename(env_path))
+    try:
+        with _open_regular(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if isinstance(data, dict) and isinstance(data.get("source_path"), str):
+        return data["source_path"]
+    return None
+
+
 # --- CLI text ----------------------------------------------------------------
 
-def render_text(result: dict) -> str:
+# What a text report calls each incident kind (the JSON `kind` stays the
+# machine label above). One meaning per word: a barge-in is the agent NOT
+# stopping when the caller cut in; a talk-over is the agent starting before
+# the caller had finished.
+_PLAIN_KIND = {
+    "barge-in": "Did not stop when interrupted (barge-in)",
+    "talk-over": "Started before the caller finished (talk-over)",
+}
+
+
+def display_kind(inc: dict) -> str:
+    if inc.get("kind_key") == "barge-in" and (inc.get("agent_reaction") or {}).get("went_silent_within_search"):
+        return "Stopped after the caller cut in (barge-in)"
+    return _PLAIN_KIND.get(inc.get("kind_key"), inc["kind"])
+
+
+def signal_lines(result: dict) -> List[str]:
+    """The recording's own lines: what was not judged or was corrected, and the
+    short overlaps not counted (:func:`hotato.scan.signal_lines`)."""
+    from . import scan as _scan
+
+    return _scan.signal_lines(result)
+
+
+def render_text(result: dict, verbose: bool = False) -> str:
     lines = [
         f"hotato check: {result['source']}  "
         f"({result['duration_sec']:.1f}s, {result['channels']} channel"
@@ -829,15 +932,20 @@ def render_text(result: dict) -> str:
     ]
     if result["mode"] == "mono":
         lines.append(f"  {MONO_SCOPE_NOTE}")
+        lines.append(f"  {MONO_DIARIZE_HINT}")
     mapping = result.get("channel_mapping")
     if mapping and mapping["caller_channel"] is not None:
-        lines.append(_channels.mapping_line(mapping))
+        if _channels.mapping_needs_line(mapping, verbose):
+            lines.append(_channels.mapping_line(mapping))
         swap = mapping.get("swap_check") or {}
         if swap.get("suspected"):
             lines.append(f"  WARNING: {swap['reason']}")
+    for w in result.get("input_warnings") or []:
+        lines.append(f"  WARNING: {w}")
+    lines += [f"  {line}" for line in signal_lines(result)]
     for inc in result["incidents"]:
         lines.append(
-            f"  {'[' + inc['severity'] + ']':<10} {inc['kind']:<14} "
+            f"  {'[' + inc['severity'] + ']':<10} {display_kind(inc)}  "
             f"t={inc['t_sec']:.2f}s  {inc['detail']}"
         )
         lines.append(f"      {inc['plain_english']}")
@@ -860,7 +968,14 @@ def render_text(result: dict) -> str:
             )
     s = result["summary"]
     total = result["total_incidents"]
-    if total == 0:
+    if total == 0 and result["mode"] == "mono":
+        lines.append("  0 incidents: silence only was measured (one mixed "
+                     "channel); no silence gap over 2.0s crossed the bar, and "
+                     "overlaps were not measured")
+    elif total == 0 and not is_judged(result):
+        lines.append("  0 incidents found, but this call was not judged: do "
+                     "not read it as clean")
+    elif total == 0:
         lines.append("  0 incidents: no overlap onsets and no silence gaps "
                      "over 2.0s crossed the bar")
     else:
@@ -879,11 +994,38 @@ def render_text(result: dict) -> str:
     for note in (result.get("fix_context") or {}).get("notes") or []:
         lines.append(f"  fix: {note}")
     lines.append(f"  report: {result['report_path']}")
-    lines.append(
-        f"  pin: {result['id']}"
-        + (f"  (incidents {result['id']}#1..#{total})" if total else "")
-    )
+    if total:
+        lines.append("  " + pin_line(result))
     return "\n".join(lines)
+
+
+def pin_line(result: dict, brief: bool = False) -> str:
+    """The ``pin:`` line: every row when all can be pinned, else only the
+    rows that can (the one rule, :mod:`hotato.incident_actions`) and why the
+    others cannot."""
+    from . import incident_actions as _rule
+
+    apx = result["id"]
+    incs = result["incidents"]
+    ok, no = [], []
+    for inc in incs:
+        i = _rule.normalize(
+            inc, two_channel=bool(result.get("mode") == "stereo"
+                                  and inc.get("two_channel", True) and inc.get("scan_kind")))
+        ref = f"{apx}#{inc['rank']}"
+        if _rule.eligible_actions(i):
+            ok.append(f"{ref} ({inc['kind_key']})")
+        else:
+            no.append(f"#{inc['rank']} {_rule.not_pinnable_line(i)}")
+    if not no and any(i.get("severity") == "CRITICAL" for i in incs):
+        if brief:
+            return f"pin: {apx}"
+        if len(incs) == 1:
+            return f"pin: {apx}  (incident {apx}#1)"
+        return f"pin: {apx}  (incidents {apx}#1..#{len(incs)})"
+    if not ok:
+        return f"pin: {apx}  (nothing to pin; {'; '.join(no)})"
+    return "pin: " + "; ".join([", ".join(ok), *no])
 
 
 def render_brief(result: dict) -> str:
@@ -893,19 +1035,32 @@ def render_brief(result: dict) -> str:
     suspected channel swap still say so."""
     lines = []
     if result["mode"] == "mono":
-        lines.append("mono call: findings are indicative only")
+        lines.append("mono: silence only. For talk-over, export caller and agent on separate channels.")
     swap = (result.get("channel_mapping") or {}).get("swap_check") or {}
     if swap.get("suspected"):
         lines.append(f"WARNING: {swap['reason']}")
+    for w in result.get("input_warnings") or []:
+        lines.append(f"WARNING: {w}")
+    lines += signal_lines(result)
     for inc in result["incidents"]:
-        lines.append(f"[{inc['severity']}] {inc['kind']}  "
-                     f"t={inc['t_sec']:.2f}s  {inc['detail']}")
+        short = display_kind(inc).split(" (", 1)[0]
+        lines.append(f"[{inc['severity']}] {short}  "
+                     f"t={inc['t_sec']:.2f}s  {inc['detail'].split('  ', 1)[0]}")
+        only_if = None
         for fx in inc.get("fix") or []:
-            lines.append(f"  {fx['text'].split('; ', 1)[0]}")
+            text = fx["text"].split("; ", 1)[0]
+            if fx.get("only_if"):
+                only_if = fx["only_if"]
+                text = text.replace(f" if {only_if}", "", 1)
+            lines.append(f"  {text}")
+        if only_if:
+            lines.append(f"  only if {only_if}")
     if not result["incidents"]:
-        lines.append("0 incidents")
+        lines.append("0 incidents" if is_judged(result) else
+                     "0 incidents found, but this call was not judged")
     lines.append(f"report: {result['report_path']}")
-    lines.append(f"pin: {result['id']}")
+    if result["incidents"]:
+        lines.append(pin_line(result, brief=True))
     return "\n".join(lines)
 
 
@@ -922,7 +1077,7 @@ def quick_start_text() -> str:
         "magnitude,\n"
         "plus a self-contained HTML report. WAV reads natively; mp3/m4a "
         "convert\n"
-        "through ffmpeg. Offline; no audio leaves the machine.\n"
+        "through ffmpeg. Scoring runs offline; hotato connects only to services you configure.\n"
         "\n"
         "Quick start, no recording needed: hotato check --demo"
     )
@@ -1067,8 +1222,10 @@ def _next_step(result: dict) -> Optional[Tuple[str, str, str]]:
     if not incidents:
         return None
     top = incidents[0]
-    if (result["mode"] == "stereo"
-            and top["kind_key"] in ("barge-in", "talk-over")):
+    from . import incident_actions as rule
+
+    if (result["mode"] == "stereo" and top.get("scan_kind")
+            and rule.eligible_actions(rule.normalize(top))):
         return ("Next", f'hotato pin {top["id"]}',
                 f'Pins incident #{top["rank"]} as a failure contract that '
                 'expects the agent to yield.')

@@ -51,7 +51,7 @@ jobs:
       # hotato run --suite, stays live in 2.0 for this self-test only; the other
       # run forms were removed (docs/RETIRED.md).
       # --no-fail keeps the envelope flowing even on a regression, so the comment
-      # still posts; the true pass/fail lives in the envelope's exit_code field,
+      # still posts; the true pass/fail lives in the envelope's summary,
       # which the gate step below reads.
       - name: Score turn-taking (head)
         run: hotato run --suite barge-in --format json --no-fail > head.json
@@ -61,8 +61,10 @@ jobs:
       # fails the job continues and the comment falls back to the pass/fail table.
       - name: Score turn-taking (base, for deltas)
         continue-on-error: true
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          git worktree add _base "origin/${{ github.base_ref }}"
+          git worktree add _base "origin/$BASE_REF"
           python -m venv _basevenv
           _basevenv/bin/python -m pip install ./_base
           _basevenv/bin/hotato run --suite barge-in --format json --no-fail > base.json
@@ -97,7 +99,13 @@ jobs:
               await github.rest.issues.createComment({ owner, repo, issue_number, body });
             }
 
-      # The gate. Reuse the already scored envelope: its exit_code is 1 on any
-      # regression, 0 otherwise. No second scoring run.
+      # The gate. Reuse the already scored envelope: summary.failed counts every
+      # regression, and a recording that could not be judged fails too. No second scoring run.
       - name: Fail on regression
-        run: python -c "import json, sys; sys.exit(json.load(open('head.json'))['exit_code'])"
+        run: |
+          python - <<'PY'
+          import json, sys
+          env = json.load(open("head.json"))
+          ok = env["summary"]["failed"] == 0 and env["summary"]["events"] > 0 and not env["summary"].get("not_scorable", 0)
+          sys.exit(0 if ok else 1)
+          PY

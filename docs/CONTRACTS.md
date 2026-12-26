@@ -56,7 +56,7 @@ refund-cutoff-001.hotato/
   source/
     call_metadata.json               # redacted-by-default: stack, category, expect
     stack_config_snapshot.json       # placeholder until populated by hand
-  policy/verify.yaml                 # the SAME subset `hotato prove --policy` reads
+  policy/verify.yaml                 # the saved policy for verification
   reports/
     initial.html                     # the full scored report at creation time
     after.html                       # placeholder until a fix is re-captured and verified
@@ -79,6 +79,16 @@ hotato pin --promote candidates.json#1 \
     --expect yield --id refund-cutoff-001 --out contracts
 ```
 
+`#1` must be a barge-in or talk-over row (`overlap_while_agent_talking` or
+`agent_start_during_caller`). A yield/hold contract measures what the agent
+does when the caller cuts in, so `pin` refuses a dead-air, slow-reply or echo
+row and lists the rows it can pin. `--onset` is held to the same rule: a time
+must match an overlap onset within 0.02 seconds. Promotion checks the
+kind and time again on the source recording.
+
+The scan stores the recording’s basename and local folder. If you move the
+recording, pass `--folder DIR` to `pin`.
+
 From a raw two-channel recording you already have:
 
 ```bash
@@ -91,9 +101,8 @@ Both forms wrap the SAME round-trip guarantee `hotato pin`
 gives: the moment is scored immediately, and a not-scorable input (the
 agent silent at the onset, an unreadable file, a bad channel map) is
 refused with a clear reason and exit code 2 -- no bundle is written. A
-single-channel (mono) recording passed as `--stereo` is rejected the
-same way `fixture create` rejects it: caller and agent cannot be told
-apart on one channel.
+single-channel (mono) recording passed as `--stereo` is rejected:
+caller and agent cannot be told apart on one channel.
 
 `--caller FILE --agent FILE` (two mono WAVs) is a third input form,
 scored and clipped identically.
@@ -140,21 +149,27 @@ re-scores the SAME bundled audio against the SAME policy in its own
 threshold change, or a re-captured recording swapped into
 `audio/event.wav` -- and reports pass/fail per contract and overall.
 
+A contract also keeps the pause rule it was pinned under. One pinned by release
+2.10 or earlier still counts a short agent pause as a yield, so its verdict does
+not move. A new one carries `scorer.config_marker`
+`default-score-config+pause-rule-0.70`: an agent that pauses for under 0.70 s and
+goes on once the caller is done has not yielded. A diarized mono contract keeps
+the earlier reading. Pin the call again to move an old contract to the rule.
+
 Exit codes are the CI contract:
 
 | Exit | Meaning |
 | ---: | --- |
 | `0` | every contract passes |
 | `1` | at least one regressed (or is no longer scorable), or an embedded assertion deterministically FAILed (below -- it still counts toward this exit) |
-| `2` | usage error, empty directory, or corrupt `contract.json` |
+| `2` | usage error, empty directory, missing or corrupt `contract.json`, unreadable transcript or malformed assertions |
 
 `--junit` writes one `<testcase>` per contract; the workflow
 `hotato init starter` writes runs this on push, on PR, and weekly, and
 publishes the JUnit file as an artifact.
 
-Every text and HTML render of `verify` also prints, verbatim: *"This
-result re-measures stored evidence. It does not test the current
-agent."* A green CI run here means the evidence, policy, and scorer are
+By default `verify` re-measures stored evidence, not the current agent.
+A green CI run here means the evidence, policy, and scorer are
 still intact; checking today's deployed agent takes the fresh-recapture
 lane above. See
 [`docs/RECAPTURE.md`](RECAPTURE.md#claim-language-what-each-kind-of-evidence-lets-you-accurately-say)
@@ -171,12 +186,16 @@ the SAME `assert.v1` engine and reports it as a per-contract
 `{role, text, start, end}` turns, or hotato's own `{"segments": [...]}`
 shape) to give transcript context to `phrase`/`pii`/`policy`
 assertions; `tool_call` assertions read the bundle's own attached trace
-(`traces/voice_trace.jsonl`) if one exists. Missing context reports
-`INCONCLUSIVE`. A deterministic FAIL contributes to the batch's nonzero
+(`traces/voice_trace.jsonl`) if one exists. A `mock_backend` can replay
+that trace into an in-memory sandbox for `state` assertions. See the
+[worked booking example](SIMULATE.md#check-tool-calls-and-final-mock-state).
+`--replay` scores new audio, so the old trace is not evidence for that run.
+Missing context reports `INCONCLUSIVE` (`inconclusive_policy: refuse`
+gates this as exit 2). A deterministic FAIL contributes to the batch's nonzero
 exit code exactly like a timing regression; the batch result also
 carries a separate `assertions_failed` count. See
 [`schema/assert.v1.json`](../src/hotato/schema/assert.v1.json) for the
-result shape and `hotato.assert_` for the five deterministic kinds.
+result shape and `hotato.assert_` for the deterministic kinds.
 
 ## Inspect
 
@@ -268,7 +287,7 @@ coincides with the change, distinct from a controlled experiment. See
   [`docs/TRUST-MATRIX.md`](TRUST-MATRIX.md)
 - Diarized-mono scoring: [`docs/DIARIZE.md`](DIARIZE.md)
 - PR cards (one measured moment as an image): [`docs/CARDS.md`](retired/CARDS.md)
-- Attaching a voice trace (observability bridge): [`docs/TRACE.md`](TRACE.md) ·
-  [`docs/OTEL.md`](OTEL.md)
+- Attaching a voice trace (observability bridge): `docs/TRACE.md` ·
+  `docs/OTEL.md`
 - Audio-handling rules (what raw audio may contain, redaction limits,
   distribution): [`SECURITY.md`](../SECURITY.md#audio-handling)

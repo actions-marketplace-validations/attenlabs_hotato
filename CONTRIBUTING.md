@@ -61,7 +61,8 @@ python -m pip install -e ".[dev]"    # pytest + jsonschema
 
 Supported Python versions: 3.9 to 3.13 (the tested matrix in CI). `pyproject.toml`
 sets `requires-python = ">=3.9"` as a floor with no upper cap, so newer
-interpreters install and are best-effort until they join the CI matrix.
+interpreters install. CI also runs the suite on 3.14, and on 3.15 without failing
+the build; neither is a supported version.
 
 Run the checks the way CI does, before you open a PR:
 
@@ -93,8 +94,9 @@ fixed, never deleted.
 the new version in `pyproject.toml`, a dated `CHANGELOG.md` section, and
 `make release-sync` to carry the version to every file that names it. The maintainer
 tags its tip `vX.Y.Z` and pushes the tag before queueing it; the tag push builds and
-smoke-tests both packages and creates the GitHub Release. Publishing to PyPI is a
-manual dispatch of `publish-pypi-oidc.yml`. The steps:
+smoke-tests both packages and creates the GitHub Release as a draft. Publishing to PyPI
+is a manual dispatch of `publish-pypi-oidc.yml`, which makes the Release public once PyPI
+serves the version. The steps:
 [`docs/RELEASE-CHECKLIST.md`](docs/RELEASE-CHECKLIST.md).
 
 Try the tool end to end with no account, keys, or network:
@@ -113,15 +115,16 @@ lists small tasks, each with the file to change, what done looks like.
 
 The public surface is the five commands `hotato --help` lists: `check`,
 `scan`, `pin`, `prove` and `init`. These commands, their flags, and their exit
-codes are durable: a script or CI job written against them keeps working
-across releases. Removed commands print one line naming what replaced them.
+codes are part of the public surface. Before any of it is removed it stays, with a warning,
+for at least two further minor releases and at least 90 days:
+[`docs/VERSIONING.md`](docs/VERSIONING.md#deprecation). CI refuses a pull request that drops
+a public command earlier (`scripts/check_removals.py`). Removed commands print one line naming what replaced them.
 The list: [`docs/RETIRED.md`](docs/RETIRED.md).
 
-Releases follow a **monthly-stable cadence**: a versioned release ships
-about once a month, carries the full CHANGELOG entry for everything that
-landed, and is the unit the stability promise attaches to. Any change to a
-public command's flags or exit codes is called out in the CHANGELOG at
-that release.
+There is no fixed release schedule. A release ships when a change is ready, often
+several in one week: 16 releases from 8 to 17 December 2026. Only the latest one
+gets fixes, as [`SECURITY.md`](SECURITY.md#supported-versions) says. Pin a version and read
+[`CHANGELOG.md`](CHANGELOG.md) before you move to a newer one.
 
 ## The highest-value contribution: a labeled call recording
 

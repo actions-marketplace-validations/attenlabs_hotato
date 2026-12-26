@@ -107,7 +107,7 @@ def missing_key_message(stack: str) -> str:
 def retell_ids_message() -> str:
     """How to name explicit Retell calls to check."""
     return ("pass the call ids to check, e.g. "
-            "hotato retell health --call-id CALL_ID (repeat --call-id for "
+            "hotato scan --from retell --call-id CALL_ID (repeat --call-id for "
             "more), or omit them to list recent calls.")
 
 
@@ -116,7 +116,7 @@ def _window_cutoff(last: str) -> Optional[float]:
         return _capture.since_epoch(last)
     except ValueError as exc:
         raise ValueError(
-            f"--last {last!r} is not a duration; use e.g. 7d, 12h, 30m, 2w "
+            f"--last {_capture.short_repr(last)} is not a duration; use e.g. 7d, 12h, 30m, 2w "
             "(s=seconds, m=minutes, h=hours, d=days, w=weeks)."
         ) from exc
 
@@ -134,6 +134,7 @@ def run_health(
     account_sid: Optional[str] = None,
     auth_token: Optional[str] = None,
     agent_id: Optional[str] = None,
+    allow_mono: bool = False,
 ) -> int:
     """Pull recent recordings for ``stack``, run the folder health aggregate
     over the download directory, and print the health output (Voice
@@ -153,10 +154,10 @@ def run_health(
     from . import scanfolder as _scanfolder
 
     stack = (stack or "").strip().lower()
-    if stack not in HEALTH_STACKS:
+    if stack not in _capture.PULL_STACKS:
         raise ValueError(
             f"{stack!r} has no health command; the platform health entries "
-            f"are: {', '.join(HEALTH_STACKS)}."
+            f"are: {', '.join(_capture.PULL_STACKS)}."
         )
     cutoff = _window_cutoff(last)
     overrides = {k: v for k, v in (("api_key", api_key),
@@ -179,7 +180,8 @@ def run_health(
     # autopsy's mono best-effort path (measured-confidence silence timing;
     # the scope line states what mono establishes). The stricter scoring
     # commands keep their own --allow-mono gate untouched.
-    allow_mono = stack in _capture.MONO_STACKS
+    allow_mono = stack in _capture.MONO_STACKS or (
+        allow_mono and _capture.STACK_CHANNELS[stack] == "mono")
     res = _capture.pull(
         stack, creds, out_dir=out_dir, ids=ids, since=cutoff,
         limit=max(1, int(limit)), allow_mono=allow_mono,
@@ -214,7 +216,7 @@ def run_health(
         from .cli import _atomic_write_text
 
         _atomic_write_text(
-            output, _scanfolder.build_scan_report_html(result, prior_runs))
+            output, _scanfolder.build_scan_report_html(_scanfolder.shared_summary(result), prior_runs))
 
     pull_block = {
         "stack": stack,
@@ -234,7 +236,7 @@ def run_health(
         print(_errors.safe_json_dumps(payload, indent=2))
         return 0
 
-    print(f"hotato {stack} health: pulled {len(res['pulled'])} of "
+    print(f"hotato scan --from {stack}: pulled {len(res['pulled'])} of "
           f"{res['listed']} listed call{'s' if res['listed'] != 1 else ''} "
           f"({len(res['skipped'])} skipped, last {last}) -> {out_dir}")
     if allow_mono:

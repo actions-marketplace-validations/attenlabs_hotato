@@ -15,33 +15,37 @@ log.
 from __future__ import annotations
 
 import datetime as dt
-import json
 import logging
 import os
 import shutil
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
-from sqlalchemy import func, select, true
+from fastapi.responses import JSONResponse
+from sqlalchemy import delete, func, select, true, update
 from sqlalchemy.orm import Session as DbSession
 
-from . import audit, mfa
+from . import audit, bounds, export, mfa
 from . import db as m
 from .deps import (
     AUDIT_ROLES,
     PROJECT_ROLES,
     ROLES,
+    SSO_METHODS,
     ProjectCtx,
     bearer,
     check_token,
     client_ip,
     csrf_guard,
+    end_sessions,
+    ensure_not_deleting,
     get_db,
     owner_ctx,
+    owner_now,
     redirect,
     require_user,
     revoke_sessions,
+    revoke_tokens_of,
     session_user,
 )
 from .security import new_secret_token, sha256_hex
@@ -103,7 +107,7 @@ def signin_policy_save(org_id: str, request: Request, require_mfa: str = Form("o
         return _page(request, db, org, user, 400, error=str(exc))
     if require_mfa != "off":
         here = db.get(m.Session, mfa.current_session_hash(request))
-        if here is None or not (here.mfa or here.method == "sso"):
+        if here is None or not (here.mfa or here.method in SSO_METHODS):
             return _page(request, db, org, user, 400, error=(
                 "Turn on two-factor sign-in for your own account first (Account), then sign "
                 "in with it, so requiring it cannot lock you out."))
@@ -121,9 +125,11 @@ def signin_policy_save(org_id: str, request: Request, require_mfa: str = Form("o
 # --------------------------------------------------------------------- roles
 
 def _member(db: DbSession, org_id: str, user_id: str) -> m.Membership:
-    mem = db.scalar(select(m.Membership).where(m.Membership.org_id == org_id,
-                                               m.Membership.user_id == user_id))
+    mem = db.scalar(select(m.Membership).where(
+        m.Membership.org_id == org_id, m.Membership.user_id == user_id
+    ).execution_options(populate_existing=True))
     if mem is None:
+        db.rollback()
         raise HTTPException(404, "not found")
     return mem
 
@@ -133,28 +139,40 @@ def owners(db: DbSession, org_id: str) -> int:
         m.Membership.org_id == org_id, m.Membership.role == "owner")) or 0
 
 
-def set_role(db: DbSession, mem: m.Membership, role: str) -> bool:
+def change_role(db: DbSession, mem: m.Membership, role: str) -> bool:
     """Change a workspace role, never leaving the workspace without an owner.
-    Ends the person's sessions when the role changes. False = refused."""
+    False = refused. The caller holds the workspace (deps.hold_org) since before it
+    read ``mem`` and commits the change and revocation together."""
+    if mem.role == "owner" and role != "owner":
+        if owners(db, mem.org_id) <= 1:
+            return False
+        revoke_tokens_of(db, mem.org_id, mem.user_id)   # only owners make them
+    if mem.role != role:
+        end_sessions(db, mem.user_id)
+        mem.role = role
+    db.flush()
+    return True
+
+
+def set_role(db: DbSession, mem: m.Membership, role: str) -> bool:
+    """change_role for one person, with the commit and the end of their sessions."""
     if role not in ROLES:
         raise HTTPException(400, "role must be owner, member, viewer or auditor")
-    if mem.role == role:
-        return True
-    if mem.role == "owner" and owners(db, mem.org_id) <= 1:
-        return False
-    mem.role = role
+    done = change_role(db, mem, role)
     db.commit()
-    revoke_sessions(db, mem.user_id)
-    return True
+    return done
 
 
 @router.post("/p/{pid}/settings/members/{member_user_id}/role",
              dependencies=[Depends(csrf_guard)])
 def member_role(member_user_id: str, request: Request, role: str = Form(""),
                 ctx: ProjectCtx = Depends(owner_ctx), db: DbSession = Depends(get_db)):
+    if role not in ROLES:
+        raise HTTPException(400, "role must be owner, member, viewer or auditor")
+    me = session_user(request, db)
+    owner_now(request, db, ctx.org.id, me.id if me else "")
     mem = _member(db, ctx.org.id, member_user_id)
     old = mem.role
-    me = session_user(request, db)
     if not set_role(db, mem, role):
         raise HTTPException(409, "An organisation needs at least one owner.")
     if old != role and me is not None:
@@ -172,23 +190,25 @@ def member_project_role(member_user_id: str, request: Request, role: str = Form(
                         ctx: ProjectCtx = Depends(owner_ctx), db: DbSession = Depends(get_db)):
     """A per-project role for a non-owner; blank removes it (the workspace role
     applies again). Owners always keep owner on every project."""
+    if role not in ("",) + tuple(PROJECT_ROLES):
+        raise HTTPException(400, "role must be blank, none, viewer, member or auditor")
+    me = session_user(request, db)
+    owner_now(request, db, ctx.org.id, me.id if me else "")
     mem = _member(db, ctx.org.id, member_user_id)
     if mem.role == "owner":
+        db.rollback()
         raise HTTPException(400, "an owner has every project; change the workspace role first")
     row = db.scalar(select(m.ProjectRole).where(m.ProjectRole.project_id == ctx.project.id,
                                                 m.ProjectRole.user_id == member_user_id))
     if role == "":
         if row is not None:
             db.delete(row)
-    elif role in PROJECT_ROLES:
+    else:
         if row is None:
             row = m.ProjectRole(project_id=ctx.project.id, user_id=member_user_id, role=role)
             db.add(row)
         row.role, row.updated_at = role, m.utcnow()
-        row.updated_by = session_user(request, db).id
-    else:
-        raise HTTPException(400, "role must be blank, none, viewer, member or auditor")
-    db.commit()
+        row.updated_by = me.id
     revoke_sessions(db, member_user_id)
     return redirect(f"/p/{ctx.project.id}/settings#members")
 
@@ -204,20 +224,15 @@ def member_sessions_revoke(org_id: str, member_user_id: str, user=Depends(requir
 
 
 @router.get("/orgs/{org_id}/members/{member_user_id}/export.json")
-def member_export(org_id: str, member_user_id: str, user=Depends(require_user),
+def member_export(org_id: str, member_user_id: str, request: Request, user=Depends(require_user),
                   db: DbSession = Depends(get_db)):
     """An owner answering a data-subject request: what this workspace holds
     about one of its members."""
-    from fastapi.responses import Response
-
-    from .account import personal_data
+    from .account import personal_download
     org = _owner(org_id, user, db)
     _member(db, org.id, member_user_id)
-    body = json.dumps(personal_data(db, db.get(m.User, member_user_id), org_id=org.id),
-                      indent=2, sort_keys=True, default=str)
-    return Response(body, media_type="application/json", headers={
-        "Content-Disposition": f'attachment; filename="hotato-member-{member_user_id}.json"',
-        "Cache-Control": "private, no-store"})
+    return personal_download(request, db, db.get(m.User, member_user_id),
+                             f"hotato-member-{member_user_id}.json", org.id)
 
 
 # ------------------------------------------------------------------ deletion
@@ -291,14 +306,6 @@ def _files(db: DbSession, pids: list) -> tuple:
     return audio, bundles
 
 
-def _inside(root: str, rel: str) -> Optional[str]:
-    """``rel`` as a path inside the artifact root (never the root), or None."""
-    path = os.path.realpath(os.path.join(root, rel))
-    if path == root or os.path.commonpath([root, path]) != root:
-        return None
-    return path
-
-
 def _shared(db: DbSession, pids: list, audio: set) -> set:
     """The recordings in ``audio`` a row outside ``pids`` also names (a demo
     sample several projects point at): those stay."""
@@ -352,27 +359,73 @@ def _project_dirs(pids: list) -> list:
 
 
 def _purge_projects(settings, db: DbSession, org_id: str, pids: list) -> dict:
-    """Delete projects with everything they stored. The artifact bucket
-    (storage.py, HOTATO_CLOUD_ARTIFACT_BUCKET) goes first and strictly: a
-    bucket failure raises storage.StoreError before any row is touched, so the
-    project stays and the next run tries again. Then the rows (the database
-    cascades), then the local copies."""
+    """Delete projects with everything they stored. The rows go
+    first but uncommitted (the database cascades), then the artifact bucket
+    (storage.py, HOTATO_CLOUD_ARTIFACT_BUCKET), strictly: a bucket failure
+    raises storage.StoreError and the caller's session rolls the rows back, so
+    the project stays and the next run tries again. Then the commit, then the
+    local copies."""
     from . import simrun, storage
     from .samples import DIR as SAMPLES
     root = simrun.artifact_root(settings)
+    # A write also locks on SQLite. Serialize the inventory with publication.
+    scope = (m.Project.id.in_(pids), m.Project.org_id == org_id)
+    db.execute(update(m.Project).where(*scope).values(name=m.Project.name))
+    pids = list(db.scalars(select(m.Project.id).where(*scope)))
     audio, bundles = _files(db, pids)
+    # Never recursively delete an arbitrary directory named by a bundle row.
+    bundles = {b for b in bundles if b and b.split(os.sep)[0] in pids}
+    dirs = []
+    for rel in sorted(bundles | set(_project_dirs(pids))):
+        path = storage.local_path(root, rel)
+        if not path:
+            continue
+        if not _dir_shared(db, pids, rel):
+            dirs.append((rel, path))
+            continue
+        # A single shared recording must not protect every private sibling.
+        # Enumerate the mixed tree instead of recursively deleting it.
+        names = {os.path.relpath(os.path.join(folder, name), root)
+                 for folder, _, files_in_dir in os.walk(path) for name in files_in_dir}
+        store = storage.for_settings(settings)
+        if store is not None:
+            prefix = storage.key(settings, rel) + "/"
+            try:
+                names.update(storage._rel_of_key(settings, key) for key in store.list(prefix)
+                             if key.startswith(prefix))
+            except Exception as exc:
+                raise storage.StoreError("artifact listing failed") from exc
+        protected = tuple(b.rstrip(os.sep) + os.sep for b in db.scalars(
+            select(m.TestSetItem.bundle_path).where(m.TestSetItem.project_id.not_in(pids))))
+        audio.update(name for name in names if not name.startswith(protected))
     audio -= _shared(db, pids, audio)
-    files = [(r, p) for r in sorted(a for a in audio if a) if (p := _inside(root, r))]
-    dirs = [(r, p) for r in sorted({b for b in bundles if b} | set(_project_dirs(pids)))
-            if (p := _inside(root, r)) and not _dir_shared(db, pids, r)]
-    objects = sum(storage.remove(settings, os.path.relpath(p, root), strict=True)
-                  for _, p in files)
-    objects += sum(storage.remove_dir(settings, os.path.relpath(p, root), strict=True)
-                   for _, p in dirs)
+    files = [(r, p) for r in sorted(a for a in audio if a) if (p := storage.local_path(root, r))]
+    # Keep an inventory through the row commit. A crash or failed local
+    # unlink leaves the daily recording retry queue a name to work from,
+    # even after the workspace (and its policy) have gone.
+    local = {path for _, path in files if os.path.isfile(path)}
+    for _, path in dirs:
+        for folder, _, names in os.walk(path):
+            local.update(os.path.join(folder, name) for name in names)
+    for pid in pids:
+        marker = storage.local_path(root, os.path.join(SAMPLES, pid + ".copied"))
+        if marker and os.path.isfile(marker):
+            local.add(marker)
+    queued = {path: m.PendingRecordingDelete(org_id=org_id, path=os.path.relpath(path, root))
+              for path in local if not os.path.islink(path)}
+    db.add_all(queued.values())
     for pid in pids:
         p = db.get(m.Project, pid)
         if p is not None:
             db.delete(p)
+    # Let the database refuse before anything irreversible: a constraint or a
+    # lock fails here, with every object and file still in place. A bucket
+    # failure then rolls the rows back, and the next run tries again.
+    db.flush()
+    objects = sum(storage.remove(settings, os.path.relpath(p, root), strict=True)
+                  for _, p in files)
+    objects += sum(storage.remove_dir(settings, os.path.relpath(p, root), strict=True)
+                   for _, p in dirs)
     db.commit()
     n_files = 0
     for _, path in files:
@@ -382,10 +435,20 @@ def _purge_projects(settings, db: DbSession, org_id: str, pids: list) -> dict:
         if os.path.isdir(path) and _unlink(path, tree=True):
             n_dirs += rel in bundles
     for pid in pids:   # the "samples copied" marker
-        marker = _inside(root, os.path.join(SAMPLES, pid + ".copied"))
+        marker = storage.local_path(root, os.path.join(SAMPLES, pid + ".copied"))
         if marker and os.path.isfile(marker):
             _unlink(marker)
     out = {"projects": len(pids), "files": n_files, "bundles": n_dirs}
+    pending = 0
+    for path, entry in queued.items():
+        if os.path.lexists(path):
+            pending += 1
+        else:
+            db.delete(entry)
+    if queued:
+        db.commit()
+    if pending:
+        out["files_pending"] = pending
     if objects:
         out["objects"] = objects
     return out
@@ -434,6 +497,13 @@ def purge_deletions(settings, sessions, now: Optional[dt.datetime] = None) -> di
             members = db.scalar(select(func.count()).select_from(m.Membership)
                                 .where(m.Membership.org_id == oid)) or 0
             if org is not None:
+                # Sessions have no membership FK. End account sessions and this
+                # workspace's SSO sessions, not another workspace's SSO login.
+                users = select(m.Membership.user_id).where(m.Membership.org_id == oid)
+                db.execute(delete(m.Session).where(
+                    (m.Session.sso_org_id == oid) |
+                    (m.Session.sso_org_id.is_(None) & m.Session.user_id.in_(users))))
+                db.execute(delete(m.MfaChallenge).where(m.MfaChallenge.user_id.in_(users)))
                 db.delete(org)
                 db.commit()
             res["members"] = members
@@ -477,8 +547,13 @@ def daily(settings, sessions, now: Optional[dt.datetime] = None) -> dict:
 @router.post("/orgs/{org_id}/security/scim/token", dependencies=[Depends(csrf_guard)])
 def scim_token_create(org_id: str, request: Request, user=Depends(require_user),
                       db: DbSession = Depends(get_db)):
-    from .enterprise import _page
-    org = _owner(org_id, user, db)
+    from .enterprise import _page, owner_change
+    org = owner_change(request, db, org_id, user)
+    limit = request.app.state.settings.max_issues_per_hour
+    since = m.utcnow() - dt.timedelta(hours=1)
+    bounds.check_rows(db, select(m.ScimToken.id).where(m.ScimToken.org_id == org.id,
+                      m.ScimToken.created_at >= since), limit - 1,
+                      f"workspace may create {limit} SCIM tokens per hour", status=429)
     raw = new_secret_token("scim_")
     db.add(m.ScimToken(org_id=org.id, token_hash=sha256_hex(raw), hint=raw[:9],
                        created_by=user.id))
@@ -501,17 +576,19 @@ def scim_token_revoke(org_id: str, tid: str, user=Depends(require_user),
 
 @router.post("/orgs/{org_id}/security/scim/groups/{gid}/role",
              dependencies=[Depends(csrf_guard)])
-def scim_group_role(org_id: str, gid: str, role: str = Form(""), user=Depends(require_user),
-                    db: DbSession = Depends(get_db)):
+def scim_group_role(org_id: str, gid: str, request: Request, role: str = Form(""),
+                    user=Depends(require_user), db: DbSession = Depends(get_db)):
     from . import scim
-    org = _owner(org_id, user, db)
-    g = db.get(m.ScimGroup, gid)
-    if g is None or g.org_id != org.id:
-        raise HTTPException(404, "not found")
+    from .enterprise import owner_change
     if role not in ("",) + ROLES:
         raise HTTPException(400, "role must be blank, owner, member, viewer or auditor")
+    org = owner_change(request, db, org_id, user)
+    g = db.get(m.ScimGroup, gid)
+    if g is None or g.org_id != org.id:
+        db.rollback()
+        raise HTTPException(404, "not found")
     g.role = role or None
-    db.commit()
+    db.flush()      # one commit with the roles: whoever asks is an owner until then
     scim.apply_group_roles(db, org.id, scim.group_user_ids(db, g.id))
     return _security(org, "scim", "scim-group")
 
@@ -539,6 +616,7 @@ def audit_reader(request: Request, org_id: str, db: DbSession) -> None:
         p = db.get(m.Project, tok.project_id)
         if p is None or p.org_id != org_id:
             raise HTTPException(404, "not found")
+        ensure_not_deleting(db.get(m.Org, org_id), p)
         return
     user = session_user(request, db)
     if user is None:
@@ -584,19 +662,6 @@ def audit_api_ndjson(org_id: str, request: Request, after: int = 0, action: str 
     """Every matching entry as JSON lines, streamed."""
     audit_reader(request, org_id, db)
     f = _filters(after, action, actor, since, until)
-    sessions = request.app.state.sessions
-
-    def lines():
-        last = f.pop("after")
-        with sessions() as s:
-            while True:
-                rows = audit.query(s, org_id, after=last, limit=AUDIT_API_MAX, **f)
-                if not rows:
-                    return
-                pii = audit.pii_map(s, rows)
-                yield "".join(json.dumps(audit.as_dict(e, pii), sort_keys=True,
-                                         ensure_ascii=False) + "\n" for e in rows)
-                last = rows[-1].seq
-
-    return StreamingResponse(lines(), media_type="application/x-ndjson",
-                             headers={"Cache-Control": "private, no-store"})
+    budget = bounds.Budget(request.app.state.settings)
+    chunks = audit.export_lines(db, org_id, budget=budget, **f)
+    return export.text_download(chunks, budget, "application/x-ndjson")

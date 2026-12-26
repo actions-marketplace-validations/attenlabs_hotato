@@ -90,7 +90,8 @@ def _parse_text(text: str, path: str) -> Any:
         yaml = None
     if yaml is not None:
         try:
-            return yaml.safe_load(text)
+            from .yaml_load import load
+            return load(yaml, text)
         except Exception as exc:  # yaml.YAMLError and friends
             raise SimError(f"{path}: not valid YAML ({exc})") from exc
     try:
@@ -476,9 +477,11 @@ def make_llm(provider: Optional[str] = None, model: Optional[str] = None,
 # =========================================================================
 
 class AgentReply:
-    def __init__(self, text: str, tool_calls: Optional[List[Dict[str, Any]]] = None):
+    def __init__(self, text: str, tool_calls: Optional[List[Dict[str, Any]]] = None,
+                 latency_ms: Optional[int] = None):
         self.text = text
         self.tool_calls = tool_calls or []
+        self.latency_ms = latency_ms
 
 
 class AgentTarget:
@@ -906,7 +909,7 @@ def exit_code(result: Dict[str, Any], min_pass_rate: float = 1.0) -> int:
 
 def render_text(result: Dict[str, Any]) -> str:
     s = result["summary"]
-    lines = [f"hotato test run: {s['cases']} case(s) against "
+    lines = [f"Conversation test: {s['cases']} case(s) against "
              f"{result['agent']['stack']}:{result['agent']['id']}  "
              f"(judge {result['judge']['provider']}/{result['judge']['model']})"]
     for c in result["cases"]:
@@ -945,14 +948,14 @@ def render_html(result: Dict[str, Any]) -> str:
     body = [f"<h1>hotato test run</h1><p class='m'>{e(result['agent']['stack'])}:"
             f"{e(result['agent']['id'])} &middot; judge {e(result['judge']['provider'])}/"
             f"{e(result['judge']['model'])} &middot; {e(result['started_at'])}</p>",
-            f"<p>{s['cases']} case(s), mean pass rate {s['pass_rate']:.0%}, "
-            f"{s['pass_all']} passed every repeat.</p>"]
+            f"<p>{e(str(s['cases']))} case(s), mean pass rate {s['pass_rate']:.0%}, "
+            f"{e(str(s['pass_all']))} passed every repeat.</p>"]
     for c in result["cases"]:
         cls = "pass" if c["pass_all"] else "fail"
         body.append(f"<div class='card'><h2><span class='{cls}'>"
                     f"{'PASS' if c['pass_all'] else 'FAIL'}</span> {e(c['name'])}</h2>"
                     f"<p class='m'>Goal: {e(c['goal'])}<br>Persona: {e(c['persona'])}</p>"
-                    f"<p>{c['passed']}/{c['repeats']} runs passed (pass rate "
+                    f"<p>{e(str(c['passed']))}/{e(str(c['repeats']))} runs passed (pass rate "
                     f"{c['pass_rate']:.0%}).</p><table><tr><th>Criterion</th>"
                     "<th>Pass rate</th></tr>")
         for cr in c["criteria"]:
@@ -966,7 +969,7 @@ def render_html(result: Dict[str, Any]) -> str:
             if r["error"]:
                 body.append(f"<p class='fail'>{e(r['error'])}</p>")
             for t in r["transcript"]:
-                body.append(f"<p><b class='{t['role']}'>{t['role']}</b> "
+                body.append(f"<p><b class='{e(t['role'])}'>{e(t['role'])}</b> "
                             f"<span class='m'>{t['t']:.1f}s</span> {e(t['text'])}</p>")
             if r["verdicts"]:
                 body.append("<table><tr><th>Criterion</th><th>Verdict</th>"

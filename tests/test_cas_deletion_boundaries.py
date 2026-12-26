@@ -17,6 +17,8 @@ import pytest
 
 from hotato.fleet.store import ArtifactStore
 
+from ._hang import local_response
+
 
 @pytest.mark.parametrize(
     "bad",
@@ -69,7 +71,7 @@ def _request(base, path, token):
     req = urllib.request.Request(base + path)
     req.add_header("Authorization", "Bearer " + token)
     try:
-        with urllib.request.urlopen(req, timeout=5) as response:
+        with local_response(req) as response:
             return response.status, response.read(), dict(response.headers)
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read(), dict(exc.headers)
@@ -205,6 +207,29 @@ def test_put_file_concurrent_writers_agree_on_digest(tmp_path):
     assert errors == []
     assert set(results) == {expected}
     assert store.verify(expected)
+
+
+@pytest.mark.parametrize("prefix", ["\\\\?\\", "\\\\?\\UNC\\"])
+def test_a_windows_extended_path_is_still_inside_the_store(tmp_path, monkeypatch, prefix):
+    """While another writer publishes the same blob, Windows can return its real
+    path with the extended-length prefix and the folder's without it."""
+    store = ArtifactStore(str(tmp_path / "store"))
+    digest = "ab" * 32
+    real = os.path.realpath
+    unc = "UNC" in prefix
+    where = {"leaf": real(store._blob_path(digest))}
+
+    def realpath(path, **kw):
+        if str(path) == store._blob_path(digest):
+            return prefix + where["leaf"]
+        return ("\\\\" if unc else "") + real(path, **kw)
+
+    monkeypatch.setattr(os.path, "realpath", realpath)
+    assert store._resolved_blob_path(digest) == store._blob_path(digest)
+    # The prefix does not hide a path that really leaves the store.
+    where["leaf"] = str(tmp_path / "elsewhere" / digest)
+    with pytest.raises(ValueError, match="outside the content store"):
+        store._resolved_blob_path(digest)
 
 
 def test_put_bytes_refuses_symlinked_fanout_escape(tmp_path):

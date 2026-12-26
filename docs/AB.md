@@ -14,9 +14,13 @@ hotato ab --contracts contracts \
 The suite is the pinned contracts under `--contracts` (see `hotato pin`).
 Each is replayed once as pinned and, with `--variants N`, as N caller-timing
 variants (earlier or later start, a shorter or longer turn, a pause, line
-noise). Both agents hear the same caller audio, so every trial is a pair.
+noise). With `--noise babble,tv,wind,speakerphone_echo` each variant also gets a named
+acoustic scene (see [REPLAY.md](REPLAY.md)). Both agents hear the same caller audio, so every trial is a pair
+(under `speakerphone_echo` each agent hears its own echo on top).
 Agent targets are the same as `--replay-agent` (`cmd:`, `ws://`, `livekit:`,
-`pipecat:`; see [REPLAY.md](REPLAY.md)).
+`pipecat:`, `vapi:`, `elevenlabs:`; see [REPLAY.md](REPLAY.md)). The two agents
+may be on different hosted vendors; the run states one total for every call on
+both and `--replay-max-calls` caps that total.
 
 ## What it reports
 
@@ -28,9 +32,39 @@ Agent targets are the same as `--replay-agent` (`cmd:`, `ws://`, `livekit:`,
   else `no_difference_detected`. That is not proof the agents are equal: a
   small suite rarely excludes zero, so add variants.
 
-Trials one agent could not complete (a recording that cannot be scored) are
-left out and listed. `ab.json` and `ab.md` are written to `--out`
+Trials one agent could not complete (a recording that cannot be scored, or a
+call to a hosted `vapi:` or `elevenlabs:` agent that failed) are left out and
+listed. A local agent that dies on a variant counts as failed there. `ab.json` and `ab.md` are written to `--out`
 (default `.hotato/ab/`).
+
+## Send the result to someone
+
+```bash
+hotato ab --contracts contracts \
+  --agent-a 'cmd:python agent.py --config v1.json' \
+  --agent-b 'cmd:python agent.py --config v2.json' \
+  --handoff before-after.html
+```
+
+The page shows each pinned call before (A) and after (B): pass or fail, how
+long the agent took to first stop, and how long both were talking up to that
+stop (or during the first 3 seconds, if it does not stop). If the agent stops and then
+talks over the caller again, the page does not show it. It holds no audio,
+transcript, agent command, call id, file name or path.
+
+- NOT SCORABLE, never FIXED: a call without a usable result on both versions.
+  The page says why: the replay failed, the call could not be scored, the score
+  was refused, the pin was altered, or a check saved with it could not be
+  decided.
+- Other checks saved with the call are shown as PASS, FAIL or NOT DECIDED. A
+  failed one makes the call FAIL. One that could not be decided counts the way
+  the pin's `inconclusive_policy` says: `report` (the default) leaves the
+  result to the timing, `fail` makes the call FAIL, and `refuse` makes it NOT
+  SCORABLE.
+- The page is stricter than the pass rate above. The pass rate looks at timing
+  only, so it can count as held a call the page marks FAIL or NOT SCORABLE. The
+  terminal and `ab.md` say so when that happens. Variants are in the pass rate
+  and not on the page.
 
 ## Exit codes
 

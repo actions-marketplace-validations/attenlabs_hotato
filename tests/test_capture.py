@@ -102,6 +102,86 @@ def test_setup_telnyx_names_dual_wav_and_the_pull_command(capsys):
     assert capsys.readouterr().out.strip() == text.strip()
 
 
+def test_setup_bland_names_record_true_mono_and_ends_with_the_pull(capsys):
+    """Bland setup names the documented ``record: true`` Send Call option,
+    says the recording is mono, and ends with the pull that fetches it;
+    `connect --setup bland` folds to the same text."""
+    text = cap.setup_text("bland")
+    assert '"record": true' in text and "/v1/calls" in text
+    assert "recording_url" in text
+    assert "MONO" in text and "--allow-mono" in text
+    assert text.strip().splitlines()[-1].strip().startswith("hotato scan --from bland")
+    assert "bland" in cap.SETUP_STACKS
+    assert "bland" not in cap.STACKS  # setup only; capture stays the five
+    assert cli._dispatch(["connect", "--setup", "bland"]) == 0
+    assert capsys.readouterr().out.strip() == text.strip()
+
+
+def test_setup_cartesia_names_saved_recording_mono_and_ends_with_the_pull(capsys):
+    """Cartesia setup names the documented saved-recording endpoints, says the
+    recording is treated as mono because its channel layout is unconfirmed,
+    names CARTESIA_AGENT_ID for listing, and ends with the pull that fetches
+    it; `connect --setup cartesia` folds to the same text."""
+    text = cap.setup_text("cartesia")
+    assert "/agents/calls" in text and "/audio" in text
+    assert "MONO" in text and "unconfirmed" in text and "--allow-mono" in text
+    assert "CARTESIA_AGENT_ID" in text
+    assert text.strip().splitlines()[-1].strip() == (
+        "hotato scan --from cartesia --allow-mono")
+    assert "cartesia" in cap.SETUP_STACKS
+    assert "cartesia" not in cap.STACKS  # setup only; capture stays the five
+    assert cli._dispatch(["connect", "--setup", "cartesia"]) == 0
+    assert capsys.readouterr().out.strip() == text.strip()
+
+
+def test_setup_elevenlabs_names_record_voice_mono_and_ends_with_the_pull(capsys):
+    """ElevenLabs setup names the privacy setting that keeps call audio and the
+    ones that remove it, says the recording is mono and that the transcript is
+    fetched too, names the adapter's credential variables, and ends with the
+    pull command; `connect --setup elevenlabs` folds to the same text."""
+    assert "elevenlabs" in cap.SETUP_STACKS
+    assert "elevenlabs" not in cap.STACKS  # setup only; capture stays the five
+    text = cap.setup_text("elevenlabs")
+    assert "transcript and metadata" in text and "<audio>.call.json" in text
+    for env_name in cap.CONNECT_SPECS["elevenlabs"]["env"].values():
+        assert env_name in text
+    assert "/v1/convai/agents/" in text
+    assert '{"platform_settings": {"privacy": {"record_voice": true}}}' in text
+    for setting in ("delete_audio", "retention_days", "zero_retention_mode"):
+        assert setting in text
+    assert "MONO" in text and "cannot attribute talk-over" in text
+    assert "--allow-mono" in text and "HOTATO_ALLOW_MONO=1" in text
+    assert "indicative" in text
+    assert text.strip().splitlines()[-1].strip() == (
+        "hotato scan --from elevenlabs --allow-mono")
+    assert cli._dispatch(["connect", "--setup", "elevenlabs"]) == 0
+    assert capsys.readouterr().out.strip() == text.strip()
+
+
+def test_setup_synthflow_names_save_recordings_mono_and_ends_with_the_pull(capsys):
+    """Synthflow setup names the documented Save Recordings setting and its API
+    field, says the recording is mono and that listing calls needs
+    SYNTHFLOW_MODEL_ID, gives the recording endpoint that replaces the
+    deprecated recording_url, and ends with the pull command;
+    `connect --setup synthflow` folds to the same text."""
+    assert "synthflow" in cap.SETUP_STACKS
+    assert "synthflow" not in cap.STACKS  # setup only; capture stays the five
+    text = cap.setup_text("synthflow")
+    assert "Save Recordings" in text
+    assert "/v2/assistants/" in text and '{"is_recording": true}' in text
+    assert "deprecated recording_url" in text
+    assert "/v2/calls/CALL_ID/recording" in text
+    for env_name in cap.CONNECT_SPECS["synthflow"]["env"].values():
+        assert env_name in text
+    assert "Listing calls needs SYNTHFLOW_MODEL_ID" in text
+    assert "MONO" in text and "--allow-mono" in text
+    assert "indicative" in text
+    assert text.strip().splitlines()[-1].strip() == (
+        "hotato scan --from synthflow --allow-mono")
+    assert cli._dispatch(["connect", "--setup", "synthflow"]) == 0
+    assert capsys.readouterr().out.strip() == text.strip()
+
+
 def test_setup_unknown_stack_raises():
     with pytest.raises(ValueError):
         cap.setup_text("bogus")

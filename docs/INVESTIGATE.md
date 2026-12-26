@@ -3,11 +3,19 @@
 Point it at one recording -- a local dual-channel WAV, or a live pull by
 call id -- and it authenticates the source, runs the input-health gate,
 scans for candidate turn-taking moments, and prints the exact command to
-turn each one into a signed, CI-ready contract.
+turn each barge-in or talk-over into a CI-ready contract (signed only with a signing key).
+Dead air prints `not pinnable: dead air (silence timing)` and a slow reply
+prints `not pinnable: latency spike (silence timing)`
+instead: a yield/hold test measures what the agent does when the caller cuts
+in, so it cannot stand in for a silence.
 
 ```bash
-hotato pin --promote <candidate_ref> --expect yield|hold
+hotato pin --promote .hotato/investigate-state.json#1 --expect yield
 ```
+
+Use the number of a barge-in or talk-over row; the output prints the command
+only for those. Pinning any other row is refused with the rows that can be
+pinned (the rule is in `hotato.incident_actions`).
 
 The one decision that stays with you: which candidate is a bug, and whether
 the agent should have *yielded* (stopped) or *held* (kept talking through a
@@ -21,28 +29,27 @@ hotato check call.wav --rank                        # a local WAV
 hotato check --rank --stack vapi --call-id abc123    # or pull live
 ```
 
-Give it a local `SOURCE` path, or `--stack`/`--call-id`, never both. Stacks:
-`vapi`, `twilio`, `retell`, `bland`, `elevenlabs`, `synthflow`, `millis`,
-`cartesia`. LiveKit and Pipecat capture in your own infra: run `hotato connect
+Give it a local `SOURCE` path, or `--stack`/`--call-id`, never both.
+`--stack` takes the [pull stacks](CONNECT.md), including Telnyx and the
+[additional adapters](INTEGRATIONS.md). LiveKit and Pipecat capture in your own infra: run `hotato connect
 --setup <name>` and pass the resulting WAV as `SOURCE`. `--allow-mono`
 accepts a mono/mixed recording, but a summed channel can't score separated
 candidates.
 
 Flags: `--min-gap` (min. gap in seconds to surface, default `2.0`), `--top`
-(candidates shown, default `10`, `0` = all), `--caller-channel` /
+(candidate limit, default `10`, `0` = all), `--caller-channel` /
 `--agent-channel`, `--state PATH` (default `.hotato/investigate-state.json`).
 
 ### What it reports
 
-```
-hotato check --rank: call.wav
-  capture origin: operator-asserted local file (call.wav)
-  input health: <trust recommendation>
-  verdict path: eligible (a labeled event here can carry a yield/hold verdict)
-  N candidate moment(s) (showing N):
-    [1] t=42.18s <kind>  <durations>
-        label: hotato pin --promote .hotato/investigate-state.json#1 --expect yield|hold
-  state remembered at: .hotato/investigate-state.json
+The text report highlights one candidate and prints its `pin` command if eligible,
+capture origin, input health and verdict status. Use the rank in that
+command: the highlighted moment need not be `#1`. `--all` shows the
+other candidates up to `--top`. JSON output also respects `--top`;
+the state file keeps every candidate.
+
+```bash
+hotato check call.wav --rank --all --top 0
 ```
 
 ## Capture origin: tracked every run
@@ -71,7 +78,7 @@ verdict path is refused.
 ## State and candidate refs
 
 State persists to `.hotato/investigate-state.json` (run-numbered, atomically
-written) in the same shape `hotato analyze` / `hotato scan` use, so it's a
+written) with a ranked `candidates` list. Unlike a folder health summary, it is a
 valid `FILE#N` candidate ref for `hotato pin --promote`. `#1` is the top-ranked candidate.
 
 ## Label a candidate into a contract
@@ -91,8 +98,9 @@ hotato pin --promote .hotato/investigate-state.json#1 \
 Writes `contracts/<id>.hotato/`. The id defaults to a slug from the source,
 onset, and label; `--id` names it, `--force` overwrites. `--pre`/`--post`
 (defaults `2.0`/`6.0`) set the clip window before/after the onset;
-`--no-clip` keeps the full recording. If the verdict path was refused, add
-`--confirm-channels` to carry it through `contract verify`. Source
+`--no-clip` keeps the full recording. If the mapping was refused, verify it and rerun `check --rank` with
+`--confirm-channels` before pinning. The state carries the confirmed mapping.
+Confirmation does not clear crosstalk. Source
 basenames are redacted by default; `--include-identifiers` keeps them.
 
 A contract, not a bare fixture, is the point: it carries the trust block,
@@ -116,7 +124,7 @@ machine unless you pull it from your own stack
 
 `hotato pin`:
 
-- **`0`** -- a signed, CI-ready contract was written.
+- **`0`** -- a CI-ready contract (signed only with a signing key) was written.
 - **`2`** -- usage error (a bad `--expect`, a bad candidate ref, an
   unresolved source, an existing contract without `--force`), or not
   scorable.
@@ -127,4 +135,4 @@ machine unless you pull it from your own stack
 - [CONTRACTS.md](CONTRACTS.md) -- the failure-contract bundle.
 - [TRUST.md](TRUST.md) -- the input-health scorability gate.
 - [RECAPTURE.md](RECAPTURE.md) -- the stronger, signed fresh-recapture claim.
-- [CONVERSATION-TEST.md](CONVERSATION-TEST.md), [SUITE-RUN.md](SUITE-RUN.md) -- the conversation-QA path.
+- CONVERSATION-TEST.md, SUITE-RUN.md -- the conversation-QA path.

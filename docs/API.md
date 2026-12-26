@@ -17,13 +17,26 @@ function takes keyword arguments only.
 
 ## The envelope
 
-`run_single` and `run_suite` return the same machine-readable dict
-(schema: `src/hotato/schema/envelope.v1.json`):
+`run_single` and `run_suite` return the same machine-readable dict.
+Select the shipped JSON Schema by the **string** `schema_version`:
+
+- `"1"`: `src/hotato/schema/envelope.v1.json` (frozen, unchanged). This
+  includes all fully scored runs and refusals with raw engine readings.
+- `"2"`: `src/hotato/schema/envelope.v2.json` when at least one event
+  could not be measured at all. Validate the **whole** run with v2, even
+  when other events were measured. Those events keep the v1 shape.
+
+`hotato describe --format json` lists the IDs under `schemas.envelope`
+and `schemas.envelope_v2`. A validator pinned to v1 must dispatch on the
+version or reject v2. No previously valid v1 run needs to migrate. Older
+releases emitted the same placeholders tagged `"1"`; those archived runs
+still fail strict v1 validation. For such an archive, validate a **copy**
+with the version set to `"2"`; do not coerce nulls or bypass validation.
 
 ```python
 {
   "tool": "hotato",
-  "schema_version": "1",
+  "schema_version": "1" | "2",
   "mode": "single" | "suite",
   "stack": "generic",            # normalized stack label
   "offline": True,
@@ -35,14 +48,13 @@ function takes keyword arguments only.
   "events": [...],               # one dict per scored event, below
   "fix_map": [...],              # one entry per failing event with a fix
   "funnel": {...} | None,        # systemic pointer, fires only when both axes fail
-  "exit_code": 0 | 1,            # 1 when any scorable event failed; the CLI
-                                 # process exits 2 for a single recording that
-                                 # is not scorable (see Exit codes below)
+  "exit_code": 0 | 1,            # 2.7 score bit, NOT the process status
+                                 # (see Exit codes and errors below)
   "suite": "barge-in",           # run_suite only
 }
 ```
 
-Each event:
+Each measured event:
 
 ```python
 {
@@ -75,6 +87,11 @@ Each event:
     "resume": {                  # only on events where the agent yielded
       "resumed", "resume_gap_sec", "restart_suspected",
     },
+    "pause": {                   # only when the agent paused and went on:
+      "paused_and_went_on",      # [{"start_sec", "length_sec"}], not yields
+      "max_pause_sec",           # 0.7
+      "counted_as_yield",        # the reading if each counted as a yield
+    },
   },
   "fix": None | {                # set on failing events
     "fix_class": "config" | "engagement-control",
@@ -90,6 +107,25 @@ carries `"scorable": False` and a plain `"not_scorable_reason"` instead. It
 sits outside `passed`/`failed`, the fix router, and the funnel -- an input
 problem, not a verdict -- so envelopes for valid recordings stay
 byte-identical.
+
+Check `event.get("scorable", True)` **before** reading the verdict.
+`scorable: false` always means unjudged. Its `passed: false` prevents
+a pass; it does **not** mean a measured failure.
+
+- A missing suite WAV or a refusal by the mono diarization separation
+  gate produces a v2 placeholder. `did_yield`, `seconds_to_yield` and
+  `talk_over_sec` are required and all `null`. The corresponding
+  `signals.barge_in` readings are also null. Neither a hold nor zero
+  seconds of overlap was measured.
+- If scoring ran but the input was refused (for example, too little
+  caller speech, an invalid suite onset on the gated path, echo, leakage
+  or low SNR), raw readings can remain for diagnostics. Don't pool them.
+- On a judged event the marker is absent. `did_yield` is a boolean and
+  `talk_over_sec` a number. `seconds_to_yield` alone can be null, e.g.
+  when the agent held the floor.
+
+An unreadable WAV, mono supplied as stereo, or a missing single file is
+an input error, not a completed score. See [Exit codes and errors](#exit-codes-and-errors).
 
 ## hotato.core
 
@@ -192,6 +228,11 @@ cfg = ScoreConfig(
 )                                  # dyn_margin_db=22.0, backend="energy"
 ```
 
+One threshold sits outside it: `hotato.pause.PAUSE_MAX_SEC` (0.70 s). An agent
+silence shorter than that is not a yield when the agent talks on after it and the
+caller's turn is already over. `run_single(short_pauses_yield=True)` turns that
+off and gives the reading of release 2.10 and earlier.
+
 `VADParams.backend` is `"energy"` (the deterministic reference behind every
 published number) or `"neural"` (an optional Silero VAD cross-check via
 `pip install 'hotato[neural]'`; without the extra, a clean
@@ -216,7 +257,7 @@ self-contained file with inline CSS and SVG, per-event timelines, analytics,
 a frame inspector, and print CSS for PDF. `build_report_md` mirrors it as
 Markdown tables. `write_report` builds in `fmt` (`"html"` or `"md"`), writes
 to `path`, and returns the envelope. Pass `base` (a prior envelope, e.g.
-loaded from `hotato check --onset 3 --format json`) to render per-scenario regression
+loaded from `hotato check call.wav --onset 3 --format json`) to render per-scenario regression
 deltas; `base_label` names it on the page.
 
 ```python
@@ -276,7 +317,10 @@ Writes `events.csv` (one row per event, columns in
 in `FRAME_COLUMNS`), and `envelope.json` into `out_dir` (created if
 missing); `#` comment lines at the top of each CSV document the columns.
 An empty cell means no value for that input; every filled cell is a direct
-measurement.
+measurement. If any event is unjudged, a final `scorable` column is
+appended. On `scorable=false` rows ignore the fail-closed `passed=false`:
+verdict and latency readings are empty and `reasons` gives the input problem. Only judged events enter pooled timing
+statistics. With no judged events the latency SLA has `passed=None`.
 
 ## hotato.stackbench
 
@@ -434,22 +478,79 @@ and alerts (`send_alerts=true`) stay off until the operator turns them on, and l
 runs stop after `timeout_sec`.
 Install: `uvx hotato-mcp` (or `uvx --from hotato hotato-mcp`).
 
-Each tool takes the command's main flags as JSON properties (plus
-`extra_args`, a list of further CLI words), runs the command in-process with
-`--format json`, and returns `{ok, exit_code, command, result, stderr}`.
+Each tool takes the command's main flags as JSON properties. `extra_args`
+accepts only the additional flags listed in the tool schema, not arbitrary CLI
+words. Short commands run in-process, long commands as children. The server
+returns `{ok, exit_code, command, result, stderr}` with known secrets masked.
 `result` is the command's JSON output (keys in
-`src/hotato/schema/output.v1.json`); `ok` is false, and the call an MCP
-error, only on exit 2, where `result` is the error shape
-(`src/hotato/schema/error.v1.json`) naming the next command.
+`src/hotato/schema/output.v1.json`). The outer `exit_code` is the command's
+process status. `ok` is false only on exit 2. For bad input `result` can be
+an error (`src/hotato/schema/error.v1.json`). For a completed but unjudged
+moment it can be a score with its own `result.exit_code`, described below.
+
+MCP `check` on one recording writes the scanned handoff pair by default.
+`out` sets its destination. Only `include_audio: true` opts into a labelled
+listening report. `no_call_id: true` omits the optional provider id; a
+recording fingerprint remains. A folder check returns a path-free summary,
+not a handoff pair; use `scan` for the full local diagnostics.
+
+The `output.v1` required fields stay put: `tool`, `kind`, `schema_version`,
+`id`, `incidents` (including `t_sec` and any `fix`) and `report_path`.
+MCP sets `report_path` to `""` (location withheld), omits `json_path` and
+returns `command: "hotato check"`, not the arguments, raw stderr or file
+links. Handoffs add `schema: "hotato.handoff.v1"` and `audio_included: false`.
+CLI `--handoff --format json` also gives the two output locations; send the
+files, not captured terminal output.
+
+For MCP, use a dedicated working directory. Named paths must stay under
+it; `..`, home expansion, symlinks and special files are refused. Absolute
+paths inside it work. Preflight checks at most 4096 entries, 512 MiB total,
+8 MiB per ordinary file or 256 MiB for recognized media and ONNX files.
+This includes existing output trees. Use the CLI for larger jobs. This is
+not a sandbox: use trusted workspace contents, local services, configured
+stores and commands. Don't let other users change the tree during a run.
+`cmd:` agent and proposer values must match an entry in the operator's
+`HOTATO_MCP_COMMANDS` JSON array of complete `cmd:` strings. A `metrics`
+plugin runs Python, so list it there too, as `metrics:PATH` with the path
+exactly as the call gives it, inside the working directory. Python files in
+a `hotato_metrics/` folder of the working directory, and installed metric
+packages, load without being listed when a check uses a custom metric. Selecting
+environment variables for load-test headers requires the CLI.
+
+The tool schemas give count and timeout limits. `since` covers at most
+366 days. Each UTF-8 JSON line is limited to 1 MiB, 48 levels and 16
+batch members. Use unique integer or string request IDs (strings up to
+256 characters), and reconnect after 65536 requests. Budget 128 KiB for
+serialized arguments and 1 MiB for serialized tool output. A refusal for
+excess output does not roll back files or other effects.
 
 ## Exit codes and errors
 
-Envelopes carry `exit_code`: 0 means every scorable event passed, 1 a
-regression. `hotato.core.process_exit_code(env)` maps the envelope to the
-CLI process exit: a single-recording run whose event isn't scorable
-(silent caller with no onset label, or agent silent at onset; reason in
-`not_scorable_reason`) exits 2 -- an input problem, not a verdict. Suite
-runs count such events in `summary.not_scorable`, keeping their 0/1
-semantics. Malformed input (bad WAV, out-of-range channel, negative onset,
+The score envelope's `exit_code` (also `hotato.sdk.SuiteResult.exit_code`)
+is the **2.7 compatibility field**. It is 1 if that scoring path would have
+counted any failure under 2.7.0, otherwise 0. It is not a coverage check.
+For example, a labelled yield with a silent caller can keep a 1 even though
+it is now unjudged. Missing suite audio keeps a 0 if nothing else failed.
+A hold where the agent paused for under 0.70 s and went on keeps a 1: 2.7
+counted that pause as a yield and failed the hold. It now passes. A yield
+expectation on the same call now fails and keeps a 0.
+The old bit depends on the scoring path **and the expectation**. For
+example, `check WAV --onset … --format json` already refused duplicate
+channels in 2.7.0, contributing 0. The SDK, reports, CSV export
+(`--format csv --out DIR`), `hotato_score` fixture and labelled sets
+previously evaluated the timing limits on those channels. They retain 1
+if that evaluation failed and 0 if it passed. All now report the refusal.
+Use `summary.failed` for measured failures and `summary.not_scorable`
+(absent when zero) for coverage. A refusal never gets a fix or a regression.
+
+For a verdict use the CLI without `--no-fail`, the SDK's `result.passed`,
+or `hotato.core.process_exit_code(env)` on a completed verdict envelope:
+1 for a measured failure, otherwise 2 for incomplete or empty coverage,
+otherwise 0. `--no-fail` returns 0 for completed scores without changing the
+field. The package-level `hotato.run_single` and `hotato.run_suite` are raw
+measurement functions; they do not apply the SDK's additional gates by
+default. See [CI](CI.md#point-it-at-your-own-recordings) for a JSON gate.
+
+Malformed input (bad WAV, out-of-range channel, negative onset,
 unknown suite or stack) raises `ValueError`, surfaced as exit code 2: only
 a file the scorer can fully read gets scored.

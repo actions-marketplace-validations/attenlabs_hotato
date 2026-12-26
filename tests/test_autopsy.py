@@ -76,7 +76,7 @@ def test_stereo_barge_in_example_end_to_end(tmp_path, monkeypatch, capsys):
     assert cli._dispatch(["check", _example("autopsy-01-barge-in-say-do")]) == 0
     out = capsys.readouterr().out
     assert "2 channels, stereo" in out
-    assert "[CRITICAL] BARGE-IN" in out
+    assert "[CRITICAL] Did not stop when interrupted (barge-in)" in out
     assert "overlap=" in out
     # the scanner's plain-English sentence rides along
     assert "the caller took the floor" in out
@@ -94,7 +94,7 @@ def test_stereo_dead_air_and_talk_over_examples(tmp_path, monkeypatch, capsys):
     assert "[CRITICAL] DEAD AIR" in out and "gap=" in out
     assert cli._dispatch(["check", _example("autopsy-03-talk-over")]) == 0
     out = capsys.readouterr().out
-    assert "[CRITICAL] TALK-OVER" in out and "overlap=" in out
+    assert "[CRITICAL] Started before the caller finished (talk-over)" in out and "overlap=" in out
 
 
 def test_stereo_is_deterministic_byte_for_byte(tmp_path, monkeypatch, capsys):
@@ -191,6 +191,30 @@ def test_garbage_input_is_refused_with_reason(tmp_path, monkeypatch, capsys):
     assert "not a readable PCM WAV" in err
 
 
+def test_empty_file_is_refused_in_words(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    empty = tmp_path / "empty.wav"
+    empty.write_bytes(b"")
+    assert cli._dispatch(["check", str(empty)]) == 2
+    err = capsys.readouterr().err
+    assert "()" not in err
+    assert "empty or too short" in err
+    assert "ffmpeg" in err
+
+
+def test_mono_call_with_no_incidents_prints_no_pin_line(tmp_path, monkeypatch, capsys):
+    import wave
+    monkeypatch.chdir(tmp_path)
+    quiet = tmp_path / "quiet.wav"
+    with wave.open(str(quiet), "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000)
+        w.writeframes(b"\x00\x00" * 8000)
+    assert cli._dispatch(["check", str(quiet)]) == 0
+    out = capsys.readouterr().out
+    assert "0 incidents" in out
+    assert "pin:" not in out
+
+
 def test_missing_file_is_refused(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     assert cli._dispatch(["check", str(tmp_path / "absent.wav")]) == 2
@@ -232,7 +256,7 @@ def test_demo_analyzes_the_call_bundled_in_the_wheel(tmp_path, monkeypatch,
     monkeypatch.chdir(tmp_path)
     assert cli._dispatch(["check", "--demo"]) == 0
     out = capsys.readouterr().out
-    assert "BARGE-IN" in out
+    assert "Did not stop when interrupted (barge-in)" in out
     assert "report:" in out
 
 
@@ -328,7 +352,7 @@ def test_report_json_shape_and_incident_ids(tmp_path, monkeypatch, capsys):
         assert inc["severity"] in ("CRITICAL", "WARNING")
         assert inc["kind_key"] in autopsy_mod.COST_KIND_KEYS
     assert result["report_path"] == os.path.join(
-        "hotato-output", f"autopsy-{result['id']}.html")
+        "hotato-output", "local", f"listen-{result['id']}.html")
 
 
 # --- the report's reading order: verdict, timeline, next step, cards -------
@@ -348,8 +372,11 @@ def test_report_leads_with_the_verdict_scorecard_and_timeline(
     # The worst problem is card 1 and its title names the second it began.
     assert result["problems"][0]["severity"] == "CRITICAL"
     assert 'id="p1"' in html
-    # Internal ids ride in data attributes only, never as visible text.
-    visible = re.sub(r"<[^>]*>", " ", html.split("<script>")[0])
+    # Internal ids are visible only inside the pin command a reader copies.
+    page = html.split("<script>")[0]
+    pins = re.findall(r'<code class="pin-cmd">(.*?)</code>', page)
+    assert pins and all(re.fullmatch(rf'hotato pin {result["id"]}#\d+', c) for c in pins)
+    visible = re.sub(r"<[^>]*>", " ", re.sub(r'<code class="pin-cmd">.*?</code>', "", page))
     assert "apx-" not in visible and "VFA-" not in visible
     assert f'data-incidents="{result["id"]}#' in html
     _section_order(html, "<h1>", 'class="tiles"', 'class="card tl"',

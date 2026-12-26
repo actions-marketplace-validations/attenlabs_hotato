@@ -43,6 +43,16 @@ _KIND_ORDER = ("barge-in", "talk-over", "dead-air", "latency-spike",
                "echo-suspected")
 
 
+MATCH_PREFIX = "name-sha256:"
+
+
+def match_key(relative_name: str) -> str:
+    """How a shared scan envelope names a call for ``--against``: a hash of
+    its path inside the folder, so the file name itself never ships."""
+    import hashlib
+    return MATCH_PREFIX + hashlib.sha256(relative_name.encode("utf-8")).hexdigest()[:32]
+
+
 def load_previous(against: str, *, min_gap_sec: float) -> Tuple[dict, dict]:
     """Resolve ``--against`` into ``(calls_by_source, meta)``.
 
@@ -85,7 +95,13 @@ def load_previous(against: str, *, min_gap_sec: float) -> Tuple[dict, dict]:
     stored = doc.get("policy_sha")
     meta = {"source": "envelope", "directory": doc.get("directory"),
             "id": doc.get("id"), "policy_sha": stored}
-    return {c["source"]: c for c in calls if c.get("source")}, meta
+    return {(c.get("match_key") or c["source"]): c for c in calls
+            if c.get("match_key") or c.get("source")}, meta
+
+
+def _scored(call: dict) -> bool:
+    """A call too unclear to judge says nothing unless it holds a critical."""
+    return bool(call.get("judged", True) or call.get("critical"))
 
 
 def _side(stats: Optional[dict], sev: str) -> dict:
@@ -118,6 +134,10 @@ def compare_runs(current_calls: List[dict], previous: dict, meta: dict, *,
         raise ValueError(
             f"--tolerance must be >= 0 seconds; got {tolerance_sec}.")
     cur = {c["source"]: c for c in current_calls}
+    if any(isinstance(k, str) and k.startswith(MATCH_PREFIX) for k in previous):
+        # A shared envelope keys calls by a name hash: read it back as names.
+        names = {match_key(n): n for n in cur}
+        previous = {names.get(k, k): v for k, v in previous.items()}
     matched = sorted(set(cur) & set(previous))
     if not matched:
         raise ValueError(
@@ -126,8 +146,14 @@ def compare_runs(current_calls: List[dict], previous: dict, meta: dict, *,
             "names (paths inside the folder).")
     rows = []
     tally = {"worse": 0, "better": 0, "same": 0}
+    not_judged = []
     warning_changed = 0
     for name in matched:
+        if not all(_scored(side[name]) for side in (previous, cur)):
+            # Nothing was found because nothing could be heard: neither
+            # better, worse nor the same.
+            not_judged.append(name)
+            continue
         pks = previous[name].get("kind_stats") or {}
         cks = cur[name].get("kind_stats") or {}
         kinds = []
@@ -167,9 +193,11 @@ def compare_runs(current_calls: List[dict], previous: dict, meta: dict, *,
         "result": overall,
         "tally": {**tally, "matched": len(matched),
                   "warning_changed": warning_changed,
+                  "not_judged": len(not_judged),
                   "only_in_current": len(only_cur),
                   "only_in_previous": len(only_prev)},
         "calls": rows,
+        "not_judged": not_judged,
         "unmatched": {"only_in_current": only_cur,
                       "only_in_previous": only_prev},
     }
@@ -218,10 +246,15 @@ def render_text(gate: dict) -> str:
                     f"{'warning':<7}  {k['kind_key']:<13} "
                     f"{_num(k['previous'])} -> {_num(k['current'])}")
                 first = False
+    if gate.get("not_judged"):
+        lines.append("  not judged in one of the runs, so not compared: "
+                     + ", ".join(gate["not_judged"]))
     for label, names in (("only in this run", gate["unmatched"]["only_in_current"]),
                          ("only in the earlier run",
                           gate["unmatched"]["only_in_previous"])):
         if names:
-            lines.append(f"  unmatched, {label}: {', '.join(names)}")
+            shown = [("a call whose name is hashed (" + n[len(MATCH_PREFIX):][:12] + ")")
+                     if n.startswith(MATCH_PREFIX) else n for n in names]
+            lines.append(f"  unmatched, {label}: {', '.join(shown)}")
     lines.append(f"  gate: {gate['result'].upper()}")
     return "\n".join(lines)

@@ -98,6 +98,8 @@ from typing import Any, Optional
 
 from . import latency_stages as _latency_stages
 from ._engine.score import ScoreConfig
+from ._markdown import bullet_label as _md_label
+from ._markdown import text as _md
 from ._stats import dist_summary
 from .acoustic import (
     acoustic_report as _acoustic_report,
@@ -109,9 +111,9 @@ from .attribution import footer_html as _attribution_footer
 from .core import (
     LIMITS,
     _bundled_audio_path,
+    _score_single,
+    _score_suite,
     dump_frames_for_input,
-    run_single,
-    run_suite,
 )
 from .errors import open_regular as _open_regular
 from .theme import REPORT as _PALETTE
@@ -193,12 +195,15 @@ def _talkover_spans(frames: list, hop: float, onset: Optional[float], end: float
 
 def _event_model(event: dict, frames: list, hop: float, cfg: ScoreConfig) -> dict:
     """Everything the renderer needs for one event, all from real measurements."""
-    v = event["verdict"]
+    # Raw engine readings on a refused input are not evidence of a yield
+    # or a hold. Keep the original event for the reason and frame inspector.
+    scorable = event.get("scorable") is not False
+    v = event["verdict"] if scorable else {}
     m = event.get("measurements", {})
     onset = m.get("caller_onset_sec")
     onset = onset if (onset is not None and onset >= 0) else None
     stt = v.get("seconds_to_yield")
-    did_yield = bool(v.get("did_yield"))
+    did_yield = v.get("did_yield")
 
     if frames:
         duration = frames[-1]["t_sec"] + hop
@@ -215,7 +220,7 @@ def _event_model(event: dict, frames: list, hop: float, cfg: ScoreConfig) -> dic
     else:
         overlap_end = min(duration, (onset or 0.0) + cfg.max_search_sec)
 
-    sig = event.get("signals", {}) or {}
+    sig = (event.get("signals") or {}) if scorable else {}
     latency = sig.get("latency", {}) if isinstance(sig, dict) else {}
 
     return {
@@ -224,7 +229,7 @@ def _event_model(event: dict, frames: list, hop: float, cfg: ScoreConfig) -> dic
         "hop": hop,
         "caller_spans": _spans(frames, "caller_active", hop),
         "agent_spans": _spans(frames, "agent_active", hop),
-        "talkover_spans": _talkover_spans(frames, hop, onset, overlap_end),
+        "talkover_spans": _talkover_spans(frames, hop, onset, overlap_end) if scorable else [],
         "onset": onset,
         "yield_abs": yield_abs,
         "did_yield": did_yield,
@@ -255,8 +260,15 @@ _STATUS_LABEL = {"pass": "PASS", "fail": "FAIL", "not_scorable": "NOT SCORABLE"}
 
 # --- formatting -----------------------------------------------------------
 
-def _s(x: Optional[float]) -> str:
-    return "n/a" if x is None else f"{x:.2f}s"
+def _s(x: Any) -> str:
+    """A timing in seconds as '1.23s'; 'n/a' for a missing, non-numeric or non-finite value."""
+    if x is None or isinstance(x, bool):
+        return "n/a"
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return "n/a"
+    return f"{v:.2f}s" if math.isfinite(v) else "n/a"
 
 
 def _esc(x) -> str:
@@ -289,7 +301,9 @@ def _svg_timeline(model: dict) -> str:
         return _GUT + t * scale
 
     # Accessible name restating the measured markers the drawing shows.
-    if model.get("onset") is not None and model.get("yield_abs") is not None:
+    if (model.get("event") or {}).get("scorable") is False:
+        aria = 'Caller and agent activity; recording not scorable'
+    elif model.get("onset") is not None and model.get("yield_abs") is not None:
         aria = (f'Scored timeline: the caller track starts at '
                 f'{model["onset"]:.2f} seconds and the agent track stops at a '
                 f'yield marker {model["yield_abs"] - model["onset"]:.2f} '
@@ -387,7 +401,8 @@ def _analytics_data(env: dict, models: list) -> dict:
             tty.append((sid, m["seconds_to_yield"]))
         else:
             no_yield.append(sid)
-        tov.append((sid, m["talk_over_sec"] if m["talk_over_sec"] is not None else 0.0))
+        if m["talk_over_sec"] is not None:
+            tov.append((sid, m["talk_over_sec"]))
     return {"tty": tty, "no_yield": no_yield, "tov": tov}
 
 
@@ -513,6 +528,8 @@ def _no_failures_text(env: dict) -> str:
     """Empty-cluster wording: stays byte-identical for fully-scorable runs and
     says "scorable" only when a not-scorable input is actually present."""
     if _not_scorable_events(env):
+        if not env["summary"]["passed"]:
+            return "No failures to cluster. No event could be judged."
         return "No failures to cluster. Every scorable event passed."
     return "No failures to cluster. Every event passed."
 
@@ -613,11 +630,11 @@ def _base_rows(env: dict, base_env: dict):
     for e in env["events"]:
         k = e.get("scenario_id") or e.get("event_id") or "event"
         b = base_by.pop(k, None)
-        cur = e["verdict"]
+        cur = e["verdict"] if e.get("scorable") is not False else {}
         if b is None:
             rows.append({"id": k, "match": False})
             continue
-        bv = b.get("verdict", {})
+        bv = b.get("verdict", {}) if b.get("scorable") is not False else {}
 
         def _d(c, ba):
             return None if (c is None or ba is None) else round(c - ba, 3)
@@ -933,7 +950,7 @@ def _assertion_kind_body(r: dict) -> str:
         met, of = r.get("met"), r.get("of")
         if met is not None and of is not None:
             parts.append(
-                f'<div class="asrtline mono">{met} of {of} predicate(s) met</div>'
+                f'<div class="asrtline mono">{_esc(met)} of {_esc(of)} predicate(s) met</div>'
             )
 
     elif kind == "custom":
@@ -943,6 +960,9 @@ def _assertion_kind_body(r: dict) -> str:
         if ev:
             parts.append(f'<div class="asrtline mono">evidence: {_esc(ev)}</div>')
 
+    from .assert_ import measurement_text
+    if measurement_text(r):
+        parts.append(f'<div class="asrtline mono">{_esc(measurement_text(r))}</div>')
     return "".join(parts)
 
 
@@ -1187,13 +1207,16 @@ def _fmt_prob(x: Any) -> str:
         return "n/a"
 
 
-def _reliability_ci_text(ci: Optional[dict]) -> str:
+def _reliability_ci_text(ci: Optional[dict], *, markdown: bool = False) -> str:
     """The Wilson CI on pass@1 as '[low, high] (method)', or 'n/a' when absent
     (n == 0). Read verbatim from the reliability() dict -- never recomputed."""
     if not isinstance(ci, dict):
         return "n/a"
+    method = ci.get("method", "wilson")
+    if markdown:
+        method = _md(method)
     return (f"[{_fmt_prob(ci.get('low'))}, {_fmt_prob(ci.get('high'))}] "
-            f"({ci.get('method', 'wilson')})")
+            f"({method})")
 
 
 def _reliability_origin_line(origin: Optional[str], runs: Any) -> str:
@@ -1285,7 +1308,7 @@ def _reliability_block_html(data: dict) -> str:
         )
         reasons = f'<ul class="reasons">{items}</ul>' if items else ""
         parts.append(
-            f'<div class="relinvalid">{invalid_count} run(s) SIMULATOR_INVALID '
+            f'<div class="relinvalid">{_esc(invalid_count)} run(s) SIMULATOR_INVALID '
             '(broken fixtures, excluded from n; never an agent PASS/FAIL).'
             f'{reasons}</div>'
         )
@@ -1307,46 +1330,47 @@ def _reliability_block_md(data: dict) -> list:
         "",
         _reliability_origin_line(data.get("origin"), data.get("runs")),
         "",
-        _md_row(["metric", "value"]),
-        _md_row(["---", "---"]),
+        _join_md_row(["metric", "value"]),
+        _join_md_row(["---", "---"]),
     ]
-    L += [_md_row([label, _fmt_prob(agg.get(key))])
+    L += [_join_md_row([label, _fmt_prob(agg.get(key))])
           for key, label in _RELIABILITY_ROW_LABELS]
     L += [
-        _md_row(["n (runs in aggregate)", str(agg.get("n", 0))]),
-        _md_row(["k (samples)", str(agg.get("k", agg.get("n", 0)))]),
-        _md_row(["passes", str(agg.get("passes", 0))]),
-        _md_row(["95% Wilson CI (on pass@1)", _reliability_ci_text(agg.get("ci"))]),
+        _join_md_row(["n (runs in aggregate)", _md(agg.get("n", 0))]),
+        _join_md_row(["k (samples)", _md(agg.get("k", agg.get("n", 0)))]),
+        _join_md_row(["passes", _md(agg.get("passes", 0))]),
+        _join_md_row(["95% Wilson CI (on pass@1)",
+                      _reliability_ci_text(agg.get("ci"), markdown=True)]),
         "",
     ]
     cells = data.get("cells") or []
     if cells:
         L.append("Per-variation cells (each its own pass^k, never blended):")
         L.append("")
-        L.append(_md_row(["cell", "runs", "pass@1", "pass@k", "pass^k", "n"]))
-        L.append(_md_row(["---"] * 6))
+        L.append(_join_md_row(["cell", "runs", "pass@1", "pass@k", "pass^k", "n"]))
+        L.append(_join_md_row(["---"] * 6))
         for c in cells:
             rel = c.get("reliability") or {}
             runs = c.get("runs") if c.get("runs") is not None else rel.get("n", 0)
-            L.append(_md_row([
-                _reliability_cell_text(c.get("cell") or {}), runs,
+            L.append(_join_md_row([
+                _md(_reliability_cell_text(c.get("cell") or {})), _md(runs),
                 _fmt_prob(rel.get("pass_at_1")), _fmt_prob(rel.get("pass_at_k")),
-                _fmt_prob(rel.get("pass_caret_k")), rel.get("n", 0),
+                _fmt_prob(rel.get("pass_caret_k")), _md(rel.get("n", 0)),
             ]))
         L.append("")
     invalid_count = data.get("invalid_count") or 0
     if invalid_count:
-        L.append(f"{invalid_count} run(s) SIMULATOR_INVALID (broken fixtures, "
+        L.append(f"{_md(invalid_count)} run(s) SIMULATOR_INVALID (broken fixtures, "
                  "excluded from n; never an agent PASS/FAIL).")
         for r in (data.get("invalid") or []):
-            L.append(f"- {r.get('run_id') or r.get('index')}: "
-                     f"{r.get('reason') or ''}")
+            L.append(f"- {_md_label(r.get('run_id') or r.get('index'))} "
+                     f"{_md(r.get('reason') or '')}")
         L.append("")
     if data.get("basis"):
-        L.append(f"basis: {data['basis']}")
+        L.append(f"basis: {_md(data['basis'])}")
         L.append("")
     if data.get("note"):
-        L.append(data["note"])
+        L.append(_md(data["note"]))
         L.append("")
     return L
 
@@ -1433,8 +1457,8 @@ def _judge_shelf_html(rubric: dict) -> str:
     gated = rubric.get("gated")
     mode = "GATED (a FAIL fails CI)" if gated else "advisory (never gates by itself)"
     head = (
-        f'<div class="jsummary mono">{s.get("pass", 0)} pass / {s.get("fail", 0)} '
-        f'fail / {s.get("inconclusive", 0)} inconclusive / {s.get("error", 0)} '
+        f'<div class="jsummary mono">{_esc(s.get("pass", 0))} pass / {_esc(s.get("fail", 0))} '
+        f'fail / {_esc(s.get("inconclusive", 0))} inconclusive / {_esc(s.get("error", 0))} '
         f'error &mdash; model-judged, {mode}, deterministic:false, never merged '
         'into the deterministic counts, no overall_score.</div>'
     )
@@ -1476,7 +1500,7 @@ def _assertions_section(assertions: dict, rubric: Optional[dict] = None,
             '<div class="anempty">No deterministic assertions in this run.</div>'
         )
     inconclusive_note = (
-        f'<div class="ancap mono">{d_inconclusive} inconclusive (required '
+        f'<div class="ancap mono">{_esc(d_inconclusive)} inconclusive (required '
         'context absent; not a failure)</div>' if d_inconclusive else ""
     )
     if rubric is not None:
@@ -2121,7 +2145,7 @@ def _forensic_md(forensic: dict) -> list:
         L.append("### Earliest violated invariant")
         L.append("")
         if e is not None:
-            L.append(f"- {e['label']} at {_s(e['time_sec'])} (lane: {e['lane']}; "
+            L.append(f"- {_md(e['label'])} at {_s(e['time_sec'])} (lane: {_md(e['lane'])}; "
                      "by time-in-call across all lanes)")
         else:
             L.append("- a failure occurred but none cites a wall-clock span "
@@ -2131,8 +2155,8 @@ def _forensic_md(forensic: dict) -> list:
     if wf is not None:
         L.append("### Per-hop latency waterfall")
         L.append("")
-        L.append(_md_row(["hop", "latency", "derived from"]))
-        L.append(_md_row(["---"] * 3))
+        L.append(_join_md_row(["hop", "latency", "derived from"]))
+        L.append(_join_md_row(["---"] * 3))
         for h in wf["hops"]:
             L.append(_md_row([h["label"], _fx_ms(h["ms"]), h["basis"]]))
         L.append("")
@@ -2140,11 +2164,11 @@ def _forensic_md(forensic: dict) -> list:
     if ls is not None:
         L.append("### Per-stage latency")
         L.append("")
-        L.append(f"{ls['turn_count']} turn(s); {ls['turn_basis']}; nearest-rank, "
+        L.append(f"{ls['turn_count']} turn(s); {_md(ls['turn_basis'])}; nearest-rank, "
                  f"under {ls['min_turns']} measured turns INCONCLUSIVE.")
         L.append("")
-        L.append(_md_row(["stage", "P50", "P95", "n"]))
-        L.append(_md_row(["---"] * 4))
+        L.append(_join_md_row(["stage", "P50", "P95", "n"]))
+        L.append(_join_md_row(["---"] * 4))
         for row in ls["stages"]:
             p50, p95 = _latency_stages.stage_cells(row)
             L.append(_md_row([row["label"], p50, p95, str(row["n"])]))
@@ -2156,12 +2180,12 @@ def _forensic_md(forensic: dict) -> list:
         for e in interrupted:
             when = _s(e["at_sec"]) if e.get("at_sec") is not None else "unknown time"
             if e["text_state"] == "preserved":
-                what = f'"{e["text"]}"'
+                what = f'"{_md(e["text"])}"'
             elif e["text_state"] == "redacted":
                 what = "[redacted]"
             else:
                 what = "text not captured"
-            L.append(f"- {e['event']} at {when}: {what}")
+            L.append(f"- {_md(e['event'])} at {when}: {what}")
         L.append("")
     return L
 
@@ -2331,7 +2355,7 @@ def _event_card(model: dict, audio_mode: str = AUDIO_NONE) -> str:
     cat = e.get("category") or ""
 
     exp = "yield" if model["expected_yield"] else "hold"
-    did = "yes" if model["did_yield"] else "no"
+    did = "n/a" if status == "not_scorable" else "yes" if model["did_yield"] else "no"
 
     parts = ['<section class="card">']
     parts.append('<div class="chead">')
@@ -3051,26 +3075,26 @@ def _conversation_md(cv: dict) -> list:
              "conflated -- plus each piece of evidence bound by sha256. "
              "Provenance, never a score; it changes no measurement above.")
     L.append("")
-    L.append(f"- origin: {kind}")
+    L.append(f"- origin: {_md(kind)}")
     if origin.get("provider"):
-        L.append(f"- provider: {origin['provider']}")
+        L.append(f"- provider: {_md(origin['provider'])}")
     if origin.get("provider_call_id"):
-        L.append(f"- provider_call_id: {origin['provider_call_id']}")
+        L.append(f"- provider_call_id: {_md(origin['provider_call_id'])}")
     if kind == "simulated":
         sim = origin.get("simulator") or {}
-        L.append(f"- simulator: model {sim.get('model_id')}, scenario "
-                 f"{sim.get('scenario_id')}, seed {sim.get('seed')}")
+        L.append(f"- simulator: model {_md(sim.get('model_id'))}, scenario "
+                 f"{_md(sim.get('scenario_id'))}, seed {_md(sim.get('seed'))}")
     for label in ("conversation_id", "agent_id", "created_at"):
         if cv.get(label):
-            L.append(f"- {label}: {cv[label]}")
+            L.append(f"- {label}: {_md(cv[label])}")
     for key in ("scenario_digest", "release_digest"):
         if cv.get(key):
-            L.append(f"- {key}: {cv[key]}")
+            L.append(f"- {key}: {_md(cv[key])}")
     L.append("")
     artifacts = cv.get("artifacts") or {}
     if artifacts:
-        L.append(_md_row(["artifact", "sha256", "size"]))
-        L.append(_md_row(["---"] * 3))
+        L.append(_join_md_row(["artifact", "sha256", "size"]))
+        L.append(_join_md_row(["---"] * 3))
         for name in sorted(artifacts):
             ref = artifacts[name]
             nbytes = ref.get("bytes")
@@ -3191,8 +3215,8 @@ def _render_page(env: dict, models: list, cfg: ScoreConfig,
 
     summary = (
         '<div class="summary">'
-        f'<div><div class="bignum">{s["passed"]} of {n_scorable}</div>'
-        '<div class="subtle" style="color:' + _C["muted"] + f'">{pass_label}</div></div>'
+        f'<div><div class="bignum">{_esc(s["passed"])} of {_esc(n_scorable)}</div>'
+        '<div class="subtle" style="color:' + _C["muted"] + f'">{_esc(pass_label)}</div></div>'
         f'<div class="chip" style="background:{overall_c}">{overall_t}</div>'
         f'{legend}'
         '</div>'
@@ -3254,7 +3278,7 @@ def _render_page(env: dict, models: list, cfg: ScoreConfig,
     # Distinguishing title + description built only from measured counts.
     title = "hotato report"
     if env.get("suite"):
-        title += f": {_esc(env['suite'])} suite"
+        title += f": {env['suite']} suite"
     title += f", {s['passed']} of {n_scorable} events pass"
     desc = (
         f"Self-contained hotato report: {n_scorable} events scored offline, "
@@ -3267,7 +3291,7 @@ def _render_page(env: dict, models: list, cfg: ScoreConfig,
         "<!doctype html>\n<html lang=\"en\"><head>"
         "<meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-        f"<title>{title}</title>"
+        f"<title>{_esc(title)}</title>"
         f"<meta name=\"description\" content=\"{_esc(desc)}\">"
         f"<style>{style_css}</style></head><body>{body}{_attribution_footer()}</body></html>\n"
     )
@@ -3300,20 +3324,29 @@ def _frames_for_suite_event(event, audio_dir, suffix, cc, ac, cfg):
 
 # --- markdown renderer (same content, tables instead of SVG) ---------------
 
-def _md_row(cells) -> str:
+def _join_md_row(cells) -> str:
+    """Join report-owned labels, formatted numbers and already escaped fields."""
     return "| " + " | ".join(str(c) for c in cells) + " |"
+
+
+def _md_row(cells) -> str:
+    """Data row: by default, treat every cell as supplied text."""
+    return _join_md_row(_md(c) for c in cells)
 
 
 def _assertion_md_row(r: dict) -> str:
     """One result as a Markdown table row (id, kind, status, deterministic,
     detail) -- the same cells used by the flat table and the scorecard."""
     detail = r.get("reason", "")
+    from .assert_ import measurement_text
+    if measurement_text(r):
+        detail = html.escape(measurement_text(r)).replace("|", "\\|") + " " + detail
     custom = r.get("custom")
     if isinstance(custom, dict):
         ev = _custom_evidence_text(custom)
         detail = " -- ".join(x for x in (_custom_label(custom),
                                          f"evidence: {ev}" if ev else "",
-                                         detail) if x).replace("|", "\\|")
+                                         detail) if x)
     return _md_row([
         r.get("id", ""), r.get("kind", ""), r.get("status", ""),
         str(bool(r.get("deterministic", True))).lower(),
@@ -3346,8 +3379,8 @@ def _assertions_scorecard_md(results: list,
                 L.append(_RELIABILITY_EMPTY_NOTE)
                 L.append("")
         if dim_results:
-            L.append(_md_row(["id", "kind", "status", "deterministic", "detail"]))
-            L.append(_md_row(["---"] * 5))
+            L.append(_join_md_row(["id", "kind", "status", "deterministic", "detail"]))
+            L.append(_join_md_row(["---"] * 5))
             for r in dim_results:
                 L.append(_assertion_md_row(r))
             L.append("")
@@ -3360,8 +3393,8 @@ def _assertions_scorecard_md(results: list,
         L.append("")
         L.append(_dim_counts_text(counts))
         L.append("")
-        L.append(_md_row(["id", "kind", "status", "deterministic", "detail"]))
-        L.append(_md_row(["---"] * 5))
+        L.append(_join_md_row(["id", "kind", "status", "deterministic", "detail"]))
+        L.append(_join_md_row(["---"] * 5))
         for r in ungrouped:
             L.append(_assertion_md_row(r))
         L.append("")
@@ -3378,8 +3411,8 @@ def _judge_shelf_md(rubric: dict) -> list:
     gated = rubric.get("gated")
     mode = "GATED (a FAIL fails CI)" if gated else "advisory (never gates by itself)"
     L = [
-        f"{s.get('pass', 0)} pass / {s.get('fail', 0)} fail / "
-        f"{s.get('inconclusive', 0)} inconclusive / {s.get('error', 0)} error "
+        f"{_md(s.get('pass', 0))} pass / {_md(s.get('fail', 0))} fail / "
+        f"{_md(s.get('inconclusive', 0))} inconclusive / {_md(s.get('error', 0))} error "
         f"-- model-judged, {mode}, deterministic:false, never merged into the "
         "deterministic counts, no overall_score.",
         "",
@@ -3388,8 +3421,8 @@ def _judge_shelf_md(rubric: dict) -> list:
         L.append("No rubric assertions in this run.")
         L.append("")
         return L
-    L.append(_md_row(["id", "status", "deterministic", "model", "cached", "rationale"]))
-    L.append(_md_row(["---"] * 6))
+    L.append(_join_md_row(["id", "status", "deterministic", "model", "cached", "rationale"]))
+    L.append(_join_md_row(["---"] * 6))
     for r in results:
         j = r.get("judge") or {}
         digest = (j.get("model_digest") or "")
@@ -3404,7 +3437,7 @@ def _judge_shelf_md(rubric: dict) -> list:
             rationale = f"{_custom_label(custom)} -- {rationale}"
         L.append(_md_row([
             r.get("id", ""), r.get("status", ""), "false", model, cached,
-            rationale.replace("|", "\\|"),
+            rationale,
         ]))
     L.append("")
     return L
@@ -3430,10 +3463,10 @@ def _assertions_md(assertions: dict, rubric: Optional[dict] = None,
              "Two counts side by side, never a merged score -- no overall_score "
              "anywhere.")
     L.append("")
-    L.append(f"**{headline}**")
+    L.append(f"**{_md(headline)}**")
     if d_inconclusive:
         L.append("")
-        L.append(f"{d_inconclusive} inconclusive (required context absent; "
+        L.append(f"{_md(d_inconclusive)} inconclusive (required context absent; "
                  "not a failure).")
     L.append("")
     L.append("### Deterministic (audio / timing / transcript / trace derived)")
@@ -3442,8 +3475,8 @@ def _assertions_md(assertions: dict, rubric: Optional[dict] = None,
         L.extend(_assertions_scorecard_md(results, reliability))
     else:
         if results:
-            L.append(_md_row(["id", "kind", "status", "deterministic", "detail"]))
-            L.append(_md_row(["---"] * 5))
+            L.append(_join_md_row(["id", "kind", "status", "deterministic", "detail"]))
+            L.append(_join_md_row(["---"] * 5))
             for r in results:
                 L.append(_assertion_md_row(r))
         else:
@@ -3476,8 +3509,8 @@ def _trace_md(trace: dict) -> list:
              "are unaffected. A redacted span shows [redacted], never its text.")
     L.append("")
     if spans:
-        L.append(_md_row(["span", "name", "start", "end", "detail"]))
-        L.append(_md_row(["---"] * 5))
+        L.append(_join_md_row(["span", "name", "start", "end", "detail"]))
+        L.append(_join_md_row(["---"] * 5))
         for s in spans:
             start_txt, end_txt = _trace_span_times(s)
             L.append(_md_row([
@@ -3523,9 +3556,9 @@ def _render_md(env: dict, models: list, cfg: ScoreConfig,
              "is a real measurement from the scorer. No accuracy score: "
              "reproducible timing with an exposed method and an explicit ceiling.")
     L.append("")
-    L.append(f"- mode: {mode_label}")
-    L.append(f"- stack: {env.get('stack', 'generic')}")
-    L.append(f"- engine: {eng.get('name', '')} {eng.get('version', '')}".rstrip())
+    L.append(f"- mode: {_md(mode_label)}")
+    L.append(f"- stack: {_md(env.get('stack', 'generic'))}")
+    L.append(f"- engine: {_md(eng.get('name', ''))} {_md(eng.get('version', ''))}".rstrip())
     L.append("- offline: yes")
     L.append("")
     L.append("## Summary")
@@ -3538,16 +3571,16 @@ def _render_md(env: dict, models: list, cfg: ScoreConfig,
     # (conversation=None), so a plain report's Markdown is byte-identical.
     if conversation is not None:
         L.extend(_conversation_md(conversation))
-    L.append(_md_row(["event", "category", "expected", "did yield", "time to yield",
-                      "talk-over", "response gap", "premature start", "verdict"]))
-    L.append(_md_row(["---"] * 9))
+    L.append(_join_md_row(["event", "category", "expected", "did yield", "time to yield",
+                           "talk-over", "response gap", "premature start", "verdict"]))
+    L.append(_join_md_row(["---"] * 9))
     for m in models:
         e = m["event"]
-        L.append(_md_row([
-            e.get("scenario_id") or e.get("event_id") or "event",
-            e.get("category") or "",
+        L.append(_join_md_row([
+            _md(e.get("scenario_id") or e.get("event_id") or "event"),
+            _md(e.get("category") or ""),
             "yield" if m["expected_yield"] else "hold",
-            "yes" if m["did_yield"] else "no",
+            "n/a" if _event_status(m) == "not_scorable" else "yes" if m["did_yield"] else "no",
             _s(m["seconds_to_yield"]),
             _s(m["talk_over_sec"]),
             _s(m["response_gap_sec"]),
@@ -3564,19 +3597,19 @@ def _render_md(env: dict, models: list, cfg: ScoreConfig,
         for m in failed:
             e = m["event"]
             sid = e.get("scenario_id") or e.get("event_id") or "event"
-            L.append(f"### {sid}: FAIL")
+            L.append(f"### {_md(sid)}: FAIL")
             L.append("")
             for r in e["verdict"].get("reasons") or []:
-                L.append(f"- reason: {r}")
+                L.append(f"- reason: {_md(r)}")
             fx = e.get("fix")
             if fx:
-                L.append(f"- fix [{fx.get('fix_class')}]: {fx.get('title')}")
+                L.append(f"- fix [{_md(fx.get('fix_class'))}]: {_md(fx.get('title'))}")
                 if fx.get("detail"):
-                    L.append(f"  - {fx['detail']}")
+                    L.append(f"  - {_md(fx['detail'])}")
                 knob = fx.get("knob")
                 if knob:
-                    L.append(f"  - knob: {knob.get('parameter')}")
-                    L.append(f"  - move: {knob.get('direction')}")
+                    L.append(f"  - knob: {_md(knob.get('parameter'))}")
+                    L.append(f"  - move: {_md(knob.get('direction'))}")
             L.append("")
 
     # not-scorable inputs: id + reason, never listed as failures
@@ -3590,7 +3623,7 @@ def _render_md(env: dict, models: list, cfg: ScoreConfig,
         L.append("")
         for e in ns_events:
             sid = e.get("scenario_id") or e.get("event_id") or "event"
-            L.append(f"- {sid}: {e.get('not_scorable_reason') or ''}")
+            L.append(f"- {_md_label(sid)} {_md(e.get('not_scorable_reason') or '')}")
         L.append("")
 
     # transcripts: opt-in ASR context, present only on events that carry one
@@ -3606,14 +3639,14 @@ def _render_md(env: dict, models: list, cfg: ScoreConfig,
         for e in with_transcript:
             sid = e.get("scenario_id") or e.get("event_id") or "event"
             ctx = e["transcript_context"]
-            L.append(f"### {sid}")
+            L.append(f"### {_md(sid)}")
             L.append("")
             segs = ctx.get("segments") or []
             if segs:
                 for s in segs:
-                    L.append(f"- {s['start']:.2f}-{s['end']:.2f}s: {s['text']}")
+                    L.append(f"- {s['start']:.2f}-{s['end']:.2f}s: {_md(s['text'])}")
             elif ctx.get("text"):
-                L.append(f"- {ctx['text']}")
+                L.append(f"- {_md(ctx['text'])}")
             L.append("")
 
     # analytics: same aggregates as the HTML charts, as tables
@@ -3623,10 +3656,10 @@ def _render_md(env: dict, models: list, cfg: ScoreConfig,
     L.append("### Time to yield")
     L.append("")
     if a["tty"]:
-        L.append(_md_row(["event", "seconds to yield"]))
-        L.append(_md_row(["---"] * 2))
+        L.append(_join_md_row(["event", "seconds to yield"]))
+        L.append(_join_md_row(["---"] * 2))
         for sid, v in sorted(a["tty"], key=lambda p: p[1]):
-            L.append(_md_row([sid, f"{v:.2f}s"]))
+            L.append(_join_md_row([_md(sid), f"{v:.2f}s"]))
         d = dist_summary([v for _, v in a["tty"]])
         L.append("")
         L.append(f"n={d['n']}, min {d['min']:.2f}s, mean {d['mean']:.2f}s, "
@@ -3635,15 +3668,15 @@ def _render_md(env: dict, models: list, cfg: ScoreConfig,
         L.append("No yields measured in this run.")
     if a["no_yield"]:
         L.append("")
-        L.append(f"No yield measured: {', '.join(a['no_yield'])}.")
+        L.append(f"No yield measured: {_md(', '.join(a['no_yield']))}.")
     L.append("")
     L.append("### Talk-over histogram")
     L.append("")
     width, counts = _hist_bins([v for _, v in a["tov"]])
-    L.append(_md_row(["bin (seconds)", "events"]))
-    L.append(_md_row(["---"] * 2))
+    L.append(_join_md_row(["bin (seconds)", "events"]))
+    L.append(_join_md_row(["---"] * 2))
     for i, c in enumerate(counts):
-        L.append(_md_row([f"{i * width:.2f} to {(i + 1) * width:.2f}", c]))
+        L.append(_join_md_row([f"{i * width:.2f} to {(i + 1) * width:.2f}", c]))
     d = dist_summary([v for _, v in a["tov"]])
     if d:
         L.append("")
@@ -3654,8 +3687,8 @@ def _render_md(env: dict, models: list, cfg: ScoreConfig,
     L.append("")
     groups = _failure_clusters(env["events"])
     if groups:
-        L.append(_md_row(["fix class", "count", "categories", "events"]))
-        L.append(_md_row(["---"] * 4))
+        L.append(_join_md_row(["fix class", "count", "categories", "events"]))
+        L.append(_join_md_row(["---"] * 4))
         for fc in sorted(groups, key=lambda k: (-groups[k]["count"], k)):
             g = groups[fc]
             cats = ", ".join(f"{c} ({n})" for c, n in sorted(g["categories"].items()))
@@ -3680,24 +3713,24 @@ def _render_md(env: dict, models: list, cfg: ScoreConfig,
     # base comparison
     if base_env:
         rows, unmatched = _base_rows(env, base_env)
-        label = f" ({base_label})" if base_label else ""
+        label = f" ({_md(base_label)})" if base_label else ""
         L.append(f"## Vs base{label}")
         L.append("")
         L.append("Positive delta = more talk-over or a slower yield = worse.")
         L.append("")
-        L.append(_md_row(["scenario", "pass", "talk-over", "time to yield", "mark"]))
-        L.append(_md_row(["---"] * 5))
+        L.append(_join_md_row(["scenario", "pass", "talk-over", "time to yield", "mark"]))
+        L.append(_join_md_row(["---"] * 5))
         for r in rows:
             if not r["match"]:
-                L.append(_md_row([r["id"], "not in base", "", "", "NEW"]))
+                L.append(_join_md_row([_md(r["id"]), "not in base", "", "", "NEW"]))
                 continue
 
             def _cell(base, cur, dd):
                 txt = f"{_s(base)} to {_s(cur)}"
                 return f"{txt} ({dd:+.2f}s)" if dd is not None else txt
 
-            L.append(_md_row([
-                r["id"],
+            L.append(_join_md_row([
+                _md(r["id"]),
                 f"{_STATUS_LABEL[r['status_base']]} to "
                 f"{_STATUS_LABEL[r['status_cur']]}",
                 _cell(r["tov_base"], r["tov_cur"], r["d_tov"]),
@@ -3706,7 +3739,7 @@ def _render_md(env: dict, models: list, cfg: ScoreConfig,
             ]))
         if unmatched:
             L.append("")
-            L.append(f"In base but not in this run: {', '.join(unmatched)}.")
+            L.append(f"In base but not in this run: {_md(', '.join(unmatched))}.")
         L.append("")
 
     # thresholds (exact ScoreConfig used)
@@ -3715,25 +3748,25 @@ def _render_md(env: dict, models: list, cfg: ScoreConfig,
     L.append("Every value the scorer read. Same audio and config reproduce "
              "every number above.")
     L.append("")
-    L.append(_md_row(["parameter", "value"]))
-    L.append(_md_row(["---"] * 2))
+    L.append(_join_md_row(["parameter", "value"]))
+    L.append(_join_md_row(["---"] * 2))
     for k, v in [("frame_ms", cfg.frame_ms), ("hop_ms", cfg.hop_ms),
                  ("yield_hangover_sec", cfg.yield_hangover_sec),
                  ("max_search_sec", cfg.max_search_sec),
                  ("caller_proximity_sec", cfg.caller_proximity_sec),
                  ("turn_end_silence_sec", cfg.turn_end_silence_sec),
                  ("premature_tolerance_sec", cfg.premature_tolerance_sec)]:
-        L.append(_md_row([k, v]))
+        L.append(_join_md_row([k, _md(v)]))
     L.append("")
-    L.append(_md_row(["VAD parameter", "caller", "agent"]))
-    L.append(_md_row(["---"] * 3))
+    L.append(_join_md_row(["VAD parameter", "caller", "agent"]))
+    L.append(_join_md_row(["---"] * 3))
     for k, c, ag in [("rel_db", cfg.caller_vad.rel_db, cfg.agent_vad.rel_db),
                      ("abs_gate_db", cfg.caller_vad.abs_gate_db, cfg.agent_vad.abs_gate_db),
                      ("hangover_sec", cfg.caller_vad.hangover_sec, cfg.agent_vad.hangover_sec),
         ("trim_tail_to_raw", cfg.caller_vad.trim_tail_to_raw, cfg.agent_vad.trim_tail_to_raw),
                      ("noise_percentile", cfg.caller_vad.noise_percentile, cfg.agent_vad.noise_percentile),
                      ("dyn_margin_db", cfg.caller_vad.dyn_margin_db, cfg.agent_vad.dyn_margin_db)]:
-        L.append(_md_row([k, c, ag]))
+        L.append(_join_md_row([k, _md(c), _md(ag)]))
     L.append("")
 
     # honest limits footer
@@ -3756,11 +3789,13 @@ def _render_md(env: dict, models: list, cfg: ScoreConfig,
 
 def _score_and_model(
     *,
+    hide_source: bool = False,
     stereo: Optional[str] = None,
     caller: Optional[str] = None,
     agent: Optional[str] = None,
     caller_channel: int = 0,
     agent_channel: int = 1,
+    aligned: bool = False,
     onset_sec: Optional[float] = None,
     expect: str = "yield",
     stack: Optional[str] = None,
@@ -3791,7 +3826,7 @@ def _score_and_model(
     cfg = cfg or ScoreConfig()
 
     if suite:
-        env = run_suite(
+        env = _score_suite(
             suite=suite,
             stack=stack,
             scenarios_dir=scenarios_dir,
@@ -3815,12 +3850,13 @@ def _score_and_model(
                 m["audio_sources"] = [{"label": "scenario audio", "path": wav}]
             models.append(m)
     else:
-        env = run_single(
-            stereo=stereo,
+        env = _score_single(
+            hide_source=hide_source, stereo=stereo,
             caller=caller,
             agent=agent,
             caller_channel=caller_channel,
             agent_channel=agent_channel,
+            aligned=aligned,
             onset_sec=onset_sec,
             expect=expect,
             stack=stack,
@@ -3839,6 +3875,7 @@ def _score_and_model(
             agent_channel=agent_channel,
             onset_sec=None,
             cfg=cfg,
+            aligned=aligned,
         )
         model = _event_model(env["events"][0], dump["frames"], dump["hop_sec"], cfg)
         if stereo:

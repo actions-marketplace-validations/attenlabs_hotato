@@ -240,20 +240,27 @@ def _beat(db: DbSession, job: m.Job, done: int, total: int) -> None:
 def _run_pull(state, db: DbSession, job: m.Job) -> Dict[str, Any]:
     from . import monitoring
 
-    provider = str((job.payload or {}).get("provider") or "")
+    payload = job.payload or {}
+    provider = str(payload.get("provider") or "")
+    first = {"since": payload.get("since"), "agents": payload.get("agents") or []} \
+        if payload.get("since") or payload.get("agents") else None
     return monitoring.run_now(state, db, job.project_id, provider,
                               lister=getattr(state, "monitor_lister", None),
                               fetcher=getattr(state, "monitor_fetcher", None),
-                              details=getattr(state, "monitor_details", None))
+                              details=getattr(state, "monitor_details", None),
+                              first=first, progress=lambda n: _beat(db, job, n, 0))
 
 
 def _run_testset(state, db: DbSession, job: m.Job) -> Dict[str, Any]:
-    from . import testset
+    from . import repeats, testset
 
     project = db.get(m.Project, job.project_id)
-    tr = testset.run(state.settings, db, project, progress=lambda d, t: _beat(db, job, d, t))
+    n, group = repeats.job_options(db, project.id, job.payload)
+    tr = testset.run(state.settings, db, project, progress=lambda d, t: _beat(db, job, d, t),
+                     repeats=n, only=repeats.group_item_ids(db, group) if group else None)
     if tr is None:
         return {"empty": True}
+    repeats.record_info(db, tr, repeats=n, group=group)
     out = {"run_pk": tr.id, "run_id": tr.run_id, "n_cases": tr.n_cases,
            "n_pass_all": tr.n_pass_all}
     db.commit()
@@ -335,7 +342,9 @@ def execute(state, job_id: str, now: Optional[dt.datetime] = None) -> Optional[s
             log.exception("%s job %s for project %s failed", job.kind, job_id, job.project_id)
             result, status = {}, "failed"
             error = f"{type(exc).__name__}: {exc}"[:500]
-        job = db.get(m.Job, job_id)
+        job = db.get(m.Job, job_id, populate_existing=True)
+        if job is None:  # retention or project deletion during the job
+            return None
         job.status, job.slot, job.finished_at = status, None, m.utcnow()
         job.result = _jsonable(result)
         job.error = error

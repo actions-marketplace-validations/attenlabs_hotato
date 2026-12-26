@@ -18,7 +18,7 @@
 {% for k, v in facts.kept %}<li><strong>{{ k }}</strong><br>{{ v }}</li>
 {% endfor %}
 <li><strong>Transcript redaction</strong><br>{{ facts.redaction }}</li>
-<li><strong>Deleted projects and workspaces</strong><br>removed with their recordings after {{ facts.grace_days }} day{{ 's' if facts.grace_days != 1 }}; you can cancel until then</li>
+<li><strong>Deleted projects and workspaces</strong><br>removed with their recordings by the scheduled purge after {{ facts.grace_days }} day{{ 's' if facts.grace_days != 1 }}; you can cancel until then</li>
 <li><strong>Audit log</strong><br>kept; names and addresses can be pseudonymised after a number of days you set</li>
 </ul>
 <p class="muted">Change retention and redaction below. Export everything, or delete the workspace, from the same page.</p>
@@ -66,7 +66,7 @@
 <form method="post" action="/orgs/{{ sec_org.id }}/security/sso/state" class="nm"><input type="hidden" name="csrf_token" value="{{ csrf }}"><input type="hidden" name="action" value="enable"><button type="submit">Turn SSO on</button></form>
 {% endif %}
 </div>
-<p class="muted">Require SSO: people with an email on a verified domain sign in through your IdP only. Owners of this workspace keep their password as a fallback.</p>
+<p class="muted">Require SSO: people with an email on a verified domain sign in through your IdP only. Owners of this workspace keep their password as a fallback. Turning it on signs out everyone else on those domains who came in another way. API tokens keep working until they expire or you revoke them.</p>
 {% endif %}
 <form method="post" action="/orgs/{{ sec_org.id }}/security/sso">
   <input type="hidden" name="csrf_token" value="{{ csrf }}">
@@ -85,8 +85,9 @@
   <p><button type="submit">Save SSO settings</button></p>
 </form>
 {% if conn %}<form method="post" action="/orgs/{{ sec_org.id }}/security/sso/delete" class="nm"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary" type="submit">Remove SSO settings</button></form>{% endif %}
-<p class="muted">Google Workspace: issuer <code>https://accounts.google.com</code>. Microsoft Entra ID: <code>https://login.microsoftonline.com/TENANT_ID/v2.0</code>. Okta: <code>https://YOUR_ORG.okta.com</code>. A SAML-only IdP can connect through an OIDC bridge such as Keycloak or Dex.</p>
+<p class="muted">Google Workspace: issuer <code>https://accounts.google.com</code>. Microsoft Entra ID: <code>https://login.microsoftonline.com/TENANT_ID/v2.0</code>. Okta: <code>https://YOUR_ORG.okta.com</code>.</p>
 {% endif %}
+<p><a href="/orgs/{{ sec_org.id }}/security/saml">Set up SAML 2.0 sign-on instead</a></p>
 </section>
 
 <section class="card" aria-labelledby="domains"><h2 id="domains">Verified domains</h2>
@@ -106,10 +107,10 @@
 </section>
 
 <section class="card" aria-labelledby="scim"><h2 id="scim">User provisioning (SCIM 2.0)</h2>
-<p>Base URL: <code>{{ request.base_url }}scim/v2</code>. Your identity provider (Okta, Microsoft Entra ID and others) creates, updates and deactivates members here; a deactivated member is removed and signed out. Users must be on a verified domain.</p>
+<p>Base URL: <code>{{ request.base_url }}scim/v2</code>. Your identity provider (Okta, Microsoft Entra ID and others) creates, updates and deactivates members here; a deactivated member is removed and signed out, and SSO does not let them back in until the provider activates them again. Users must be on a verified domain.</p>
 {% if new_scim_token %}<div class="ok" role="status"><strong>Copy this SCIM token now. It is shown once.</strong><p class="secret mono">{{ new_scim_token }}</p></div>{% endif %}
 {% if scim_tokens %}<div class="tablewrap"><table><thead><tr><th>Token</th><th>Created</th><th>Last used</th><th></th></tr></thead><tbody>
-{% for t in scim_tokens %}<tr><td class="mono">{{ t.hint }}...</td><td>{{ fmt_ts(t.created_at) }}</td><td>{{ fmt_ts(t.last_used_at) if t.last_used_at else 'never' }}</td>
+{% for t in scim_tokens %}<tr><td><span class="mono">{{ t.hint }}...</span>{% if not t.revoked_at and t.created_by not in owner_ids %}<br><span class="muted">Its maker is no longer an owner. Make a new token, give it to your provider, then revoke this one.</span>{% endif %}</td><td>{{ fmt_ts(t.created_at) }}</td><td>{{ fmt_ts(t.last_used_at) if t.last_used_at else 'never' }}</td>
 <td>{% if t.revoked_at %}<span class="chip">revoked</span>{% else %}<form method="post" action="/orgs/{{ sec_org.id }}/security/scim/token/{{ t.id }}/revoke" class="nm"><input type="hidden" name="csrf_token" value="{{ csrf }}"><button class="secondary" type="submit">Revoke</button></form>{% endif %}</td></tr>
 {% endfor %}</tbody></table></div>{% endif %}
 <form method="post" action="/orgs/{{ sec_org.id }}/security/scim/token"><input type="hidden" name="csrf_token" value="{{ csrf }}"><p><button type="submit">Create SCIM token</button></p></form>
@@ -122,7 +123,7 @@
 </section>
 
 <section class="card" aria-labelledby="retention"><h2 id="retention">Retention</h2>
-<p class="muted">Data older than the number of days below is deleted by the daily purge job. Leave a field empty to keep that data. Usage counts, pinned test-set contracts and the audit log are kept.</p>
+<p class="muted">Your operator must schedule the daily purge. It removes up to 500 old items per kind and tries up to 500 file removals per workspace each pass. Backlogs and failed removals can take more passes. Leave a field empty for no separate limit. Usage records (including call IDs), issue decisions, pinned test-set contracts (including audio) and the audit log are kept.</p>
 {% if policy and policy.last_purge_at %}<p class="muted">Last purge {{ fmt_ts(policy.last_purge_at) }}: {% for k, v in (policy.last_purge_result or {}).items() %}{{ k }} {{ v }}{% if not loop.last %}, {% endif %}{% else %}nothing to remove{% endfor %}.</p>{% endif %}
 <form method="post" action="/orgs/{{ sec_org.id }}/security/retention" class="inline">
   <input type="hidden" name="csrf_token" value="{{ csrf }}">
@@ -131,7 +132,7 @@
   {% endfor %}
   <div class="fit"><button type="submit">Save retention</button></div>
 </form>
-<p class="muted">Calls: the call with its transcript, comments, tags, traces, review items and recording. Recordings: only the audio. Transcripts: only the transcript. Test runs: the run with its cases and recordings.</p>
+<p class="muted">Calls: the call with its transcript, comments, tags, traces, linked alerts, reviews, fixtures and recording. Age starts at call start or scoring time. Recordings: only the audio. Transcripts: only the transcript. Test runs: age since receipt; cases, reviews and recordings go too. Queued and running simulations wait.</p>
 </section>
 
 <section class="card" aria-labelledby="redaction"><h2 id="redaction">PII redaction</h2>
@@ -145,12 +146,12 @@
 </section>
 
 <section class="card" aria-labelledby="audit"><h2 id="audit">Audit log</h2>
-<p>{{ audit_count }} entries: sign-ins, sign-outs and every change and download in this workspace. Append-only and hash-chained.</p>
+<p>{{ audit_count }} entries: sign-ins, sign-outs and every change and download in this workspace. Append-only and hash-chained. Actions, times, IDs, target details and counts survive deletion. Workspace deletion replaces separate actor labels with pseudonyms and clears IP and browser details. Older immutable entries cannot be changed.</p>
 <p><a class="btn" href="/orgs/{{ sec_org.id }}/audit">Open the audit log</a> <a href="/orgs/{{ sec_org.id }}/audit.jsonl">JSON Lines</a> <a href="/orgs/{{ sec_org.id }}/audit.csv">CSV</a></p>
 </section>
 
 <section class="card" aria-labelledby="export"><h2 id="export">Export all data</h2>
-<p class="muted">One zip with every project's calls (with transcripts, tags and comments), test runs and cases, pinned contracts with their bundles, and review labels.</p>
+<p class="muted">One zip with every open project's calls (with transcripts, tags and comments), test runs and cases, pinned contracts with their bundles, and review labels.</p>
 <form method="get" action="/orgs/{{ sec_org.id }}/export" class="inline">
   <div><label for="format">Format</label><select id="format" name="format"><option value="jsonl">JSON Lines</option><option value="csv">CSV</option></select></div>
   <div><label for="project">Project</label><select id="project" name="project"><option value="">All projects</option>{% for p in projects %}<option value="{{ p.id }}">{{ p.name }}</option>{% endfor %}</select></div>
@@ -163,9 +164,9 @@
 <p>Project {{ p.name }} is deleted after {{ fmt_ts(p.delete_after) }}. <button class="secondary" type="submit">Keep it</button></p></form>{% endfor %}
 {% if sec_org.delete_after %}
 <form method="post" action="/orgs/{{ sec_org.id }}/delete/cancel"><input type="hidden" name="csrf_token" value="{{ csrf }}">
-<p class="err">This workspace and all its data are deleted after {{ fmt_ts(sec_org.delete_after) }}. Its projects are closed until then. <button type="submit">Keep the workspace</button></p></form>
+<p class="err">This workspace is due for deletion after {{ fmt_ts(sec_org.delete_after) }}. Its projects are closed until then. <button type="submit">Keep the workspace</button></p></form>
 {% else %}
-<p>Deleting the workspace removes every project, call, recording, run and member after a grace period; download the export above first. The audit log keeps a record of the deletion.</p>
+<p>Deleting the workspace removes every project, call, recording, run and member after a grace period; download the export above first. Account sessions and this workspace’s single sign-on sessions end at purge. Accounts, audit history, backups and sent reports remain.</p>
 <form method="post" action="/orgs/{{ sec_org.id }}/delete" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf }}">
   <div><label for="del-ws">Type the workspace name to confirm</label><input id="del-ws" name="confirm" autocomplete="off" required></div>
   <div class="fit"><button type="submit" class="danger">Delete workspace</button></div></form>

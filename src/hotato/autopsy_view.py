@@ -22,9 +22,12 @@ import wave
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote
 
+from . import channels as _channels
 from . import errors as _errors
 from . import fixmap as _fixmap
 from . import scan as _scan
+from .handoff import CLIP_WARNING
+from .signal_check import is_judged as _is_judged
 
 __all__ = [
     "MERGE_WINDOW_SEC", "CLIP_PAD_SEC", "CLIP_MAX_SEC", "AUDIO_CAP_BYTES",
@@ -243,8 +246,11 @@ def scan_turn_data(rms_c: List[float], rms_a: List[float], hop: float,
     if cfg is None:
         cfg = ScoreConfig()
     scan_cfg = _scan.ScanConfig()
-    sv_c = _scan._scan_vad(rms_c, hop, cfg.caller_vad, scan_cfg)
-    sv_a = _scan._scan_vad(rms_a, hop, cfg.agent_vad, scan_cfg)
+    tracks = _scan.voice_tracks(rms_c, rms_a, hop, cfg, scan_cfg)
+    sv_c, sv_a = tracks.caller, tracks.agent
+    if tracks.buried:
+        # One channel holds next to nothing but the other voice: nobody replied.
+        return {"caller_turns": [], "reply_times_sec": [], "reply_spans_sec": []}
     return turn_data(sv_c.active, sv_a.active, hop, cfg.onset_min_run_sec,
                      caller_trimmed=sv_c.active_trimmed,
                      agent_trimmed=sv_a.active_trimmed, cfg=cfg, scan_cfg=scan_cfg)
@@ -464,13 +470,13 @@ def _title(p: dict) -> str:
         return (f'The agent went quiet for '
                 f'{_sec(float(m.get("trailing_silence_sec") or 0))} and nobody spoke')
     if sk == "echo_correlated_activity":
-        return "The caller channel carries the agent's own voice"
+        return "The caller channel may carry an echo of the agent's voice"
     return f'Nobody spoke for {_sec(float(m.get("silence_sec") or 0))}'
 
 
 _GLOSS = {
-    "barge-in": "barge-in (the caller speaks while the agent is talking)",
-    "talk-over": "talk-over (the agent starts while the caller is talking)",
+    "barge-in": "barge-in (did not stop when interrupted: the caller cut in while the agent was talking)",
+    "talk-over": "talk-over (started before the caller finished: the agent began speaking while the caller was still talking)",
     "response gap": "response gap (silence between the caller finishing and the agent answering)",
     "agent silence": "agent silence (the agent stops and nobody speaks)",
     "echo": "echo (the agent's own voice comes back on the caller channel)",
@@ -492,7 +498,8 @@ def _smallprint(p: dict, seen: Optional[set] = None) -> str:
         t = clock(m["t_sec"])
         if sk == "overlap_while_agent_talking":
             r = m.get("agent_reaction") or {}
-            s = f'{term("barge-in")} at {t}: overlap {d.get("overlap_sec", 0):.2f} s'
+            name = "barge-in" if r.get("went_silent_within_search") else term("barge-in")
+            s = f'{name} at {t}: overlap {d.get("overlap_sec", 0):.2f} s'
             if r.get("went_silent_within_search"):
                 s += f', agent stopped after {r.get("after_sec", 0):.2f} s'
             else:
@@ -620,6 +627,10 @@ def _fix(p: dict, stack: Optional[str]) -> Optional[Tuple[str, str, bool]]:
         return None
     k = fix["knob"]
     text = f'{k["direction"][0].upper()}{k["direction"][1:]}. Setting: {k["parameter"]}.'
+    if sk == "overlap_while_agent_talking" and how != "fast":
+        # Energy is not intent: a long "mm-hm" or a cough measures the same.
+        text = ("Listen first: change this only if the caller was "
+                f"interrupting, not saying \"mm-hm\" or coughing. {text}")
     stack_specific_exists = sk not in ("long_response_gap", "agent_stop_no_caller")
     return text, k["trade_off"], (k["stack"] == "generic" and stack_specific_exists)
 
@@ -639,7 +650,9 @@ def feedback_url(version: str, verdict: str, problems: List[dict]) -> str:
         lines.append("Problems shown: none")
     lines += ["", "What I think is wrong with this verdict:", ""]
     body = "\n".join(lines)
-    title = "Wrong verdict: " + (_family_name(problems[0]) if problems else "no problems found")
+    title = "Wrong verdict: " + (_family_name(problems[0]) if problems else
+                                 "not judged" if verdict.startswith("Not judged")
+                                 else "no problems found")
     return (f"{ISSUE_URL}?labels=bug&title={quote(title, safe='')}"
             f"&body={quote(body, safe='')}")
 
@@ -671,6 +684,7 @@ h1{font-size:26px;line-height:1.25;margin:0 0 4px;letter-spacing:-0.01em}
 .tiles{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:0 0 18px}
 .tile{background:var(--card);border:1px solid var(--line);border-top:4px solid var(--green);
 border-radius:10px;padding:10px 12px;min-width:0}
+.tile.unjudged{border-top-color:var(--line)}
 .tile.warning{border-top-color:var(--amber)}.tile.critical{border-top-color:var(--red)}
 .tile .k{font-size:12px;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.04em}
 .tile .v{font-size:19px;font-weight:700;line-height:1.25;margin:3px 0 2px}
@@ -690,7 +704,7 @@ text-decoration:none;background:var(--amber);z-index:2}
 .stem{position:absolute;width:2px;margin-left:-1px;background:var(--amber);opacity:.85}
 .stem.critical{background:var(--red)}
 .tick{position:absolute;font-size:11.5px;color:var(--muted);transform:translateX(-50%);white-space:nowrap}
-.legend{display:flex;gap:14px;font-size:12.5px;color:var(--muted);margin:0 0 8px}
+.legend{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12.5px;color:var(--muted);margin:0 0 8px}
 .sw{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:5px;vertical-align:-1px}
 .pcard{border-left:5px solid var(--amber)}
 .pcard.critical{border-left-color:var(--red)}
@@ -713,6 +727,7 @@ font:600 14px/1 ui-sans-serif,system-ui,sans-serif;padding:10px 16px;cursor:poin
 .mini .ax{display:flex;justify-content:space-between;font-size:11px;color:var(--muted);margin-top:2px}
 .row{margin:6px 0 0;font-size:14px}
 .row b{font-weight:650}
+.pin-cmd{user-select:all;overflow-wrap:anywhere}
 .small{color:var(--muted);font-size:12.5px;margin:8px 0 0}
 .well{border-left:5px solid var(--green)}
 .foot{margin:22px 0 0;font-size:14px}
@@ -929,11 +944,20 @@ def _tile(kind: str, sev: str, key: str, val: str, note: str) -> str:
             f'<div class="n">{_esc(note)}</div></div>')
 
 
-def _tiles(card: dict) -> str:
+def _tiles(card: dict, *, mono: bool = False, short: Optional[List[dict]] = None,
+           judged: bool = True) -> str:
     out = []
+    if not judged:
+        # Nothing found in a call that could not be judged is not a measured
+        # zero, and not green.
+        card = {k: dict(t, severity="unjudged") if t["severity"] == "ok" else t
+                for k, t in card.items()}
+    unclear = "the recording is not clear enough to tell"
     rt = card.get("reply_time")
     if rt:
         out.append(_tile("reply_time", rt["severity"], "Reply time",
+                         "not judged", unclear) if rt["severity"] == "unjudged" else
+                   _tile("reply_time", rt["severity"], "Reply time",
                          f'typical {_sec(rt["typical_sec"])}',
                          f'slowest {_sec(rt["slowest_sec"])}, flagged over {rt["threshold_sec"]:g}\u00a0s'))
     it = card.get("interruptions")
@@ -946,21 +970,33 @@ def _tiles(card: dict) -> str:
                              f'caller interruptions; {missed} missed '
                              f'(the agent kept talking over the caller)'))
         else:
-            out.append(_tile("interruptions", it["severity"], "Interruptions",
-                             "none", "the caller did not interrupt"))
+            if short:
+                n = len(short)
+                val = f'{n} short overlap{"" if n == 1 else "s"}'
+                why = ('not counted: could be an "mm-hm" or a "stop", listen at '
+                       + ", ".join(_sec(r["t_sec"]) for r in short[:3])
+                       + (f" and {n - 3} more" if n > 3 else ""))
+            elif judged:
+                val, why = "none", "the agent talked through no caller cut-in"
+            else:
+                val, why = "not judged", unclear
+            out.append(_tile("interruptions", it["severity"], "Interruptions", val, why))
     to = card.get("talk_over")
     if to:
         n = to["times"]
-        out.append(_tile("talk_over", to["severity"], "Talk-over: agent started first",
-                         f'{n} time{"" if n == 1 else "s"}',
+        out.append(_tile("talk_over", to["severity"], "Talk-over: agent cut in",
+                         f'{n} time{"" if n == 1 else "s"}' if n or judged else "not judged",
+                         unclear if not n and not judged else
                          "the agent started while the caller was still talking; "
                          "talking on through an interruption counts under barge-in"))
     sl = card.get("silence")
     if sl:
         n = sl["gaps"]
+        label = "no activity" if mono else "agent quiet, nobody speaking"
         out.append(_tile("silence", sl["severity"], "Silence",
-                         f'{n} gap{"" if n == 1 else "s"}',
-                         f'agent quiet, nobody speaking, over {sl["threshold_sec"]:g}\u00a0s'))
+                         f'{n} gap{"" if n == 1 else "s"}' if n or judged else "not judged",
+                         unclear if not n and not judged else
+                         f'{label}, over {sl["threshold_sec"]:g}\u00a0s'))
     return f'<div class="tiles">{"".join(out)}</div>'
 
 
@@ -982,16 +1018,21 @@ def _problem_card(p: dict, stack: Optional[str], clip: Optional[dict],
         name = _PLATFORM_NAMES.get(f["platform"], f["platform"])
         line = f["text"].split(": ", 1)[1] if ": " in f["text"] else f["text"]
         parts.append(f'<div class="row fixline" data-platform="{_esc(f["platform"])}">'
-                     f'<b>Change this ({_esc(name)}).</b> {_esc(line[0].upper() + line[1:])}.'
+                     f'<b>First setting to check ({_esc(name)}).</b> {_esc(line[0].upper() + line[1:])}.'
                      + (f' <a href="{_esc(f["doc"])}" rel="noopener">Docs</a>' if f.get("doc") else "")
-                     + '</div>')
+                     + f' <span class="small">Applies if the agent runs on {_esc(name)}.</span></div>')
     fx = None if platform_fixes else _fix(p, stack)
     if fx:
         text, trade, generic = fx
-        parts.append(f'<div class="row"><b>What to change.</b> {_esc(text)} {_esc(trade[0].upper() + trade[1:])}</div>')
+        parts.append(f'<div class="row"><b>First setting to check.</b> {_esc(text)} {_esc(trade[0].upper() + trade[1:])}</div>')
         if generic:
             parts.append('<div class="small">Running on LiveKit, Pipecat, Vapi, Retell or Twilio? '
                          'Re-run with <code>--stack</code> and your platform\'s name for its exact setting name.</div>')
+    if inc.get("id") and (inc.get("eligible_actions") or {}).get("pin"):
+        # A merged card's number need not match its representative's rank.
+        command = f'hotato pin {inc["id"]}'
+        parts.append('<div class="row"><b>Save this moment as a test.</b> Run in the same folder: '
+                     f'<code class="pin-cmd">{_esc(command)}</code></div>')
     small = _smallprint(p, seen)
     if inc.get("trace_evidence"):
         parts.append(f'<div class="small itrace">Trace: {_esc(inc["trace_evidence"])}</div>')
@@ -1150,14 +1191,39 @@ def _fix_slot(p: dict) -> str:
         line = f"{name} {a} → {b}" if (a is not None and b is not None) else str(name)
         if fx.get("why"):
             line += f" ({fx['why']})"
+        advice = [line]
     elif isinstance(fx, list):
-        line = "; ".join(str(f.get("text", "")) for f in fx if isinstance(f, dict) and f.get("text"))
-        if not line:
+        # The card above already gives the full reason for each platform.
+        advice, only_if = [], None
+        for f in fx:
+            if not isinstance(f, dict) or not f.get("text"):
+                continue
+            text = str(f["text"])
+            platform = f.get("platform")
+            prefix = f"first setting to check ({platform}): "
+            if text.startswith(prefix):
+                action = text[len(prefix):]
+                # The same condition holds for every platform: said once, below.
+                if f.get("only_if"):
+                    action = action.replace(f" if {f['only_if']}", "", 1)
+                    only_if = f["only_if"]
+                why = f.get("why")
+                if f.get("setting") and why and action.endswith(f"; {why}"):
+                    # Pipecat's non-default strategy is a condition on the
+                    # setting, not part of the measurement we can omit.
+                    _, sep, condition = str(why).partition("; only if ")
+                    action = action.removesuffix(f"; {why}") + sep + condition
+                text = f"{action} ({_PLATFORM_NAMES.get(platform, platform)})"
+            advice.append(text)
+        if not advice:
             return "<!-- SLOT change-this-setting: filled from incident['fix'] -->"
+        if only_if:
+            advice.append(f"Only if {only_if}.")
     else:
-        line = str(fx)
+        advice = [str(fx)]
+    lines = "<br>".join(_esc(text) for text in advice)
     return ('<!-- SLOT change-this-setting -->'
-            f'<div class="fixslot" data-slot="change-this-setting"><b>Change this setting:</b> {_esc(line)}</div>')
+            f'<div class="fixslot" data-slot="change-this-setting"><b>First setting to check:</b> {lines}</div>')
 
 
 def _drawer(p, tracks, hop_by_track, duration, speech, words, clip=None) -> str:
@@ -1227,8 +1293,13 @@ def render_page(result: dict, tracks, problems: List[dict], scorecard: dict,
                 words=None) -> str:
     dur = result["duration_sec"] or 1.0
     n = len(problems)
-    if n:
+    judged = _is_judged(result)
+    if result["mode"] == "mono":
+        verdict = (f'{n} long silence{"s" if n != 1 else ""}' if n else "No long silences found")
+    elif n:
         verdict = f'{n} problem{"" if n == 1 else "s"} a caller would notice'
+    elif not judged:
+        verdict = "Not judged: the recording is not clear enough"
     else:
         verdict = "No turn-taking problems found"
     hop_by_track = {name: (dur / len(rms) if rms else 0.01) for name, rms in tracks}
@@ -1243,8 +1314,12 @@ def render_page(result: dict, tracks, problems: List[dict], scorecard: dict,
                f'{n} smaller, none serious')
         body.append(f'<p class="sub">{_esc(sub)}. Worst first.</p>')
     else:
-        body.append(f'<p class="sub">Checked {clock(dur)} of the call for slow replies, '
-                    'interruptions, talk-over and silence.</p>')
+        if result["mode"] == "mono":
+            body.append(f'<p class="sub">Checked {clock(dur)} of the call: silence only '
+                        '(one mixed channel, so interruptions and talk-over were not measured).</p>')
+        else:
+            body.append(f'<p class="sub">Checked {clock(dur)} of the call for slow replies, '
+                        'interruptions, talk-over and silence.</p>')
     if result["mode"] == "mono":
         body.append('<p class="note">One mixed channel can measure silence only. '
                     'Telling who talked over whom needs a two-channel recording '
@@ -1255,13 +1330,31 @@ def render_page(result: dict, tracks, problems: List[dict], scorecard: dict,
         if swap.get("suspected"):
             body.append('<p class="note"><b>Check the channels.</b> '
                         f'{_esc(swap["reason"])}.</p>')
-    body.append(_tiles(scorecard))
-    body.append(_incident_list(problems))
+    for fault in (result.get("signal_check") or {}).get("faults") or []:
+        text = fault["message"]
+        body.append(f'<p class="note"><b>Warning:</b> {_esc(text)}.</p>')
+    note = _scan.short_overlap_note(result.get("short_overlaps") or [])
+    if note:
+        body.append(f'<p class="note"><b>Note:</b> {_esc(note)}.</p>')
+    for warning in result.get("input_warnings") or []:
+        body.append(f'<p class="note"><b>Warning:</b> {_esc(warning)}</p>')
+    body.append(_tiles(scorecard, mono=result["mode"] == "mono",
+                       short=result.get("short_overlaps"), judged=judged))
+    if problems or judged:
+        body.append(_incident_list(problems))
     # timeline
-    legend = ('<span><span class="sw" style="background:var(--caller)"></span>caller</span>'
-              '<span><span class="sw" style="background:var(--agent)"></span>agent</span>'
-              if result["mode"] != "mono" else
-              '<span><span class="sw" style="background:var(--caller)"></span>mixed audio</span>')
+    if result["mode"] == "mono":
+        legend = '<span><span class="sw" style="background:var(--caller)"></span>mixed audio</span>'
+    else:
+        caller, agent, hint = "caller", "agent", ""
+        if mapping and mapping.get("caller_channel") is not None:
+            caller += f': {mapping["caller_side"]}'
+            agent += f': {mapping["agent_side"]}'
+            flag = _channels.swap_flag(mapping["caller_channel"], mapping["agent_channel"])
+            hint = f'<span>Reversed? Use <code>{_esc(flag)}</code></span>'
+        legend = (f'<span><span class="sw" style="background:var(--caller)"></span>{_esc(caller)}</span>'
+                  f'<span><span class="sw" style="background:var(--agent)"></span>{_esc(agent)}</span>'
+                  + hint)
     body.append(f'<section class="card tl"><div class="legend">{legend}</div>'
                 + _timeline(problems, tracks, dur, result["mode"]) + "</section>")
     if trace is not None:
@@ -1290,7 +1383,7 @@ def render_page(result: dict, tracks, problems: List[dict], scorecard: dict,
                     f'<div class="note">{cost["priced_incidents"]} priced finding'
                     f'{"" if cost["priced_incidents"] == 1 else "s"}, your figures from '
                     f'{_esc(cost["source"])}.</div></section>')
-    well = went_well(scorecard, problems, dur)
+    well = went_well(scorecard, problems, dur) if judged else None
     if well:
         body.append(f'<section class="card well"><b>What went well.</b> {_esc(well)}</section>')
     url = feedback_url(version, verdict, problems)
@@ -1306,19 +1399,23 @@ def render_page(result: dict, tracks, problems: List[dict], scorecard: dict,
                          f'{mapping["agent_side"]} (channel '
                          f'{mapping["agent_channel"]}); {mapping["why"]}'))
     rows = "".join(f'<tr><th>{_esc(k)}</th><td>{_esc(v)}</td></tr>' for k, v in facts)
+    method = ("and silence timing on one mixed track." if result["mode"] == "mono" else
+              "and the timing walk between the two tracks. Timing and who is talking, "
+              "not intent or transcription.")
     body.append(
         '<details class="more"><summary>Recording and method</summary>'
         f'<table class="facts">{rows}</table>'
         '<div class="note">Waveforms are the measured energy per frame that the analysis walked. '
         'Each numbered pin is one problem; several nearby findings of the same kind are shown as one.</div>'
         '<div class="note"><b>Method.</b> Deterministic energy measurement over time: per-frame RMS, '
-        'a transparent activity threshold, and the timing walk between the two tracks. Timing and '
-        'who is talking, not intent or transcription. Offline; nothing leaves this file.</div>'
+        f'a transparent activity threshold, {method} Offline; nothing leaves this file.</div>'
         '</details>')
     body.append("</main>")
     title = f'hotato: {result["source"]}, {verdict}'
+    has_audio = any(clips.get(p["number"]) for p in problems)
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             f'<title>{_esc(title)}</title><style>{_CSS}</style></head><body>'
-            + "".join(body) + (f"<script>{_JS}</script>" if clips else "")
+            + (CLIP_WARNING if has_audio else "")
+            + "".join(body) + (f"<script>{_JS}</script>" if has_audio else "")
             + f"{attribution}</body></html>\n")

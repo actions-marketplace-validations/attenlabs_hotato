@@ -6,7 +6,384 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Every entry reports millisecond measurement error and a confusion matrix. See `docs/BENCHMARK.md`.
 
-## [Unreleased]
+## [2.11.1](https://github.com/attenlabs/hotato/compare/v2.10.0...v2.11.1) (2026-12-23)
+
+2.11.0 was tagged but not published: two of its tests failed on GitHub. 2.11.1 is the same code with those tests corrected.
+
+**Read this before you update.** A hold test can change from fail to pass, and a yield test from pass to fail:
+
+- An agent that pauses for less than 0.70 s and goes on once the caller is done no longer counts as having yielded. This applies to `hotato check --onset`, `--score-yield` reports, `run_single` in Python and new contracts on two-channel recordings. The output says "not counted as a yield: the agent paused for 0.40 s and went on talking", and `signals.pause` holds the times. If the agent stops for good later, the time to yield and the talk-over are measured to that later stop. An agent that comes back while the caller is still talking still counts as having yielded. The incident list of plain `hotato check` does not use this rule: it still says how soon the agent went silent, even for a short pause.
+- `hotato check` says "not judged" when a voice is too quiet, too noisy or could be hidden by the other voice on its channel. It exits 2 (was 0) if it found nothing. With `--fail-on`, a call or folder also exits 2 when such a call holds nothing at that level, for example warnings only under `--fail-on critical`. It is never scored as clean. The `--handoff` file and the MCP `check` tool carry the same reason, in `signal_check`; if `check` refuses a call for a loud leak, the MCP message names the leak. For a one-channel recording the `--handoff` file says that only silences were measured and that talk-over needs a two-channel recording.
+- `hotato check --onset --expect` no longer passes a call it cannot judge: it prints the timing and the reason, and exits 2 (was 0). A fail still exits 1, with the warning. The same goes for `--out` reports, CSV and the `hotato_score` pytest fixture. Contracts are not affected.
+- Contracts you already pinned keep the old reading and their verdict. Pin a call again to move it to the new one. `run_single(short_pauses_yield=True)` gives the old reading in Python.
+- The JSON `exit_code` keeps its 2.7 meaning, so it does not follow this change: it stays 1 on a hold that now passes, and 0 on a yield test that now fails. The process status is right in both cases. In a script, read `summary.failed` or call `hotato.core.process_exit_code(env)`.
+- In `corpus/real`, 2 of the 6 falsely failed holds now pass and all 6 real yields are still found. 4 of the 7 holds still fail. `METHODOLOGY.md` (Step 5b) has the larger measurement and what the rule does not fix.
+
+- One interruption with a pause under 0.70 s in it is one incident, at any recording level. It is timed at its first word, unless that word is short and more than 0.35 s ahead of the rest. A short sound right before that word, such as typing, can be counted as its start (`METHODOLOGY.md`).
+- One voice leaking onto the other's channel is taken out before counting. The call is marked, in folder reports too, and cannot be pinned. If no interruption was found, or the leak could hide the other voice (less than 18 dB under that party's own speech), the call is "not judged".
+- A recording where one side talks nearly all the time is judged. It is not mistaken for noise.
+- Loud steady hiss that is counted as talking is now reported, and the call is "not judged" or "not fully judged". A false talk-over used to come without a warning.
+- The pin message for a silence in a call with crosstalk names the crosstalk, instead of pointing to other rows that cannot be pinned either.
+- Short overlaps are shown with the time to listen at, and are not counted.
+- Setting advice now depends on a listener confirming the interruption.
+- The swapped-channels warning no longer fires on calls where both sides talk about equally. It also catches fewer real swaps: 135 of 186 on the repository's recordings, was 152 (`docs/CHANNELS.md`).
+- `hotato pin` explains why its talk-over differs from the overlap in `check`.
+- Folder checks list "silence only" and "not judged" apart from "clean".
+- A battery that one setting cannot fix now says so and names what to try. JSON keys are unchanged.
+- The README states where the yield verdict fails, and its quickstart replays against the bundled stand-in first.
+- `init starter` and `init ci` now gate with `hotato prove --contracts`, with the same JUnit, JSON result and job summary.
+- `check --demo --all` writes its report under `hotato-output/`.
+- An unknown command shows the closest command and the `--help` list.
+- `pin` run from another folder says where the finding is and what to type.
+- `hotato ab --handoff FILE.html` writes a before/after page you can send: pass or fail, how long the agent took to first stop, and how long both talked up to that stop (or during the first 3 seconds, if it does not stop). It holds no audio, transcript, agent command, call id or path.
+- `hotato ab` shows what each agent did when there is one pinned call, and `ab.json` has the timings of every pinned call.
+- In the terminal, `hotato ab` says that one call is too few to compare pass rates, instead of "no difference detected".
+- `hotato ab` says when its pass rate, which looks at timing only, counts a pinned call as held although a usable result is missing or another saved check failed.
+- `hotato ab` counts two contracts that share an id as two calls. The second one used to replace the first in the pass rate.
+- The commands hotato prints for you to copy keep the file, channels and settings you used, so they run as printed.
+- When hotato refuses a recording, it names the real reason, and "See all" keeps the transcript's speaker roles.
+- Two programs that save the same recording at the same time no longer fail on Windows.
+
+## [2.10.0](https://github.com/attenlabs/hotato/compare/v2.9.1...v2.10.0) (2026-12-22)
+
+**In short.** Steady line noise (street, fan, hiss) no longer reads as talk-over. Reports are safer to share: `--handoff` writes a summary with no audio. A replay now fails when your agent crashes, and shows how long the agent talked over the caller. Thanks to @kanalia7355 (Cartesia setup) and @haseemajaz (`connect --help`).
+
+**Read this before you update.** These can change a passing job or a script that reads hotato's files:
+
+- `hotato check call.wav` writes its report to `hotato-output/local/listen-apx-<id>.html`. It no longer writes `hotato-output/autopsy-apx-<id>.html`.
+- `hotato check WAV --out PATH` writes the whole-call report and no longer exits 1 on a failed moment. Add `--score-yield` for the old behaviour.
+- The GitHub Action counts every pinned recording in the talk-over and P95 reply limits. It used to leave out the known-failing ones, so these numbers move and a job can change from pass to fail, or back.
+- The GitHub Action runs `contract verify` when you give it a transcript, so the contract's own checks can now fail the job.
+- A replayed `cmd:` agent that crashes, hangs or prints extra bytes on stdout fails the replay.
+- `hotato pin` accepts only a barge-in or a talk-over. With `--onset`, the time must be within 0.02 s of where one starts.
+- `hotato pin` refuses a call where the caller talks far more than the agent, because the channels may be swapped. Run `hotato check` again with `--caller-channel left` or `right` to confirm them, then pin.
+- JSON: `command` can be null in `check --rank`, `hotato-output/autopsy-apx-<id>.json` drops `source`, `source_path` and `report_path` (local paths are kept in `hotato-output/local/`), and the MCP `check` tool returns an empty `report_path`.
+- The contracts suite name in JUnit files and the badge text changed: a pass on a stored clip now says the agent was not run.
+
+The details are below.
+
+### Added
+
+- The README says to record the caller and agent on separate channels before its first own-recording command.
+- `hotato prove --replay-agent` on one pinned call prints when the agent yielded and how long it talked over the caller, and says why a replay could not be scored. `proof.json` carries the same as `measurement` or `replay_issue`.
+- The listening report prints the exact `hotato pin` command for each moment that can be pinned, and names the caller and agent channels beside the timeline with the flag that swaps them.
+- The package lists Python 3.14, which the full test lane already covers.
+- `hotato connect --setup cartesia` prints a recording scaffold for Cartesia: every agent call is already saved with a recording (unless zero data retention is on), hotato reads it as mono (scored only behind `--allow-mono`), and the `hotato scan --from cartesia --allow-mono` command (#298, thanks @kanalia7355).
+- `spec/incident_actions_vectors.json` holds shared test vectors for the rule, so a second implementation can be checked against the same cases.
+- `spec/swap_check_vectors.json` holds golden cases (including the 1.0 s, 1.5 times and two-turn edges and missing first speech) for the channel-swap check. These cases are also available for browser parity checks.
+- `check` and `pin` accept `--aligned` with `--caller`/`--agent` (`aligned=True` in Python). This attests a common start, required when lengths differ by more than 0.5 s. Direct pair scores include `pair_alignment`. The same guard applies to mono pairs in `prove` and Deepgram ingest.
+- `hotato check` and `hotato check --trust-only` warn when the two channels are almost the same signal (a mono call copied to both, then re-encoded or given a different gain). Exactly equal channels were already refused; this only warns.
+- `channel_mapping.source` may be `browser-toggle`, and `swap_check` may carry `suspected_under_default`, in reports made on the hotato.dev/try page. See `docs/CHANNELS.md`.
+- `hotato check call.wav --handoff [PATH]` writes `handoff-apx-<id>.html` and `.json` (schema `hotato.handoff.v1`): the file to send to engineering. It never holds audio, the file name, a local path or a transcript, and it scans its own output and deletes it (exit 2) on any sign of audio. It holds a recording fingerprint and the call id when known; `--no-call-id` drops the call id. The retest command appears only for barge-in and talk-over incidents. The exit code comes from `--fail-on` only.
+- `--include-audio` writes a report that contains audio: the file name says `contains-audio`, with a red banner and `<meta name="hotato-contains-audio">`. `--embed-audio` is a deprecated alias and prints a warning.
+- `--score-yield` keeps the older scored-moment report for `check WAV --out`.
+- MCP `check` takes `handoff` and `include_audio`; the default now writes the audio-free handoff. `no_call_id` omits `source_call_id`'s value. Folder checks return counts and calls without paths, filenames or raw refusal text.
+
+### Changed
+
+- A listening report that holds call audio opens with a warning not to share the file, and names `--handoff` for a summary without audio.
+- Docs, generated starter files and the pinning skill say a contract contains call audio, and stage one named contract instead of all of `contracts/`.
+- `hotato connect --help` names every `--setup` stack, read from the same list the command accepts (#297, thanks @haseemajaz).
+- JSON: `check --rank` keeps the original rank and ref in `next[]`, but `command` is now nullable. A refused row has `command: null`, `not_pinnable` and empty `eligible_actions`. `candidates[]` in rank state, analyze and demo reports and `scan.unlisted[]` also carry `eligible_actions`. Overlaps can carry `echo_covered` or `verdict_eligible`; folder calls list `pin_refs`. Analyze config records channel indices. Single-recording CLI scans add `folder_path` (the local absolute directory). Monitor and cloud incidents can carry `verdict_eligible` and `two_channel`.
+- Candidate promotion verifies kind and time against the source. A stereo or paired-track onset must match an overlap within 0.02 seconds. Fixture provenance names `hotato pin` or `hotato pin --promote`.
+- One shared rule for which moments can become a yield/hold test: only a barge-in or a talk-over. Dead air, a slow reply and a suspected echo are refused, with the same message in `hotato pin` (by id, by `--promote` ref, by `--onset`) and the MCP tools, and the refusal names the rows that can be pinned. A refused pin writes no file.
+- `hotato check --rank` and `hotato scan` show no pin command for a row that cannot be pinned; they print `not pinnable: <why>` instead. Check and scan JSON carry an `eligible_actions` field per row.
+- The scan demo page shows pin commands only on rows that can be pinned, using the current `hotato pin --promote` command, and writes the JSON file the commands name beside the page.
+- Removed retired command names (`start`, `analyze`, `fixture promote`, `investigate`) from output text, the failure-record demo line and the docs.
+- `hotato check` and `hotato scan --stereo` read the channel-swap check through one function (`channels.assess_mapping`).
+- Short mono gaps are labeled SILENCE, not LATENCY SPIKE. Mono findings no longer carry the "dead-air-after-caller" failure-pattern link: one mixed channel cannot say who stopped.
+- `contract verify` JSON adds `evidence_mode` (replay, frozen, none). Proof JSON still uses the contracts lane's `mode`. Machine verdicts and exit codes are unchanged. Frozen successes display as RE-SCORED.
+- A replay with no recording due to replay errors reports `none` in verify and proof. Badge JSON also distinguishes mock suites and unsuccessful replay attempts. Verify notification `text` includes evidence; `describe` help strings reflect the new wording.
+- JUnit: contract create, contract verify and prove now qualify the contracts `testsuite` name by evidence and add the `hotato.evidence` property. Testcase IDs are unchanged.
+- Badge endpoint JSON changes `label`, `message` and `color` for frozen and empty results. Incident JSON keeps `kind` but updates `fix` strings `why` and `text`. `pin` text and unsigned label output are shorter; `prove` omits the text content ID.
+- Every result now carries one evidence mode: replay, frozen or none. A pass from a stored clip says the agent was not run in prove, contract verify, the PR comment, the job summary, JUnit and the README badge. The badge reads "stored clip | hotato N/M re-scored" in grey for a stored-clip pass, "voice tested" in green only after a replay, and "no contracts" when nothing is pinned.
+- The starter CI step is named "Re-score pinned clips (stored evidence; does not run your agent)", prints a notice when no contracts are pinned, and ships a commented replay step.
+- `check`, `scan` and `pin` use plain incident names ("Did not stop when interrupted", "Started before the caller finished"), say "first setting to check", and hedge the cause. The default channel-mapping line only prints when the swap check is suspected or with `--verbose`. The pin output drops the `next:` block.
+- Tagline: names the setting to check, and replays the caller against your agent in CI.
+- `check --handoff --format json` adds `schema`, `audio_included`, `json_path`, fingerprints and the handoff fields to the v1 required keys; `incidents[].t_sec`/`fix` mirror `start_sec`/`platform_fix`. CLI `report_path` identifies the actual destination. MCP `check` keeps v1 but withholds paths (`report_path` is empty; no `source`, `source_path`, `envelope_path`, `json_path` or file links), omits raw arguments from `command` and replaces raw errors with safe diagnostics.
+- Persisted `autopsy-<id>.json` drops `source`, `report_path`, `envelope_path`, `trace.source_format` and incident `trace_evidence`; `source_path` moves to `local/autopsy-<id>.json`. `pin` can still read older inline paths. Folder summaries omit `directory_path`, use ids for `directory`, `calls[].source` and swap filenames, relative report names and generic `refused` entries.
+- Audio-free `--out` omits raw trace and live settings. Scored copies and CSV exports use `recording` for the single event id and title label and blank the provenance side `path`. The demo battery's `--out` copy also omits audio unless requested.
+- **Default report moves.** `hotato check call.wav` writes the listening view (with audio) to `hotato-output/local/listen-apx-<id>.html` with a "contains audio, not for sharing" banner. `hotato-output/autopsy-apx-<id>.html` is no longer written; `autopsy-apx-<id>.json` (used by `pin`) stays.
+- `check WAV --out PATH` no longer silently switches to the scored-moment yield report and its exit 1; it writes the same whole-call report as `check WAV` (no audio unless `--include-audio`). Use `--score-yield` (or `--onset`/`--expect`) for the old behaviour.
+- Library `run_autopsy(embed_audio=...)` now defaults to `False`.
+- `hotato check --demo --all` listening report and the starter `contracts/README.md` say they contain audio.
+
+### Fixed
+
+- `--caller-channel` now confirms the channels: a call that looked swapped can then be pinned and gives a verdict. Before, naming the channel changed nothing.
+- `hotato check` and `hotato scan` no longer hear steady line noise (street, fan, hiss) below about -27 dBFS as nonstop speech, which reported talk-over on calls that had none. Speech less than about 6 dB above that noise is not counted.
+- The talk-over tile reads "Talk-over: agent cut in", matching the explanation under it.
+- A report's fix drawer says "First setting to check" once, then gives each platform's setting on its own line and keeps any "only if" condition.
+- A report with no audio clip no longer says it contains a recording, even with `--include-audio` or a file name that looks like a media header.
+- A replayed `cmd:` agent that crashes, hangs or prints extra bytes on stdout after its last frame now fails the replay; it used to pass. Agents must exit zero when stdin closes and log to stderr.
+- A mono recording no longer reads as cleared for talk-over: the brief line says mono measures silence only and how to export separate channels, and `--trust-only --diarize` is described as a separation check, not a talk-over score.
+- The report's next step for a pinnable moment is `hotato pin`, before any replay; it no longer suggests replay for moments that cannot be pinned.
+- An unknown `--platform` says to omit the flag to check the recording anyway, instead of suggesting a different platform.
+- The GitHub Action no longer passes `HOTATO_APP_TOKEN` to the `hotato` replay it runs, and it escapes the values in its `::error` and `::warning` lines, so a message with a newline, `%`, `:` or `,` prints as one intact annotation.
+- `hotato report` shows `n/a` for a timing that is not a number instead of stopping with an error.
+- The GitHub Action counts known-failing recordings in the project limits (a breach on one of those used to pass), keeps the transcript by running `contract verify` when one is given, and still posts its pull request comment after a failed gate, so a stale passing comment is replaced.
+- `check WAV --no-audio --out FILE` exited 2 ("unrecognized arguments"); `--no-audio` is accepted wherever `--out` is.
+- README, SECURITY.md and docs no longer tell people to share with `--no-audio`.
+
+## [2.9.1](https://github.com/attenlabs/hotato/compare/v2.8.0...v2.9.1) (2026-12-19)
+
+The first published 2.9 version: 2.9.0 was tagged but never released.
+
+**Read this before you update.** Four changes can turn a passing job or a working server into a refusal:
+
+- Self-hosted cloud app behind a TLS proxy: set `HOTATO_CLOUD_PUBLIC_URL` or `HOTATO_CLOUD_TRUST_PROXY=true` first, or every form answers 403.
+- `contract verify` exits 2, not 1, when a contract refuses inconclusive checks and one is inconclusive. With `--replay`, checks of tool calls and state are now inconclusive, because the old trace is not evidence for the new audio.
+- Damaged or out-of-range recordings that used to be read are refused.
+- The MCP server accepts only listed flags, and runs commands and metric plugins only from `HOTATO_MCP_COMMANDS`.
+
+The details are below.
+
+### Added
+
+- `python -m hotato.benchmark` can publish and verify offline timing runs, sweep synthetic difficulty and score imported events.
+- `simulate`, `mock calls --scenario` and contract verification report measured tool calls and final mock state. `mock calls --scenario FILE` replays a call log into the mock backend and checks the result. A check that read no evidence says `not measured`, and a contract whose checks all lack evidence is marked `INCONCLUSIVE`, not `PASS`.
+- `hotato judge accuracy` and MCP `judge` action `accuracy` measure word and character error rates offline against reference text, show aligned edits and optionally fail above a limit. Comparisons over 150,000 by 150,000 characters are refused.
+
+### Security
+
+- **Self-hosted cloud app behind a TLS proxy: set `HOTATO_CLOUD_PUBLIC_URL` or `HOTATO_CLOUD_TRUST_PROXY=true` before you update.** Form posts now check the scheme and port of the browser's `Origin` as well as the host, and refuse `null`. Without either setting, sign-in and every other form answer 403. See `docs/SELF-HOST.md`.
+- A changed workspace role signs that member out; they sign in again. Changing a password, turning two-step sign-in on or off and joining a workspace replace the session cookie and end the user's other sessions.
+- A sign-in link or invite can be used once, also when two requests arrive together.
+
+### Changed
+
+- Hotato now refuses truncated or inconsistent WAV/RF64 files, non-finite samples, rates outside 100 to 192,000 Hz, more than 32 channels, more than 1,024 chunks, more than 16 MiB of metadata and recordings over the [conversion limits](docs/GETTING-STARTED.md#recording-formats-and-limits). Streamed WAV headers and unfamiliar recorder tags are supported.
+- LiveKit integration: with PyAV installed, it reads only two-channel Ogg recordings (and WAV). It used to try any container, and mixed recordings with more than two channels down to two.
+- `contract verify --replay` no longer scores new audio against a previous call's tool trace, so those `tool_call` and `state` checks are now `INCONCLUSIVE`. A replay that failed on such a check (exit 1) can now exit 0. To stop CI on missing evidence, set `inconclusive_policy` in the contract's `assertions` block to `refuse` (exit 2) or `fail` (exit 1).
+- `contract verify` now exits 2, not 1, when a contract sets `inconclusive_policy: refuse` and a check is inconclusive.
+- A malformed `tool_call` check (negative count, empty name, invalid pattern) is now refused with exit 2 before scoring.
+- MCP server docs now say that a `hotato_metrics/` folder in the working directory loads without being listed.
+- MCP server (`hotato-mcp`): `extra_args` accepts only the reviewed flags listed in each tool's schema (`--caller-channel`, `--agent-channel`, `--expect`, `--onset`, `--max-time-to-yield`, `--max-talk-over`, `--no-store`, `--no-open`, `--no-agents-md`, `--no-cache`). Use the CLI for any other flag.
+- MCP server: a `cmd:` agent or proposer runs only when it matches an entry in the operator's `HOTATO_MCP_COMMANDS` JSON array.
+- MCP server: a `metrics` plugin on the `judge` tool runs Python, so it now needs a `metrics:PATH` entry in `HOTATO_MCP_COMMANDS` and must be inside the working directory.
+- MCP server: choosing environment variables for load-test headers now needs the CLI.
+- MCP server: a `*.localhost` address now counts as another machine, so it needs `HOTATO_MCP_ALLOW_REMOTE_TARGET=1`. `localhost` and loopback addresses work as before.
+- Self-hosted cloud can limit requests per address or token (`HOTATO_CLOUD_RATE_LIMIT_PER_MIN`, still off by default). Forms and webhooks share the streaming body limit. See `docs/SELF-HOST.md` before turning the limit on behind a reverse proxy.
+- Bound call searches, dashboards, repeat expansion, exports, recording conversion, saved scenarios, manual runs, webhook admissions and token/invitation creation. A calls CSV over the limit now returns HTTP 413 instead of a truncated download.
+- Large ZIP, CSV, audit and personal downloads spill to disk. Recording uploads share a conversion timeout across files and no longer wait for a busy project monitor.
+- Load-test plans and results leave out an unset `from`, `agent_id`, `phone_number_id`, `twiml_url` or `callback_url` under `call`, as `telephony-call.v1` requires. They used to be `null`: read them with a default. Plan digests do not change.
+- Voice traces made by a scripted simulation or read from OpenTelemetry into memory carry the required `created_at`. A scripted trace uses a fixed time, so its bytes stay repeatable.
+- The load and `init` schemas now list `telnyx` and `init-auto`, which hotato already wrote.
+
+### Fixed
+
+- MCP server: tool arguments are bounded. Paths stay under the working directory (no `..`, home expansion, symlinks or special files), counts and durations have ranges, network targets stay local unless the operator allows remote ones, known secret values are masked in results, and stdio frames, batches and replies are size-limited, with the server answering the next request after a bad frame. See `docs/API.md`.
+- `hotato check` on an empty or very short file now says the file is empty or too short to be a WAV. It used to print an empty `()` where the reason belongs.
+- GitHub Action: `app-url`, `project` and `token` work again, as the web app's CI page says. They fetch the project's pinned test set, run it and report it under Tests; with `replay-agent`, a fixed moment turns green there.
+- Replay gives a `cmd:` agent 60 seconds for its first answer, which includes starting up. An agent that needed over 10 seconds to load was reported as failed. `--replay-timeout` still sets the limit for every answer.
+- `hotato check` no longer prints a `pin:` line for a call with no incidents, since `hotato pin` refuses it.
+- `examples/verify-policy/README.md` no longer shows `hotato prove --policy`, a flag that does not exist; it shows the Python call that applies the policy. `docs/INTEGRATIONS.md` no longer lists `HOTATO_DRIVE_TO_NUMBER`, `HOTATO_DRIVE_FROM_NUMBER` and `TELNYX_CONNECTION_ID` as environment variables: `hotato.drive` takes them as arguments and reads only `HOTATO_DRIVE_OPT_IN`.
+- The cloud app serves a favicon, so browsers no longer log a 404 for `/favicon.ico`.
+- The empty Calls page links to Upload recordings for people without a voice platform.
+- On a phone, the call page waveform and timeline keep a readable size and scroll sideways inside their card, and Settings no longer scrolls the whole page sideways.
+- The cloud sign-in page says what to do after a forgotten password: use the emailed link, or ask whoever runs the server for `hotato cloud admin reset-user EMAIL --set-password`.
+- `hotato scan --from` again pulls and scores calls from Ultravox, Vocode, Daily, Plivo, Genesys, Amazon Connect, Dialogflow CX and Kore. Use `--allow-mono` for the mixed recordings; Amazon Connect uses two channels.
+- `hotato pin --promote candidates.json#1` now accepts the JSON written by `hotato scan --stereo call.wav --format json --out candidates.json`. It uses the scan's recording, channel order and candidate onset.
+- A missing suite recording or refused mono separation now selects
+  `schema_version: "2"` for the run. Validate with `envelope.v2.json`:
+  unmeasured verdict readings are required nulls, not a hold or zero
+  talk-over. The frozen v1 schema and previously valid scores are unchanged.
+  Strict v1-only readers still reject these runs. See [the API](docs/API.md#the-envelope).
+- Reports, timing assertions and exports distinguish unjudged inputs from
+  measured failures. Incomplete CSV exports append `scorable`. Refused events
+  do not enter pooled timing statistics or produce a pass rate by themselves.
+- The public contact address is now contact@hotato.dev (security reports, conduct reports, access requests).
+
+## [2.8.0](https://github.com/attenlabs/hotato/compare/v2.7.0...v2.8.0) (2026-12-17)
+
+**Read this before you update a CI job.** A recording that cannot be judged, because both channels carry the same signal, the caller is silent or nothing can be measured, could pass in some commands and was refused in others. These commands now agree. A build that was green only because of such a recording turns red, and the output names the recording.
+
+| Command | Recording | Exit code or result in 2.7.0 | Now |
+|---|---|---|---|
+| `check FILE --out report.html`, with or without `--onset` | The input check finds that one channel copies the other | 0 | 2 |
+| `check FILE --fail-on critical` | The input check finds that one channel copies the other, beyond identical channels, which were refused before | 0 | 2 |
+| `check FOLDER --fail-on critical` | One such recording among good ones | 0 | 2 |
+| `check FOLDER --fail-on critical` | One such recording beside one with a critical fault | 1 | 2 |
+| `check FILE --onset SEC --expect hold` | Caller silent | 0 | 2 |
+| `check FILE --onset SEC --expect yield` | Caller silent | 1 | 2 |
+| `sdk.run_suite` with your own audio, `.passed` | One recording missing, silent or too short in a hold scenario | `True` | `False` |
+| pytest with `--hotato-suite` | One recording missing, silent or too short in a hold scenario | 0 | 1 |
+| pytest with the `hotato_score` fixture | Channels identical | 0 | 1 |
+| `prove --contracts`, `contract verify` | An incomplete `*.hotato` folder beside good ones | 0 | 2 |
+| `check FILE --fail-on critical` together with `--out` | Any that can be judged | 2, not supported | 0 or 1 |
+
+The input check recognises identical, nearly identical and inverted channels and most quieter, delayed copies. A delayed copy at the same level can still be scored, as in 2.7.0.
+
+In a set, a measured failure still gives 1, also when another recording could not be judged. In a folder, a refused recording gives 2 whatever the others show, as in 2.7.0. `--no-fail` exits 0 wherever it did before. The functions `run_single` and `run_suite` and the JSON documents are unchanged.
+
+**If a job keeps the JSON and decides by its `exit_code` field, also look at `summary.not_scorable`.** The field says whether a check failed, not whether everything could be judged, so it can be 0 for a recording that nobody could judge. That was so in 2.7.0 too. `docs/CI.md` has the one line that checks both.
+
+### Added
+- `--fail-on` works together with `--out`, `--format csv` and `--platform`.
+- `--no-fail` names on stderr every recording that could not be judged.
+- A result of `hotato.sdk` has `process_exit_code`: 0 passed, 1 a measured failure, 2 something could not be judged.
+- `docs/SELF-HOST.md` explains how to back up the self-hosted app, restore it, test a backup and go back a version.
+- The self-hosted app's packages are pinned in `constraints/cloud.txt` and audited in CI. Its tests run on PostgreSQL in CI too, and the test suite runs on Python 3.14.
+
+### Changed
+- When `check FILE --out` exits 1 without `--onset`, `--expect` or `--fail-on`, one line on stderr says which rule failed and how to state your own.
+- A scenario that tests the agent's own echo says so with `reference_render.caller_is_echo_of_agent` and `expected.yield` set to false. Without both, such a recording is refused as a copied channel. `check` with `--fail-on critical` on the bundled `07-echo-bleed` recording now exits 2, because its channels are too alike to judge without that statement.
+- `docs/VERSIONING.md` says that the removals in 2.0.0 broke the 90 days' notice. CI now checks every removal against that rule.
+- Commands that 2.0.0 removed no longer suggest staying on 1.x, which gets no fixes.
+
+### Fixed
+- The pull request comment no longer lists a recording that could not be judged as a failure or a regression.
+- `check FILE --out report.md` writes Markdown. It wrote an HTML page under that name.
+- A `contract.json` with a field of the wrong type ends with exit code 2 and a message that names the field. Some of these files passed before, others ended in a Python traceback.
+- **Self-hosted app: a recording whose deletion failed could stay on the disk.** The app forgot such a file after the first try. It now remembers the deletion together with the change that caused it and tries again until the file is gone.
+- Self-hosted app: a missing recording can no longer become a baseline.
+- Self-hosted app: every report mail ends as sent or failed, and one that cannot be sent no longer holds up later ones. Reports in UTC work on a machine without time zone data.
+- `docs/SDK.md` installs the TypeScript client from a checkout. It is not on npm; do not install a package of that name from there.
+
+## [2.7.0](https://github.com/attenlabs/hotato/compare/v2.6.1...v2.7.0) (2026-12-17)
+
+### Added
+- The self-hosted app has SAML 2.0 single sign-on beside OpenID Connect, with the new extra `hotato[saml]`. An owner sets it up on the Security page and has to pass a test sign-on before it can be turned on or required. `docs/SELF-HOST.md` describes the checks and their limits.
+- The self-hosted app has dashboards you build yourself: a figure over time, one figure with its change since the period before, a table by agent, or how many calls had a fault. Every point opens the calls behind it. A figure that no call measured reads "not measured".
+- A run of the test set or of saved scenarios can repeat every test up to 10 times and shows how often each test passed. Two runs can be compared: what got worse, what got better and which figures changed. Tests can be put in named groups, and a run can cover one group.
+- The Scenarios page imports the files that `hotato import` writes. A test and its caller script become one saved scenario. A line nobody wrote yet stays as a visible blank, and the scenario does not run until it is filled in.
+- In a saved scenario, a line that starts with `says:` checks the agent's words under the expected outcome or under must not, also in languages written without spaces, such as Chinese, Japanese and Thai. A call without agent replies, or one that was cut short, is shown as not judged.
+
+### Changed
+- A phrase rule that names a role now also covers the other common names for it (`agent`, `assistant`, `bot`, `ai`). When the transcript has no readable reply from that role, the result is INCONCLUSIVE. A phrase that had to be absent used to pass there.
+- An `order` rule compares the end of the first phrase with the start of the second when a phrase is split over replies. A missing reply after both phrases no longer matters.
+- A test call to a WebSocket text target waits 1.5 seconds after each reply for further messages, and 3 seconds at the end of the call. The reply time shown still ends at the first message.
+
+### Fixed
+- **Forbidden phrases could pass.** Before 2.7.0, a rule that a phrase must be absent could pass although the agent said it, in three cases: the reply was written with a curly apostrophe, an unusual hyphen or an invisible character; the words were split over two or more replies in a row; or the target sent the words in a second message of the same reply. The rule packs we ship were affected too. All three are now found. A phrase does not run on over the end of a sentence or another speaker, and a rule with an open-ended wildcard such as `.*` is checked within one reply, as before. So is a phrase in a language written without spaces, such as Chinese, Japanese or Thai: the replies are read with a space between them. What 2.6.0 finds in a reply is still found. For a phrase split over replies, the result names them. Run your rules again on calls that passed.
+- **Security, self-hosted app: a workspace kept a say over accounts on an email domain it no longer had.** Before 2.7.0, when a verified domain moved from one workspace to another on the same server, the first workspace's single sign-on or directory (SCIM) could still open an account it had linked before, with that person's access to other workspaces. Removing a domain now ends its sessions and links, and the old workspace can't open, rename or activate such an account any more. A server with one workspace was not affected.
+- **A tool receipt could prove the wrong call.** Before 2.7.0, a `tool_result` rule ignored `args_subset`, so a refund receipt for order A cleared order B. It also passed on a call that recorded an error, and it took `1` for `true`. Now `args_subset` ties the result to the call with those arguments, a call that recorded an error never passes, and values must match exactly (`40` and `40.0` are the same number). Run your `tool_result` rules again on calls that passed.
+- **A failed tool call could look successful in an imported OpenTelemetry trace.** The import dropped the status of a span, so a rule that a tool must not have errored passed on a call that had failed. The status, `error.type` and exception events are now kept, also when a trace is exported and imported again.
+- A field that a rule does not read, such as `args` for `args_subset`, used to be ignored, so the rule could pass without the check. It now ends with exit code 2 and names the field, the rule and a similar known field, if there is one. A note in `description`, `note`, `notes` or `comment` is still fine; move notes in other fields into one of these.
+- When a trace does not record, hides or contradicts the arguments or the result that a `tool_result` or `tool_call` rule needs, the result is INCONCLUSIVE. Some of these calls passed before and some failed. An INCONCLUSIVE result does not fail a build unless the rule file says so: set `"inconclusive_policy": "fail"`.
+- Tool arguments and results recorded as JSON text are now read. Such arguments used to stop a `tool_call` rule with a Python traceback.
+- Private details that are split over two replies of the agent in a row, such as a card number, are found and removed from both.
+- When replies of a test call may be missing, a forbidden rule reads "unknown". It does not pass.
+- A talk-over that was sent to the app without its length showed 0.00 seconds. It now reads "not measured".
+- A `--since` value that is far too long ends with the usual message and exit code 2. It used to stop with a Python traceback.
+- More checks that could pass wrongly now fail or read "unknown": a forbidden phrase spread over several replies or hidden by invisible characters, a count with a maximum above zero, a card number split over replies, policy rules, agent roles written another way (such as "assistant"), `says:` lines, live calls with missing turns, repeated runs and their comparison, and JSON with a field given twice. An empty reply still counts as saying nothing.
+- After a person deletes their account, the audit log of the self-hosted app no longer keeps their email address in the entry for that request.
+- A `tool_result` rule no longer passes on a receipt that says it failed in other words, such as `"status": "failure"` or `"not_found"`. An outcome that the rule did not ask about, such as `cancelled`, `declined`, `pending` or `claim_denied`, is the right answer of some tools and a failure of others, so the result is INCONCLUSIVE; add the status to the rule to decide it. The rows of a list, such as a customer's orders, are read as data, unless a row records an error, as `"success": false` does. A code or message that stands for no error, such as `"0000"` or `"none"`, is no error.
+- A forbidden phrase is now also found when the words are apart by two spaces or a wide space, when an unusual invisible character stands inside a word, when the letters are full-width, and when an accent or a joined pair of letters is stored another way. A hyphen and a space stay different: write `no[- ]cost` for both.
+- A reply whose text is missing from the transcript (no `text`, or null) is unknown, and the result is INCONCLUSIVE unless the other replies decide it. It used to be read as a silent reply, so a forbidden rule could pass.
+- A phrase that has to be said may run over neighbouring replies of the agent too. If the text between them is missing, the result is INCONCLUSIVE. The `phrase` of an `outcome` rule also knows the other names for the agent.
+- A small YAML file that would grow into a huge one, through aliases of aliases or a long `%TAG` prefix, is refused before it is read. Where PyYAML is installed, importing such a file as a scenario could use up the server's memory. Ordinary aliases still work.
+- In the self-hosted app, the Tests list counts only judged calls, as the run page does, and shows no percentage when nothing was judged. A run of saved scenarios is no longer shown as "no cases". Two grid lines of a chart no longer carry the same label. Comparing two CI runs shows a known failure that was fixed as better, and a check that could not be verified as not scored.
+- When two runs are compared, a test that is certain to pass less often is listed under what got worse, also when some of its repeats were not scored.
+- For Pipecat, the suggestion to change `user_speech_timeout` now says that it applies only to a bot that uses `SpeechTimeoutUserTurnStopStrategy`. Pipecat's default turn detector has no such setting.
+
+## [2.6.1](https://github.com/attenlabs/hotato/compare/v2.6.0...v2.6.1) (2026-12-17)
+
+This release fixes sign-in faults in the self-hosted web app (`hotato cloud serve`). The command line is not affected. If you run the web app, update, then read "After the update" below.
+
+### Security
+- **An account opened on another person's address kept its access.** In 1.25.0 to 1.27.0 and 2.1.0 to 2.6.0, signing up with a password did not prove who owns the address. With open sign-up on (it is off by default), or with any invitation link, an outsider could open an account on a colleague's address. When the colleague arrived by single sign-on, SCIM, or an emailed link and an invitation, that account joined the workspace, and the outsider's password and sessions still worked. Now, when single sign-on or SCIM first brings an account whose address was never proved into a workspace, it loses its password, second factor, sessions, linked sign-ons, API tokens and unused invitations. The first emailed link does the same for an account without a second factor; the person is told and can set a new password. An account with a second factor is still asked for it and loses nothing.
+- **API tokens outlived the person who made them.** In 1.22.0 to 1.27.0 and 2.1.0 to 2.6.0, a person's API tokens kept working after they were removed, demoted from owner, deactivated through SCIM or deleted. They are now revoked at that moment. Make a new token first for a job that still needs one. This includes the token behind a provider webhook that the person registered: register the webhook again, or its calls stop arriving. SCIM tokens are not revoked, because that would stop the directory from removing people; the Security page marks one whose maker is no longer an owner.
+- **Sessions outlived single sign-on.** In 1.25.0 to 1.27.0 and 2.1.0 to 2.6.0, when an owner turned single sign-on off without a re-check interval, removed it, or moved it to another provider, the people it had signed in stayed signed in until their session ran out. Those sessions now end at once, the owner's own included. After a move to another provider, single sign-on is off until a test sign-in passes.
+- An invitation names one email address, is accepted only with that address, and can be used once even by two requests at the same moment. Whoever holds the link can open the account, so send it only to that mailbox.
+- **A former owner could come back.** An owner who was removed, demoted, deactivated or deleted could still use an invitation they had made earlier, or a second one that another owner had sent them, and become an owner again. The unused invitations that they made or that name their address are now deleted at that moment, also when the directory changes the address. An owner who was being demoted could also undo it by asking for the owner role again and again, for themselves or for a directory group they are in; that is refused now.
+- **A person the directory had switched off could come back.** Someone who signed in through single sign-on at the same moment as SCIM switched them off could stay a member, and a second "off" from the directory did nothing. The two now happen one after the other, and a second "off" removes a member who is still there.
+- On PostgreSQL, a SCIM change that was refused while another one for the same person was waiting could stop the whole server until a restart. It no longer does.
+- Two owners who removed each other, or deleted their own accounts, at the same moment could leave a workspace without an owner. One of them now stays.
+- When the server is busy with another change to the same workspace, a request that has waited 15 seconds for it (on PostgreSQL up to about 30 when several wait) is answered with status 503 and "Try again".
+- An email address with an invisible character before the @, or one that turns into a plain letter (such as a full-width letter), is refused at single sign-on, in SCIM user names, at sign-up, on invitations and by `create-user`. Some of these were read as the plain address, which may be another person's.
+
+### Changed
+- When open sign-up is on and the server can send email, a new account proves its address with an emailed link. `HOTATO_CLOUD_VERIFY_EMAIL=false` keeps the password form. The server logs a warning when open sign-up runs without that proof.
+
+### Added
+- `hotato cloud admin check-accounts` lists accounts and tokens to look at and changes none of them. `hotato cloud admin reset-user EMAIL` takes every way in off one account.
+
+### After the update
+- Updating does not remove an outsider who is already in. Run `hotato cloud admin check-accounts` with the server's `DATABASE_URL`, and `reset-user` for an account that is not its owner's. The command cannot see who is behind an account that joined by invitation, so also read the list of members of each workspace.
+- Revoke the API tokens that `check-accounts` lists, such as those of people who left before the update.
+- The first emailed link into an account with a password and no second factor also revokes the API tokens made with that account, an honest owner's included. Make a new token for a job that stops.
+- Send open invitations again: those made before this version no longer work.
+- Replace API tokens made before 1.25.0: they have no recorded maker.
+
+## [2.6.0](https://github.com/attenlabs/hotato/compare/v2.5.0...v2.6.0) (2026-12-16)
+
+### Added
+- The self-hosted app has an issues page. A fault that keeps coming back on an agent is one issue, with its first and last time seen, a state you set (open, acknowledged or resolved) and a note. A resolved issue opens again when the fault shows up in a newer call.
+- The self-hosted app can send a scheduled report, daily or weekly, by email or to Slack: how many calls came in, the main faults, what changed since the period before, and links to the calls behind each number. The worker (`python -m hotato.cloud worker`) sends it on time, so the worker must be running; "Send now" works without it.
+- When you connect a platform, you choose how far back the first import goes (7, 30 or 90 days, a date, or skip it) and which agents it takes. An import that matches no calls says so and lets you choose again, and choosing an earlier range later brings in the older calls without duplicates. A first import takes up to 200 calls.
+- The alert rule form covers more: a metric over a window of calls, a trend away from normal, a fault at a given severity, the agents a rule applies to and where it is sent, with a plain sentence that shows what the rule means before you save it. The sentence also says how many calls the rule waits for, and a rule can be limited to the agents you choose.
+- The calls page can download the filtered calls as a CSV, tag calls, send them to review, and filter by the value of a metric.
+
+### Changed
+- A fault is counted out of the calls where it could be measured, on the issues page and in reports: talk-over and missed interruption need a two-channel call; a slow reply and a long silence need only a recording that could be read. Each count reads "N of M calls where this can be measured", and the calls that could not be measured are shown apart, never as clean or as 0.
+- Lists in the app show an agent by its name from the platform, and by its id when the name is not known. The voice stability score is no longer shown on the pages.
+- A rule's sentence names the fault in plain words, for example "Alert when a missed interruption is found at critical or worse on a call."
+
+### Fixed
+- `hotato contract create` and `hotato pin` given only `--caller` or only `--agent` says which recording is missing and exits 2. It used to stop with a Python traceback.
+- The OpenTelemetry export tests no longer fail when the shell sets `OTEL_SDK_DISABLED=true`: they clear the `OTEL_*` variables first. Thanks to @PraveenReddy-06 for reporting the four failures.
+- The nightly truth check lists a site command that stops on a missing vendor key (`hotato import vapi --api`) as "needs a key" instead of failing on it. Any other failure still fails.
+
+### Security
+- Webhook deliveries no longer follow redirects. In 2.5.0 and earlier an alert sent to a webhook address followed a redirect to wherever it pointed. A webhook that answers with a redirect now fails with a clear message, and the message is not sent on.
+- When the server is set not to reach private networks, an alert or report is sent only to the address that was checked. In 2.5.0 and earlier, a name that changed its address between the check and the sending could still reach a private machine.
+- "Require SSO" in the self-hosted app now holds for every way to sign in. In 1.25.0 to 1.27.0 and 2.1.0 to 2.5.0 the check read the form apart from the page that handled it and could miss the address, and it did not cover an emailed link or a second factor already under way. A person on a required domain could then sign in, sign up or accept an invitation without single sign-on. The app now decides when it opens the session, so every other way is refused and the person is sent to single sign-on. Owners keep their password, and API tokens work as before.
+- Turning on "Require SSO" now ends the open sessions of people on those domains who signed in another way. In the same versions those sessions went on until they expired.
+- What to do if your workspace requires single sign-on: update. Then look in the workspace's audit log for `auth.sign_in` entries whose method is not `sso`, from people on your domains who are not owners, dated after you turned the rule on. Check any API tokens and invitations those people made.
+- A person deactivated through SCIM is no longer let back in by single sign-on. In 1.25.0 to 1.27.0 and 2.1.0 to 2.5.0, if your identity provider still signed them in and "Open an account on first sign-in" was on, they were added to the workspace again. They are now refused until your provider activates them, whichever way your provider spells the domain of their address (a final dot, capitals or full-width letters). If you use SCIM: update, then look in the audit log for an `auth.sign_in` entry with method `sso` that comes after the `scim.user_updated` or `scim.user_replaced` entry that deactivated the same person, and remove that person in Settings.
+- The audit log now names the account a failed password sign-in was for, and the person who made a change, from the same values the app itself uses. In 1.25.0 to 1.27.0 and 2.1.0 to 2.5.0 a request made for the purpose could be logged under another name or none, and on a server with a demo workspace could be left out. A request that only led to the sign-in page is no longer logged as a change.
+
+### Documentation
+- `docs/ENVIRONMENT.md` covers the model key, the judge model, the reviewer name and the retired-command notice (#266, thanks @PraveenReddy-06).
+
+## [2.5.0](https://github.com/attenlabs/hotato/compare/v2.4.0...v2.5.0) (2026-12-15)
+
+### Fixed
+- `hotato suite run` no longer reads as "my agent passed". Every report (text, Markdown, HTML, `suite-run.json` as `agent_tested: false`, the pull request comment) says the suite ran offline against mock agents and did not test the agent, and how many checks were scored. A test with nothing scored is `not_scored`: it is left out of `passed_tests` and of the reliability numbers.
+- An imported test's expected tool calls were scored against a mock agent made of the same calls, which always passed. They are now inconclusive until you edit the mock agent in the scenario file.
+- `hotato import` no longer puts a description in the caller's mouth. The caller says only the source's opening line or scripted turns; where the source only describes the caller, `say` is left empty and the output and `import-report.json` (`needs_caller_lines`) name the file and field to fill. `simulate`, `scenario validate` and `suite run` name the same field.
+- `hotato import` reads more of the scripted turns that are in the source: Roark's nested `steps` and `CUSTOMER_FIRST_MESSAGE`, and Coval's `script_turns`.
+- `hotato import vapi --api` reads every page of the lists that answer a bare array; it used to stop after the first 100 items. A list that may be incomplete is named in the output.
+- Checks that are only an id (a Vapi `structuredOutputId`, a Cekura metric id, a Roark plan metric) are listed as not mapped, with what to do, when their definition is not in the input. `hotato import vapi --api` fetches the structured output's definition.
+- `hotato import vapi` keeps every scenario that has no id; they used to overwrite each other and one was left. An item that is not an object, and two different objects under one id, are named in the output.
+- The import report's "mapped" lines name only the files written for that test and the parts that hold the field. They used to list a persona file or a scenario variable that was not there, and a Vapi check's `required` flag and extraction schema, which are now listed as not mapped when they matter.
+- `hotato import bluejay --api --id` takes `digital_human:` and `custom_metric:` as well as `digital-human:` and `custom-metric:`.
+
+### Changed
+- `hotato suite run` exits 2 when no check was scored, and `hotato prove` calls that suite inconclusive. Both were a pass before. This includes a suite you wrote yourself with only model-judged criteria or no checks: give a test a check that needs no judge (such as `phrase`, `tool_result` or `state`), or judge a conversation with `hotato judge run`. A suite with at least one scored check keeps its exit code. So does one whose checks all came back inconclusive under `inconclusive_policy` `fail` (1) or `report` (0), but `prove` no longer passes the second.
+- The GitHub Action's summary counts tests that were not scored, and shows a run with none scored as inconclusive.
+- After an import the next steps start with `hotato check` on a call recording, then `hotato simulate --chat` and `hotato judge run`.
+- `hotato suite run` without `--agent` says what to pass and which commands test a running agent.
+
+### Documentation
+- `docs/IMPORT.md` says the importers are built from each vendor's published formats and have not been run against live accounts, and who Roark's file and `--api` routes are for.
+
+## [2.4.0](https://github.com/attenlabs/hotato/compare/v2.3.1...v2.4.0) (2026-12-15)
+
+### Changed
+- `hotato check` on a mono file prints the next step for talk-over (`--trust-only --diarize`). The `pyannote` diarizer's errors name the missing step (extra, model terms and token, one-time weights download), and the quickstart in `docs/DIARIZE.md` lists the steps in order.
+- `hotato improve` counts a trial as failed when the agent completed it on the best config so far and not on the proposed one. It used to leave such a trial out of the proposal's pass rate.
+
+### Added
+- `--agent vapi:<assistantId>` replays the pinned caller against an assistant hosted on Vapi over its WebSocket transport and scores the new call. Each replay is a paid Vapi call, so it needs `--replay-allow-remote` and a key, and `--replay-max-calls` (default 20) caps the calls of a whole run. Tested on a local stand-in, not run against a live account. See `docs/REPLAY.md`.
+- `--noise babble,tv,wind,speakerphone_echo` on `prove --variants`, `ab` and `improve` adds a named, synthesized acoustic scene to each caller variant. The echo scene feeds the agent's own output back into the caller channel during the replay, so it needs a `cmd:`, `ws://`, `vapi:` or `elevenlabs:` target and is refused for LiveKit and Pipecat. See `docs/REPLAY.md`.
+- `hotato ab` leaves out and lists a caller variant whose call to a hosted agent (`vapi:`, `elevenlabs:`) failed, instead of counting it against that agent. A local agent that dies on a variant still counts as failed.
+- A real-time replay of a hosted agent is not scored when the machine running hotato falls more than 250 ms behind real time; the receipt records `max_late_ms`.
+- `--agent elevenlabs:<agentId>` replays the pinned caller against an agent hosted on ElevenLabs Agents and scores the new conversation. Built from ElevenLabs' documentation and published client, and tested on a local stand-in, not run against a live account; each replay is billed by ElevenLabs and the pinned caller audio leaves the machine, so it needs `--replay-allow-remote`. `--replay-max-calls` now caps the calls of a whole run across `vapi:` and `elevenlabs:` agents. See `docs/REPLAY.md`.
+- `hotato connect --setup bland` prints a recording scaffold for Bland: the Send Call `record: true` option, a note that the recording is mono (scored only behind `--allow-mono`), and the `hotato scan --from bland --allow-mono` command (#258, thanks @pkray2012).
+
+### Documentation
+- README: opens with the demo, a try-it command and an at-a-glance table (#252). An "If you need ..." table answers common questions with a command and a page for each, from mono recordings to CI for hosted agents (#259).
+- 34 links to pages removed in 2.0 are fixed, and a test checks that every repo link resolves (#253).
+
+## [2.3.1](https://github.com/attenlabs/hotato/compare/v2.3.0...v2.3.1) (2026-12-11)
+
+### Documentation
+- First-run install path: README, `docs/GETTING-STARTED.md`, `AGENTS.md` and `llms-install.md` lead with `uv tool install hotato`, check the installed version, fall back to a `uvx` PATH hint, and show the Claude Code plugin as two commands. Works on systems where `pip install` is blocked (PEP 668) (#251).
+- Wording: "no audio leaves the machine" is now "scoring runs offline; hotato connects only to services you configure", since hosted diarizers and platform connectors exist. Applies to the CLI help, `docs/AUTOPSY.md` and the module docstrings.
+- `llms.txt` counts the five bundled Agent Skills (it said three) and lists them.
+- The PyPI package description leads with the tagline; it and the Context7 docs index name Twilio next to Vapi, Retell, LiveKit and Pipecat.
 
 ## [2.3.0](https://github.com/attenlabs/hotato/compare/v2.2.3...v2.3.0) (2026-12-11)
 
@@ -145,7 +522,7 @@ The first release of this work on PyPI. The v2.1.0 tag was cut but not published
 
 ## [2.0.0](https://github.com/attenlabs/hotato/compare/v1.27.0...v2.0.0) (2026-12-08)
 
-hotato 2.0.0 is the core: five commands, `check`, `scan`, `pin`, `prove` and `init`. Your voice agent cuts callers off; hotato finds where on your real calls, names the setting to change, and holds a pinned failure red in CI until it is fixed. To keep any removed command, stay on 1.x: `pip install 'hotato<2'`.
+hotato 2.0.0 is the core: five commands, `check`, `scan`, `pin`, `prove` and `init`. Your voice agent cuts callers off; hotato finds where on your real calls, names the setting to change, and holds a pinned failure red in CI until it is fixed. The removed commands are still in 1.x (`pip install 'hotato<2'`), but 1.x gets no fixes, security fixes included: only the latest 2.x release does.
 
 ### Added
 - `hotato check --platform vapi|retell|livekit|pipecat`: one "change this" line per incident and platform, with the setting, the direction, a suggested value and why, tied to the incident's measured numbers. The HTML report shows it on each problem card; `--format json` carries it as a `fix` list per incident. Setting names and defaults come from each platform's public docs (read 7 Dec 2026). See `docs/FIX.md`.
@@ -173,7 +550,7 @@ hotato 2.0.0 is the core: five commands, `check`, `scan`, `pin`, `prove` and `in
 
 ### Fixed
 
-Fixes made before the cut. Those in the team app, `hotato ui` and `hotato monitor` ship only on the 1.x line.
+Fixes made before the cut. Those in the team app, `hotato ui` and `hotato monitor` shipped in 1.27.0, the last 1.x release. 1.x gets no fixes now: only the latest 2.x release does.
 
 - `hotato check`: an overlap inside a caller run the echo check flags is no longer a CRITICAL barge-in. On the bundled echo call (`07-echo-bleed`, where the agent is right to keep talking) the same output used to raise a CRITICAL BARGE-IN and say the caller audio was probably echo. That overlap is now an ECHO SUSPECTED warning at the same rank, with its measured overlap and a `downgraded_from` block; it cannot be pinned, the scorecard does not count it as an interruption, and the turn-taking checks (`check_recording`) and the team app's call moments read it the same way. On the 10 bundled calls scored against their own labels: 8 right, 2 partly right, 0 wrong (was 7, 2, 1).
 - Channel swap warning: a second rule catches swapped calls where the caller really speaks first, which the who-speaks-first rule could not see. It fires when each channel has 2 or more turns and the channel mapped as the caller talks at least 1.5 times as long overall, in a longest turn at least 1.5 times the agent's. Still warn-only. The warning now names the exact flag (for example `--caller-channel right`), and `swap_check` carries `fired`, `turns`, `longest_turn_sec` and `fix_flag`. 0 false warnings on 164 repository recordings in their correct order; see `docs/CHANNELS.md`.
@@ -1837,7 +2214,7 @@ documentation on 2026-07-28. Vapi and Pipecat needed no change.
   `--no-transcribe-cache` re-runs the model fresh and surfaces any drift as a
   diff beside the cached baseline.
 - **Silero VAD runs directly on onnxruntime.** The MIT-licensed
-  `silero_vad.onnx` weights ship inside the package and the `[neural]` extra
+  Silero model ships inside the package and the `[neural]` extra
   installs onnxruntime + numpy. Segmentation output is equivalence-tested
   against the reference implementation.
 

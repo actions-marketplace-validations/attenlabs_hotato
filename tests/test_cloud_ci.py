@@ -20,6 +20,7 @@ from sqlalchemy import select  # noqa: E402
 
 from hotato.cloud import db as m  # noqa: E402
 from hotato.cloud import testset, worker  # noqa: E402
+from tests._hang import run_process  # noqa: E402
 from tests.test_cloud_callpage import (  # noqa: E402,F401
     BARGE,
     PW,
@@ -149,10 +150,8 @@ def test_config_refuses_bad_values(app, alice):
 
 import os  # noqa: E402
 import socket  # noqa: E402
-import subprocess  # noqa: E402
 import sys  # noqa: E402
 import threading  # noqa: E402
-import time  # noqa: E402
 
 from hotato.cloud import jobs  # noqa: E402
 from hotato.cloud.app import create_app  # noqa: E402
@@ -173,16 +172,24 @@ def live(tmp_path):
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
     s.close()
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    ready = threading.Event()
+
+    class Server(uvicorn.Server):
+        async def startup(self, *args, **kwargs):
+            await super().startup(*args, **kwargs)
+            ready.set()
+
+    server = Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
     t = threading.Thread(target=server.run, daemon=True)
     t.start()
-    for _ in range(100):
-        if server.started:
-            break
-        time.sleep(0.05)
-    yield app, f"http://127.0.0.1:{port}"
-    server.should_exit = True
-    t.join(5)
+    try:
+        assert ready.wait(120), "hang guard: uvicorn startup"
+        assert server.started
+        yield app, f"http://127.0.0.1:{port}"
+    finally:
+        server.should_exit = True
+        t.join(120)
+        assert not t.is_alive(), "hang guard: uvicorn shutdown"
 
 
 def run_action(cmd, url, pid, token, work, **extra):
@@ -191,8 +198,7 @@ def run_action(cmd, url, pid, token, work, **extra):
                HOTATO_APP_OUT=str(work / "set"), HOTATO_ACTION_PATH=ROOT, HOTATO_APP_INSTALL="action",
                GITHUB_OUTPUT=str(work / "out.txt"), GITHUB_STEP_SUMMARY=str(work / "sum.md"),
                GITHUB_RUN_ID="4242", GITHUB_REPOSITORY="acme/agent", **extra)
-    return subprocess.run([sys.executable, APP_CI, cmd], env=env, capture_output=True, text=True,
-                          timeout=300, cwd=str(work))
+    return run_process([sys.executable, APP_CI, cmd], env=env, capture_output=True, text=True, cwd=str(work))
 
 
 def pin_two(app, owner):
@@ -357,7 +363,7 @@ def test_action_refuses_clearly(live_alice, tmp_path):
     r = run_action("fetch", "http://example.com", owner.pid, owner.token, work)
     assert r.returncode == 2 and "must be https" in r.stdout
     r = run_action("fetch", url, owner.pid, owner.token, work, HOTATO_APP_CONTRACTS="tests/x")
-    assert r.returncode == 2 and "leave suite, test and contracts empty" in r.stdout
+    assert r.returncode == 2 and "leave contracts empty" in r.stdout
 
 
 def test_an_empty_test_set_has_nothing_to_gate(live_alice, tmp_path):
@@ -530,3 +536,39 @@ def test_a_removed_moment_pinned_again_starts_afresh(app, alice):
         db.query(testset.TestSetKind).delete()
         db.commit()
         assert testset.first_results(db, alice.pid) == {item.id: True}
+
+
+def test_the_setup_page_uses_inputs_the_action_accepts(app, alice):
+    yaml = pytest.importorskip("yaml")
+    testset.install(app)
+    pin(app, alice)
+    page = alice.page(f"/p/{alice.pid}/testset/settings").text
+    snippet = re.search(r'<pre id="ci-snippet">(.*?)</pre>', page, re.S).group(1)
+    shown = re.findall(r"^    ([a-z-]+):", snippet, re.M)
+    assert shown == ["app-url", "project", "token", "replay-agent"]
+    with open(os.path.join(ROOT, "action.yml"), encoding="utf-8") as fh:
+        doc = yaml.safe_load(fh)
+    assert set(shown) <= set(doc["inputs"])
+    steps = {s.get("id"): s for s in doc["runs"]["steps"]}
+    for step, env in (("appfetch", {"URL", "PROJECT", "TOKEN", "OUT"}),
+                      ("appreport", {"URL", "PROJECT", "TOKEN", "OUT", "REPLAY_AGENT", "INSTALL"})):
+        assert {"HOTATO_APP_" + k for k in env} <= set(steps[step]["env"]), step
+    # nothing about the app runs, and no token is read, unless app-url is set
+    assert "inputs.app-url != ''" in steps["appfetch"]["if"]
+    assert "inputs.app-url != ''" in steps["appreport"]["if"]
+
+
+def test_a_fixed_agent_turns_a_known_failure_green(live_alice, tmp_path):
+    app, url, owner = live_alice
+    pin_two(app, owner)
+    work = tmp_path / "ws"
+    work.mkdir()
+    assert run_action("fetch", url, owner.pid, owner.token, work).returncode == 0
+    r = run_action("report", url, owner.pid, owner.token, work,
+                   HOTATO_APP_REPLAY_AGENT=f"cmd:{sys.executable} -m hotato.demo_agent --fixed")
+    assert "| call-yield-1-2000ms | known-failing | fixed: yielded" in (work / "sum.md").read_text(), r.stdout
+    with app.state.sessions() as db:
+        run = db.scalar(select(m.TestRun).where(m.TestRun.agent_stack == "CI"))
+        case = db.scalar(select(m.TestCaseRow).where(m.TestCaseRow.case_id == "call-yield-1-2000ms",
+                                                     m.TestCaseRow.test_run_pk == run.id))
+    assert case.pass_all is True and not case.runs[0].get("known_failure")

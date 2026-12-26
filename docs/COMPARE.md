@@ -43,7 +43,7 @@ collaboration, a persistent searchable trace explorer with saved views,
 built-in dataset and prompt management, or vendor-operated execution at high
 concurrency. hotato is deliberately local and CLI-first; those surfaces are
 limited today. The two compose: pass a hosted platform's OTel export to
-`hotato check --otel` and keep the deterministic test and release-evidence
+`hotato check call.wav --otel` and keep the deterministic test and release-evidence
 layer on your own machine.
 
 ## The layer hotato is not
@@ -55,6 +55,21 @@ happen again, and proves a candidate against it. Run the runtime layer that
 makes your median call good; run hotato so the failure a caller hit last week
 stays fixed on every push. The frozen moment a runtime layer got wrong is
 exactly what `hotato pin` pins and `hotato prove` re-verifies.
+
+## Next to a platform's built-in testing
+
+Some voice platforms (Vapi, Retell, ElevenLabs Agents) offer their own
+test or simulation features. hotato does not replace them. It adds a second,
+separate measurement.
+
+- It measures turn timing from the audio itself.
+- The same scorer runs on any two-channel recording, whichever platform made it.
+  Mono recordings get silence timing only.
+- It runs offline, on the calls that already broke.
+- It gates CI: `hotato prove` exits non-zero on a regression.
+
+Keep the platform's tests for the flows they cover. Run hotato on the
+recordings to pin and gate the timing failures.
 
 ## What the scoring claims, precisely
 
@@ -74,8 +89,8 @@ exactly what `hotato pin` pins and `hotato prove` re-verifies.
 A hotato example that shows a call failing on a named stack is labelled a
 **provider-default** run: one assistant, one configuration, one date, one
 scripted caller, on that provider's out-of-the-box interruption settings. It
-demonstrates the threshold funnel scoped to that one run. Any stack, tuned, can
+shows that one setting could not fix both calls, in that one run. Any stack, tuned, can
 pass the same fixtures. hotato publishes fixtures and reproduction steps: a
 record you can run yourself, not a scoreboard.
 
-The full loop, command by command: [`docs/LIFECYCLE.md`](LIFECYCLE.md).
+The full loop, command by command: `docs/LIFECYCLE.md`.

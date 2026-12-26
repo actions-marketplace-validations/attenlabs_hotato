@@ -127,7 +127,8 @@ def keep_recording(app, call_id):
 
 def member(app, owner, role="member", email="carol@example.com"):
     p = f"/p/{owner.pid}"
-    r = owner.post(f"{p}/settings/invites", {"role": role}, form_page=f"{p}/settings")
+    r = owner.post(f"{p}/settings/invites", {"role": role, "email": email},
+                   form_page=f"{p}/settings")
     link = re.search(r"http://testserver(/invite/[A-Za-z0-9_\-]+)", r.text).group(1)
     b = Browser(app)
     assert b.post(link, {"email": email, "password": PW}, form_page=link).status_code == 303
@@ -161,10 +162,10 @@ def test_search_matches_call_id_agent_and_transcript_text(alice):
 
 
 def test_filters_verdict_metric_tag_and_dates(app, alice):
-    old = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=20)).isoformat()
+    old = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=20)
     push(alice, event("bad-1", score=0.0, incidents=[BARGE]),
          event("warn-2", incidents=[GAP]), event("clean-3"),
-         event("unscored-4", score=None), event("old-5", started_at=old, incidents=[BARGE],
+         event("unscored-4", score=None), event("old-5", started_at=old.isoformat(), incidents=[BARGE],
                                                 score=0.0))
     p = f"/p/{alice.pid}/calls"
 
@@ -179,7 +180,7 @@ def test_filters_verdict_metric_tag_and_dates(app, alice):
     assert ids("incident_type=latency-spike") == ["warn-2"]
     assert ids("incident_type=barge-in&since=30d") == ["bad-1", "old-5"]
     # a from/to date replaces the period
-    day = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=20)).date().isoformat()
+    day = old.date().isoformat()
     assert ids(f"date_from={day}&date_to={day}") == ["old-5"]
     assert ids("date_from=not-a-date&since=24h") == ["bad-1", "clean-3", "unscored-4", "warn-2"]
     # tags
@@ -534,10 +535,9 @@ def test_nan_moment_and_corrupt_recording_are_refused(app, alice):
     out = keep_recording(app, "nan-1")
     page = f"/p/{alice.pid}/calls/{call_pk(app, 'nan-1')}"
     r = alice.post(f"{page}/testset", {"expect": "yield", "at_s": "nan"}, form_page=page)
-    assert r.status_code == 303      # nan is no moment: the first critical incident is pinned
+    assert r.status_code == 400 and "Invalid incident time" in r.text
     with app.state.sessions() as db:
-        (item,) = db.scalars(select(m.TestSetItem)).all()
-        assert item.onset_s == 2.0
+        assert db.scalars(select(m.TestSetItem)).all() == []
     assert testset.pick_incident([BARGE], float("nan")) is None
     # a stored recording that is not a WAV: the reason, not a server error
     with open(out.audio_path, "wb") as fh:
